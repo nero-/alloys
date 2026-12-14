@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "alloys"
+version = "0.1.0"
+description = "Official model recipes, operator compositions, numerical references, and qualification suites for superalloy"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0",
+    "safetensors>=0.4",
+]
+
+[project.optional-dependencies]
+prepare = [
+    "torch>=2.4",
+]
+dev = [
+    "pytest>=8.0",
+    "torch>=2.4",
+]
+
+[project.scripts]
+alloys = "alloys.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["alloys*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers"]
