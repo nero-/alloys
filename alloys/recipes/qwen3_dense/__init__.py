@@ -7,6 +7,12 @@ from alloys.recipes.qwen3_dense.builder import (
     Qwen3DenseProgramBuilder,
     build_prepared_artifacts,
 )
+from alloys.recipes.qwen3_dense.exporter import (
+    ExportedStage0Bundle,
+    Stage0MetalRunner,
+    export_stage0_ingot,
+    load_hf_qwen3_weights,
+)
 from alloys.recipes.qwen3_dense.spec import (
     ARM_BF16,
     ARM_MXFP4,
@@ -53,6 +59,7 @@ __all__ = [
     "ARM_MXFP4",
     "ARM_QA8",
     "ConfigValidationError",
+    "ExportedStage0Bundle",
     "INGOT_MAX_HEADER_BYTES",
     "PreparedQwen3Layer",
     "QWEN3_4B_DEFAULT_SAMPLING",
@@ -72,6 +79,7 @@ __all__ = [
     "STAGE0_PREP_PEAK_LIMIT_BYTES",
     "STAGE0_SERVING_RESIDENCY_LIMIT_BYTES",
     "SafetensorsHeaderError",
+    "Stage0MetalRunner",
     "StrideContractError",
     "TensorContractEntry",
     "ValidatedMetal4Stride",
@@ -83,6 +91,8 @@ __all__ = [
     "checkpoint_tensor_map",
     "default_kv_tokens_for_arm",
     "estimate_qwen3_memory_budget",
+    "export_stage0_ingot",
+    "load_hf_qwen3_weights",
     "required_outer_stride_elems",
     "validate_mxfp_padded_stride",
     "validate_qwen3_config",

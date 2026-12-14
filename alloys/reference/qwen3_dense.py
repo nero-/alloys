@@ -436,13 +436,15 @@ def make_seeded_qwen3_reference(
     seed: int = 20261214,
     dtype: torch.dtype = torch.float64,
     max_rope_len: int = 256,
+    initializer_range: float | None = None,
+    residual_scale: float = 1.0,
 ) -> Qwen3ModelReference:
     """Build a deterministic seeded ``Qwen3ModelReference`` for fast numerical parity tests."""
     rng = np.random.default_rng(seed)
 
-    def _mat(out_dim: int, in_dim: int) -> torch.Tensor:
-        scale = 1.0 / math.sqrt(float(in_dim))
-        arr = rng.normal(0.0, scale, size=(out_dim, in_dim))
+    def _mat(out_dim: int, in_dim: int, scale_mult: float = 1.0) -> torch.Tensor:
+        base = (1.0 / math.sqrt(float(in_dim))) if initializer_range is None else float(initializer_range)
+        arr = rng.normal(0.0, base * scale_mult, size=(out_dim, in_dim))
         return torch.from_numpy(arr).to(dtype)
 
     def _norm(dim: int) -> torch.Tensor:
@@ -458,13 +460,13 @@ def make_seeded_qwen3_reference(
                 q_proj=_mat(config.q_proj_out_features, config.hidden_size),
                 k_proj=_mat(config.kv_proj_out_features, config.hidden_size),
                 v_proj=_mat(config.kv_proj_out_features, config.hidden_size),
-                o_proj=_mat(config.hidden_size, config.q_proj_out_features),
+                o_proj=_mat(config.hidden_size, config.q_proj_out_features, residual_scale),
                 q_norm=_norm(config.head_dim),
                 k_norm=_norm(config.head_dim),
                 post_attention_layernorm=_norm(config.hidden_size),
                 gate_proj=_mat(config.intermediate_size, config.hidden_size),
                 up_proj=_mat(config.intermediate_size, config.hidden_size),
-                down_proj=_mat(config.hidden_size, config.intermediate_size),
+                down_proj=_mat(config.hidden_size, config.intermediate_size, residual_scale),
             )
         )
 
