@@ -4,9 +4,9 @@ Model recipes and reusable operator compositions for `superalloy` (1:1 mirror of
 
 ## Ownership Boundary
 
-- `alloys` owns model math, checkpoint key mapping, `ContinuationPool` layouts, reusable operator wrappers (`alloys/components/`), speculative wiring (`DFlash2`, `DSpark`, MTP), numerical references, and qualification suites.
-- Core `smelt` (in `superalloy`) owns model-independent preparation, tuning, storage lifetime planning (`CoreStorage`), `MTL4Archive` export, and the 14 `forge`-ABI interface modules. `smelt` must never import `alloys`.
-- `grain` owns the MSL 4 + `MetalPerformancePrimitives` GPU kernel implementations.
+- `alloys` owns model math, checkpoint key mapping, model-card sampling defaults, `ContinuationPool` layouts, reusable operator wrappers (`alloys/components/`), speculative wiring (`DFlash2`, `DSpark`, MTP), numerical references, and qualification suites (`qualify/`).
+- Core `smelt` (in `superalloy`) owns model-independent preparation, tuning, storage lifetime planning (`CoreStorage`), `MTL4Archive` export, and strictly the 13 `forge`-ABI interface modules (`capacity`, `collectives`, `completion`, `engram`, `grain_sampling`, `logprobs`, `ngram_delivery`, `readiness`, `sampling`, `state`, `state_transfer`, `vision_delivery`, `vision_state`), enforced by `superalloy/tests/preparation/test_core_boundary.py`. `smelt` and `grain` must never import `alloys`.
+- `grain` (leaf repo) owns the MSL 4.1 (`MTLLanguageVersion4_1`) + `MetalPerformancePrimitives` GPU kernel implementations. `alloys` depends on `smelt[prepare]` (plus `superalloy_crucible`) and `grain`, passing official `Recipe` tuples explicitly to `smelt.cli.main(...)` without plugin discovery.
 
 ## Non-Negotiable Rules
 
