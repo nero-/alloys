@@ -1,8 +1,9 @@
 """CLI entry point for alloys.
 
 Passes the explicit ``OFFICIAL_RECIPES`` tuple directly to ``smelt.cli.main``
-without plugin discovery or environment-variable toggles. Also provides a
-standalone ``--list-recipes`` diagnostic mode when inspecting recipes locally.
+without plugin discovery or environment-variable toggles (supporting ``plan``,
+``export``, and ``debug-serve``). Also provides a standalone ``--list-recipes``
+diagnostic mode when inspecting recipes locally.
 """
 
 from __future__ import annotations

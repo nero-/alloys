@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from alloys.recipes.qwen3_dense.builder import (
+    PreparedQwen3Layer,
+    Qwen3DenseProgramBuilder,
+    build_prepared_artifacts,
+)
 from alloys.recipes.qwen3_dense.spec import (
     ARM_BF16,
     ARM_MXFP4,
@@ -49,6 +54,7 @@ __all__ = [
     "ARM_QA8",
     "ConfigValidationError",
     "INGOT_MAX_HEADER_BYTES",
+    "PreparedQwen3Layer",
     "QWEN3_4B_DEFAULT_SAMPLING",
     "QWEN3_4B_GEOMETRY",
     "QWEN3_DENSE_ARMS",
@@ -56,6 +62,7 @@ __all__ = [
     "QuantContractError",
     "Qwen3DenseConfig",
     "Qwen3DenseMemoryBudget",
+    "Qwen3DenseProgramBuilder",
     "SAFETENSORS_MAX_HEADER_BYTES",
     "STAGE0_COMPLETION_CAPACITY_C",
     "STAGE0_COMPLETION_TOKEN_CAPACITY_T",
@@ -69,6 +76,7 @@ __all__ = [
     "TensorContractEntry",
     "ValidatedMetal4Stride",
     "ValidatedQuantContract",
+    "build_prepared_artifacts",
     "build_qwen3_cache_geometry",
     "build_qwen3_continuation_layout",
     "build_qwen3_program_catalog",
