@@ -36,31 +36,11 @@ from alloys.recipes._types import (
 from alloys.recipes.gpt_oss.spec import GPT_OSS_RECIPE
 from alloys.recipes.qwen3_dense.spec import QWEN3_DENSE_RECIPE
 from alloys.recipes.qwen3_5_gdn.reference import QWEN3_5_GDN_RECIPE
+from alloys.recipes.qwen4_moe.spec import QWEN4_MOE_RECIPE
 
-# Metadata-only planned stubs for Stage 1B–2 architecture matching (PLAN.md §6).
+# Metadata-only planned stubs for Stage 2 architecture matching (PLAN.md §6).
 # Strictly ``RecipeStatus.PLANNED`` with ``implemented_module=None`` — no fake
 # forward paths or stubbed kernel dispatches.
-
-_PLANNED_QWEN4_MOE_RECIPE = RecipeDeclaration(
-    name="qwen4_moe",
-    stage="stage1b",
-    milestone="M2",
-    status=RecipeStatus.PLANNED,
-    model_types=("qwen4_moe",),
-    architectures=("Qwen4MoeForCausalLM",),
-    canonical_model_id="Qwen/Qwen4-35B-A3B",
-    default_sampling=DefaultSamplingParameters(
-        temperature=0.6,
-        top_p=0.95,
-        top_k=20,
-        temperature_bounds=SamplingBound(0.01, 2.0),
-        top_p_bounds=SamplingBound(0.01, 1.0),
-        source="Planned Stage 1B metadata stub (Qwen4-35B-A3B model card defaults; not yet implemented)",
-    ),
-    quant_arms=(),
-    implemented_module=None,
-    notes="Planned M2 Stage 1B target: 3:1 GDN + QSA + PLE + 4o6kv + NVFP4/CSF + DFlash2.",
-)
 
 _PLANNED_INKLING2_RECIPE = RecipeDeclaration(
     name="inkling2",
@@ -88,7 +68,7 @@ OFFICIAL_RECIPES: tuple[RecipeDeclaration, ...] = (
     QWEN3_DENSE_RECIPE,
     QWEN3_5_GDN_RECIPE,
     GPT_OSS_RECIPE,
-    _PLANNED_QWEN4_MOE_RECIPE,
+    QWEN4_MOE_RECIPE,
     _PLANNED_INKLING2_RECIPE,
 )
 
@@ -159,6 +139,7 @@ __all__ = [
     "ProgramSpec",
     "QWEN3_5_GDN_RECIPE",
     "QWEN3_DENSE_RECIPE",
+    "QWEN4_MOE_RECIPE",
     "QuantArmSpec",
     "RecipeDeclaration",
     "RecipeStatus",
