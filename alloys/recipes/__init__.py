@@ -33,33 +33,13 @@ from alloys.recipes._types import (
     WeightPrecision,
     align_up,
 )
+from alloys.recipes.gpt_oss.spec import GPT_OSS_RECIPE
 from alloys.recipes.qwen3_dense.spec import QWEN3_DENSE_RECIPE
 from alloys.recipes.qwen3_5_gdn.reference import QWEN3_5_GDN_RECIPE
 
-# Metadata-only planned stubs for Stage 1–2 architecture matching (PLAN.md §6).
+# Metadata-only planned stubs for Stage 1B–2 architecture matching (PLAN.md §6).
 # Strictly ``RecipeStatus.PLANNED`` with ``implemented_module=None`` — no fake
 # forward paths or stubbed kernel dispatches.
-
-_PLANNED_GPT_OSS_RECIPE = RecipeDeclaration(
-    name="gpt_oss",
-    stage="stage1a",
-    milestone="M2",
-    status=RecipeStatus.PLANNED,
-    model_types=("gpt_oss",),
-    architectures=("GptOssForCausalLM",),
-    canonical_model_id="openai/gpt-oss-20b",
-    default_sampling=DefaultSamplingParameters(
-        temperature=1.0,
-        top_p=1.0,
-        top_k=64,
-        temperature_bounds=SamplingBound(0.01, 2.0),
-        top_p_bounds=SamplingBound(0.01, 1.0),
-        source="Planned Stage 1A metadata stub (GPT-OSS-20B model card defaults; not yet implemented)",
-    ),
-    quant_arms=(),
-    implemented_module=None,
-    notes="Planned M2 Stage 1A target: native OCP MXFP4 MoE, K=2880->3072 padded stride, sliding+full attn + sinks.",
-)
 
 _PLANNED_QWEN4_MOE_RECIPE = RecipeDeclaration(
     name="qwen4_moe",
@@ -107,7 +87,7 @@ _PLANNED_INKLING2_RECIPE = RecipeDeclaration(
 OFFICIAL_RECIPES: tuple[RecipeDeclaration, ...] = (
     QWEN3_DENSE_RECIPE,
     QWEN3_5_GDN_RECIPE,
-    _PLANNED_GPT_OSS_RECIPE,
+    GPT_OSS_RECIPE,
     _PLANNED_QWEN4_MOE_RECIPE,
     _PLANNED_INKLING2_RECIPE,
 )
@@ -167,6 +147,7 @@ __all__ = [
     "CachePlaneSpec",
     "ContinuationLayoutSpec",
     "DefaultSamplingParameters",
+    "GPT_OSS_RECIPE",
     "HASH_BLOCK_TOKENS",
     "IMPLEMENTED_RECIPES",
     "INGOT_PAGE_ALIGN_BYTES",
