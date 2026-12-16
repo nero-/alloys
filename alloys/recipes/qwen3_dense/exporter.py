@@ -36,6 +36,15 @@ import superalloy_crucible as crucible
 import torch
 
 from alloys.recipes._types import INGOT_PAGE_ALIGN_BYTES, align_up
+from alloys.recipes.qwen3_dense.calibration import (
+    VALID_CALIBRATION_PRESETS,
+    _rescale_hessian,
+    apply_smoothquant_to_block,
+    forward_one_layer_collect_stats,
+    quantize_mxfp4_calibrated_bridge,
+    quantize_pqa8_calibrated_bridge,
+    tokenize_calibration_corpus,
+)
 from alloys.recipes.qwen3_dense.spec import (
     QWEN3_1_7B_GEOMETRY,
     QWEN3_4B_DEFAULT_SAMPLING,
@@ -47,11 +56,13 @@ from alloys.recipes.qwen3_dense.spec import (
     Qwen3DenseConfig,
     build_qwen3_cache_geometry,
     build_qwen3_continuation_layout,
+    kv_unit_bytes_for_precision,
 )
 from alloys.recipes.qwen3_dense.validation import validate_qwen3_config
 from alloys.reference.quant_math import (
     quantize_int4_qa8,
     quantize_mxfp4,
+    quantize_mxfp8,
     quantize_pqa8,
     quantize_w8a8_int8,
 )
@@ -60,6 +71,7 @@ from alloys.reference.qwen3_dense import (
     Qwen3ModelReference,
     Qwen3ModelWeights,
     make_seeded_qwen3_reference,
+    precompute_rope_cos_sin,
 )
 
 # ---------------------------------------------------------------------------
@@ -1104,6 +1116,25 @@ class ExportedStage0Bundle:
     max_active: int
     reference_model: Qwen3ModelReference | None = None
     extra_metadata: dict[str, Any] = field(default_factory=dict)
+    kv_precision: str = "fp8"
+    kv_unit_bytes: int = 0
+    calibration_preset: str | None = None
+
+
+def _resolve_exporter_kv_precision(arm_name: str, kv_precision: str = "auto") -> str:
+    """Resolve ``kv_precision`` to exact grain kernel suffix: ``'bf16'``, ``'fp8'``, or ``'4o6'``."""
+    key = str(kv_precision).strip().lower()
+    if key == "auto":
+        return "bf16" if arm_name == "bf16" else "fp8"
+    if key == "bf16":
+        return "bf16"
+    if key in ("fp8", "fp8_e4m3"):
+        return "fp8"
+    if key in ("4o6", "4o6kv"):
+        return "4o6"
+    raise ValueError(
+        f"Unsupported kv_precision {kv_precision!r}; expected one of 'auto', 'bf16', 'fp8', '4o6'"
+    )
 
 
 def _preprocess_msl_source(source: str) -> str:
@@ -1130,6 +1161,7 @@ def _preprocess_msl_source(source: str) -> str:
 
 def _build_kernel_source_specs(
     arm_name: str | None = None,
+    kv_precision: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return ``(compile_specs, pipeline_specs)`` for all real ``grain`` + glue MSL 4.1 kernels."""
     glue_src = _preprocess_msl_source(STAGE0_GLUE_MSL)
@@ -1183,6 +1215,12 @@ def _build_kernel_source_specs(
         ["qmv4_pqa8_bm1", "qmv4_pqa8_bm2", "qmv4_pqa8_bm4", "qmv4_pqa8_bm8"],
         128,
     )
+    has_act_pack_mxfp8 = _add_grain_if_present("act_pack_mxfp8", ["act_pack_mxfp8"], 128)
+    has_gemm_mxfp8 = _add_grain_if_present(
+        "gemm_mxfp8_a8",
+        ["gemm_mxfp8_a8_32x32", "gemm_mxfp8_a8_64x32", "gemm_mxfp8_a8_64x64", "gemm_mxfp8_a8_128x64"],
+        128,
+    )
 
     if arm_name == "w8a8_int8":
         missing = [
@@ -1212,6 +1250,19 @@ def _build_kernel_source_specs(
             raise RuntimeError(
                 f"Arm 'pqa8' requires grain Week-1 kernel(s) {missing} in grain.KERNEL_CATALOG"
             )
+    elif arm_name == "mxfp8":
+        missing = [
+            k
+            for k, ok in [
+                ("act_pack_mxfp8", has_act_pack_mxfp8),
+                ("gemm_mxfp8_a8", has_gemm_mxfp8),
+            ]
+            if not ok
+        ]
+        if missing:
+            raise RuntimeError(
+                f"Arm 'mxfp8' requires grain kernel(s) {missing} in grain.KERNEL_CATALOG"
+            )
 
     # Norm, RoPE & SwiGLU (grain real MSL 4.1 kernels)
     _add_grain("rmsnorm", ["rmsnorm_bf16"], 256)
@@ -1224,6 +1275,27 @@ def _build_kernel_source_specs(
     _add_grain("paged_decode", ["paged_decode_bf16", "paged_decode_fp8", "paged_decode_combine"], 128)
     _add_grain("paged_extend", ["paged_extend_bf16", "paged_extend_fp8"], 128)
     _add_grain("flash_prefill_nax", ["flash_prefill_nax_bf16", "flash_prefill_nax_fp8"], 128)
+
+    # Week-2 native 4-bit 4o6kv attention entry points (included whenever present in grain)
+    has_kvw_4o6 = _add_grain_if_present("paged_kv_write", ["paged_kv_write_4o6"], 128)
+    has_dec_4o6 = _add_grain_if_present("paged_decode", ["paged_decode_4o6"], 128)
+    has_ext_4o6 = _add_grain_if_present("paged_extend", ["paged_extend_4o6"], 128)
+    has_fp_4o6 = _add_grain_if_present("flash_prefill_nax", ["flash_prefill_nax_4o6"], 128)
+    if kv_precision == "4o6":
+        missing_4o6 = [
+            fn
+            for fn, ok in [
+                ("paged_kv_write_4o6", has_kvw_4o6),
+                ("paged_decode_4o6", has_dec_4o6),
+                ("paged_extend_4o6", has_ext_4o6),
+                ("flash_prefill_nax_4o6", has_fp_4o6),
+            ]
+            if not ok
+        ]
+        if missing_4o6:
+            raise RuntimeError(
+                f"kv_precision='4o6' requires grain Week-2 4o6kv kernel(s) {missing_4o6} in grain.KERNEL_CATALOG"
+            )
 
     # State & Sampling (grain real MSL 4.1 kernels)
     _add_grain("state_copy", ["state_copy_bytes"], 256)
@@ -1327,6 +1399,8 @@ def _pack_linear_weight(
     arm_name: str,
     *,
     is_bf16_exempt: bool,
+    hessian: np.ndarray | None = None,
+    calibration_preset: str | None = None,
 ) -> tuple[dict[str, bytes], int]:
     """Pack a 2D NT weight ``[N, K]`` according to arm; return ``(blobs, raw_read_bytes)``."""
     n_rows, k_cols = mat_f64.shape
@@ -1334,9 +1408,17 @@ def _pack_linear_weight(
         bf16_bytes = f32_to_bf16_u16(mat_f64).tobytes()
         return {"w": bf16_bytes}, len(bf16_bytes)
     if arm_name == "mxfp4":
-        q = quantize_mxfp4(mat_f64)
+        if calibration_preset == "superalloy-mxfp4":
+            q = quantize_mxfp4_calibrated_bridge(mat_f64, hessian)
+        else:
+            q = quantize_mxfp4(mat_f64)
         w_b = np.ascontiguousarray(q.packed, dtype=np.uint8).tobytes()
         s_b = np.ascontiguousarray(q.scales, dtype=np.uint8).tobytes()
+        return {"w": w_b, "s": s_b}, len(w_b) + len(s_b)
+    if arm_name == "mxfp8":
+        q_fp8 = quantize_mxfp8(mat_f64)
+        w_b = np.ascontiguousarray(q_fp8.packed, dtype=np.uint8).tobytes()
+        s_b = np.ascontiguousarray(q_fp8.scales, dtype=np.uint8).tobytes()
         return {"w": w_b, "s": s_b}, len(w_b) + len(s_b)
     if arm_name == "qa8":
         q = quantize_int4_qa8(mat_f64, group_size=64)
@@ -1352,7 +1434,10 @@ def _pack_linear_weight(
         return {"w": w_b, "s": s_b}, len(w_b) + len(s_b)
     if arm_name == "pqa8":
         g = 128 if k_cols % 128 == 0 else 64
-        q = quantize_pqa8(mat_f64, group_size=g)
+        if calibration_preset == "superalloy-w4a8":
+            q = quantize_pqa8_calibrated_bridge(mat_f64, hessian, group_size=g)
+        else:
+            q = quantize_pqa8(mat_f64, group_size=g)
         w_b = np.ascontiguousarray(q.q_u4, dtype=np.uint8).tobytes()
         s1_b = np.ascontiguousarray(q.s1, dtype=np.float32).tobytes()
         s2_b = np.ascontiguousarray(q.s2, dtype=np.uint8).tobytes()
@@ -1450,6 +1535,22 @@ def _make_fast_full_scale_blobs(
         z2_b = full_z2.tobytes()
         return {"w": w_b, "s1": s1_b, "s2": s2_b, "z2": z2_b}, len(w_b) + len(s1_b) + len(s2_b) + len(z2_b)
 
+    if arm_name == "mxfp8":
+        s_elems_fp8 = align_up(k_cols, 128)
+        proto_w = rng.integers(0, 120, size=(64, s_elems_fp8), dtype=np.uint8)
+        proto_sign = rng.integers(0, 2, size=(64, s_elems_fp8), dtype=np.uint8) << np.uint8(7)
+        proto_w = proto_w | proto_sign
+        reps = (n_rows + 63) // 64
+        full_w = np.tile(proto_w, (reps, 1))[:n_rows].copy()
+        if s_elems_fp8 > k_cols:
+            full_w[:, k_cols:] = 0
+        full_s = np.full((n_rows, s_elems_fp8 // 32), 118 + (layer_idx % 3), dtype=np.uint8)
+        if s_elems_fp8 > k_cols:
+            full_s[:, k_cols // 32 :] = 0
+        w_b = full_w.tobytes()
+        s_b = full_s.tobytes()
+        return {"w": w_b, "s": s_b}, len(w_b) + len(s_b)
+
     raise ValueError(f"Unsupported Stage 0 arm: {arm_name!r}")
 
 
@@ -1465,6 +1566,8 @@ def _build_transformer_ops(
     pso_map: dict[str, int],
     scratch_layout: dict[str, int],
     num_kv_pages: int,
+    kv_precision: str = "auto",
+    proj_arm_overrides: dict[str, str] | None = None,
     kv_len_for_flash: int = 0,
     q_offset_for_flash: int = 0,
     num_splits: int = 1,
@@ -1487,7 +1590,8 @@ def _build_transformer_ops(
     Q_dim = Hq * D
     KV_dim = Hkv * D
     V = cfg.vocab_size
-    kv_suffix = "bf16" if arm_name == "bf16" else "fp8"
+    kv_suffix = _resolve_exporter_kv_precision(arm_name, kv_precision)
+    overrides = proj_arm_overrides or {}
     param_aid = alloc_ids["params.table"]
     scratch_aid = alloc_ids["scratch_arena"]
 
@@ -1508,7 +1612,8 @@ def _build_transformer_ops(
         barrier: int = 2,
     ) -> None:
         """Emit linear projection: writes FP32 to ``(out_aid, out_off)`` (or BF16 if ``out_bf16_direct``)."""
-        if is_bf16_exempt or arm_name == "bf16":
+        eff_arm = overrides.get(prefix, arm_name)
+        if is_bf16_exempt or eff_arm == "bf16":
             w_aid = alloc_ids[f"{prefix}.w"]
             p_aid, p_off = _p(
                 f"gemm_{m}_{n_out}_{k_in}",
@@ -1563,7 +1668,7 @@ def _build_transformer_ops(
                     )
             return
 
-        if arm_name == "w8a8_int8":
+        if eff_arm == "w8a8_int8":
             s_elems_i8 = align_up(k_in, 128)
             w_aid = alloc_ids[f"{prefix}.w"]
             s_aid = alloc_ids[f"{prefix}.s"]
@@ -1642,7 +1747,7 @@ def _build_transformer_ops(
                 )
             return
 
-        if arm_name == "pqa8":
+        if eff_arm == "pqa8":
             s_elems_pqa8 = align_up(k_in, 256)
             a_stride_i8 = align_up(k_in, 128)
             g = 128 if k_in % 128 == 0 else 64
@@ -1730,10 +1835,69 @@ def _build_transformer_ops(
                 )
             return
 
+        if eff_arm == "mxfp8":
+            s_elems_fp8 = align_up(k_in, 128)
+            scale_stride = s_elems_fp8 // 32
+            w_aid = alloc_ids[f"{prefix}.w"]
+            s_aid = alloc_ids[f"{prefix}.s"]
+            ap_aid, ap_off = _p(
+                f"act_mxfp8_{m}_{k_in}",
+                grain.pack_act_prep_params(m, k_in, k_in, s_elems_fp8, scale_stride, 32),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["act_pack_mxfp8"],
+                    ((scale_stride + 127) // 128, m, 1),
+                    (128, 1, 1),
+                    [
+                        (0, in_aid, in_off),
+                        (1, scratch_aid, scratch_layout["act_i8"]),
+                        (2, scratch_aid, scratch_layout["act_mxfp8_scales"]),
+                        (3, ap_aid, ap_off),
+                    ],
+                    barrier_before=2 if barrier == 0 else barrier,
+                )
+            )
+            if m <= 32:
+                tm, tn = 32, 32
+            elif m <= 64 and n_out < 64:
+                tm, tn = 64, 32
+            elif m <= 256:
+                tm, tn = 64, 64
+            else:
+                tm, tn = 128, 64
+            fn = f"gemm_mxfp8_a8_{tm}x{tn}"
+            if fn not in pso_map:
+                tm, tn = (64, 64) if (m >= 64 and n_out >= 64 and "gemm_mxfp8_a8_64x64" in pso_map) else (32, 32)
+                fn = f"gemm_mxfp8_a8_{tm}x{tn}"
+            gp_aid, gp_off = _p(
+                f"gemm_mxfp8_{m}_{n_out}_{k_in}",
+                grain.pack_gemm_params(
+                    m, n_out, k_in, s_elems_fp8, s_elems_fp8, n_out, scale_stride, scale_stride
+                ),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map[fn],
+                    ((n_out + tn - 1) // tn, (m + tm - 1) // tm, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["act_i8"]),
+                        (1, scratch_aid, scratch_layout["act_mxfp8_scales"]),
+                        (2, w_aid, 0),
+                        (3, s_aid, 0),
+                        (4, out_aid, out_off),
+                        (5, gp_aid, gp_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            return
+
         s_elems = align_up(k_in, 256)
         w_aid = alloc_ids[f"{prefix}.w"]
         s_aid = alloc_ids[f"{prefix}.s"]
-        if arm_name == "mxfp4":
+        if eff_arm == "mxfp4":
             if m <= 8:
                 bm = 1 if m == 1 else 4
                 fn = f"qmv4_mxfp4_bm{bm}"
@@ -1800,7 +1964,7 @@ def _build_transformer_ops(
                 )
             return
 
-        if arm_name == "qa8":
+        if eff_arm == "qa8":
             b_aid = alloc_ids[f"{prefix}.b"]
             if m <= 8:
                 bm = 1 if m == 1 else 4
@@ -1849,7 +2013,7 @@ def _build_transformer_ops(
                 )
             return
 
-        raise ValueError(f"Unsupported arm {arm_name!r}")
+        raise ValueError(f"Unsupported arm {eff_arm!r}")
 
     # 1. Embedding lookup: token_ids[M] -> residual[M, H] (BF16)
     emb_p_aid, emb_p_off = _p(
@@ -2075,9 +2239,9 @@ def _build_transformer_ops(
                 )
             )
         elif mode == "prefill_flash":
-            # Contiguous BF16 flash_prefill_nax (directly reads k_bf16, v_bf16 when BF16,
-            # or paged FP8 KV when FP8 so FP8 KV round-trip is exact!)
-            if arm_name == "bf16":
+            # Contiguous BF16 flash_prefill_nax when BF16 KV, or paged quantized KV
+            # (fp8 / 4o6) so quantized KV round-trip is exact.
+            if kv_suffix == "bf16":
                 ops.append(
                     _dispatch_op(
                         pso_map["flash_prefill_nax_bf16"],
@@ -2096,7 +2260,7 @@ def _build_transformer_ops(
                 )
             else:
                 fp_paged_aid, fp_paged_off = _p(
-                    f"flash_fp8_{m}_{kv_len_for_flash}_{q_offset_for_flash}_{num_kv_pages}",
+                    f"flash_{kv_suffix}_{m}_{kv_len_for_flash}_{q_offset_for_flash}_{num_kv_pages}",
                     grain.pack_flash_prefill_params(
                         m, kv_len_for_flash, q_offset_for_flash, Hq, Hkv, D,
                         Q_dim, KV_dim, KV_dim, Q_dim, cfg.page_tokens, 1,
@@ -2105,7 +2269,7 @@ def _build_transformer_ops(
                 )
                 ops.append(
                     _dispatch_op(
-                        pso_map["flash_prefill_nax_fp8"],
+                        pso_map[f"flash_prefill_nax_{kv_suffix}"],
                         ((m + 31) // 32, Hq, 1),
                         (128, 1, 1),
                         [
@@ -2373,6 +2537,7 @@ def _compute_scratch_layout(cfg: Qwen3DenseConfig, max_m: int, max_splits: int =
         "partial_lse": _alloc(max_m * max_splits * cfg.num_attention_heads * 4),
         "act_half": _alloc(max_m * max_k_pad * 2),
         "act_i8": _alloc(max_m * max_k_pad),
+        "act_mxfp8_scales": _alloc(max_m * (max_k_pad // 32)),
         "act_row_scales": _alloc(max_m * 4),
         "lin_f32_tmp": _alloc(max_m * max(Q_dim, KV_dim, H) * 4),
     }
@@ -2383,6 +2548,10 @@ def export_stage0_ingot(
     *,
     output_path: str | Path,
     arm_name: str = "mxfp4",
+    kv_precision: str = "auto",
+    calibration_preset: str | None = None,
+    calibration_tokens: list[int] | None = None,
+    promote_layers_to_int8: tuple[int, ...] | list[int] = (),
     config: Qwen3DenseConfig = QWEN3_4B_GEOMETRY,
     output_format: str = "packed",
     checkpoint_dir: str | Path | None = None,
@@ -2405,7 +2574,13 @@ def export_stage0_ingot(
         raise ValueError(
             f"Unsupported source_format {source_format!r}; expected 'hf', 'mlx_affine', or 'gguf'"
         )
+    if calibration_preset is not None and calibration_preset not in VALID_CALIBRATION_PRESETS:
+        raise ValueError(
+            f"Unsupported calibration_preset {calibration_preset!r}; expected None or one of "
+            f"{sorted(VALID_CALIBRATION_PRESETS)}"
+        )
     arm = QWEN3_DENSE_RECIPE.get_arm(arm_name)
+    resolved_kv = _resolve_exporter_kv_precision(arm_name, kv_precision)
     out_path = Path(output_path)
 
     # 1. Load or synthesize weights
@@ -2507,16 +2682,87 @@ def export_stage0_ingot(
     else:
         weight_bytes_per_decode_step += emb_raw_n
 
+    # Optional streaming layer-by-layer calibration state (processes 1 layer at a time -> <12 GiB RAM)
+    promoted_layer_set = {int(idx) for idx in promote_layers_to_int8}
+    proj_arm_overrides: dict[str, str] = {}
+    calib_hidden: torch.Tensor | None = None
+    calib_pos: torch.Tensor | None = None
+    calib_cos: torch.Tensor | None = None
+    calib_sin: torch.Tensor | None = None
+    calib_num_tokens = 0
+    need_hessians = calibration_preset in ("superalloy-mxfp4", "superalloy-w4a8")
+
+    if calibration_preset is not None and hf_weights is not None:
+        if calibration_tokens is not None:
+            calib_toks = [int(t) for t in calibration_tokens]
+        else:
+            calib_toks = tokenize_calibration_corpus(
+                tokenizer_bytes,
+                config.vocab_size,
+                num_tokens=min(512, config.context_limit),
+                synthetic=(checkpoint_dir is None),
+            )
+        calib_num_tokens = len(calib_toks)
+        c_dtype = hf_weights.embed_tokens.dtype
+        c_device = hf_weights.embed_tokens.device
+        tok_t = torch.tensor(calib_toks, dtype=torch.long, device=c_device)
+        calib_pos = torch.arange(calib_num_tokens, dtype=torch.long, device=c_device)
+        calib_cos, calib_sin = precompute_rope_cos_sin(
+            config.head_dim,
+            max(calib_num_tokens + 16, 64),
+            rope_theta=config.rope_theta,
+            dtype=c_dtype,
+            device=c_device,
+        )
+        with torch.no_grad():
+            calib_hidden = torch.nn.functional.embedding(tok_t, hf_weights.embed_tokens)
+
     # Per-layer weights
     for l in range(config.num_hidden_layers):
         lp = f"L{l}"
         if hf_weights is not None:
             lw = hf_weights.layers[l]
+            h_in: np.ndarray | None = None
+            h_o: np.ndarray | None = None
+            h_post: np.ndarray | None = None
+            h_down: np.ndarray | None = None
+            lw_eff = lw
+
+            if calibration_preset is not None and calib_hidden is not None:
+                assert calib_pos is not None and calib_cos is not None and calib_sin is not None
+                calib_hidden, layer_stats = forward_one_layer_collect_stats(
+                    config,
+                    lw,
+                    calib_hidden,
+                    calib_pos,
+                    calib_cos,
+                    calib_sin,
+                    collect_hessians=need_hessians,
+                )
+                if calibration_preset in ("superalloy-int8", "superalloy-w4a8"):
+                    lw_eff, sq_scales = apply_smoothquant_to_block(
+                        lw,
+                        act_absmax_in=layer_stats.act_absmax_in,
+                        act_absmax_post=layer_stats.act_absmax_post,
+                        act_absmax_down=layer_stats.act_absmax_down,
+                        alpha=0.5,
+                    )
+                    h_in = _rescale_hessian(layer_stats.h_in, sq_scales["s_in"])
+                    h_o = layer_stats.h_o
+                    h_post = _rescale_hessian(layer_stats.h_post, sq_scales["s_post"])
+                    h_down = _rescale_hessian(layer_stats.h_down, sq_scales["s_down"])
+                else:
+                    h_in = layer_stats.h_in
+                    h_o = layer_stats.h_o
+                    h_post = layer_stats.h_post
+                    h_down = layer_stats.h_down
+                del layer_stats
+
             norm_items = [
-                ("input_layernorm", lw.input_layernorm),
-                ("q_norm", lw.q_norm),
-                ("k_norm", lw.k_norm),
-                ("post_attention_layernorm", lw.post_attention_layernorm),
+                ("input_layernorm", lw_eff.input_layernorm),
+                ("q_norm", lw_eff.q_norm),
+                ("k_norm", lw_eff.k_norm),
+                ("post_attention_layernorm", lw_eff.post_attention_layernorm),
             ]
             for nname, ntensor in norm_items:
                 raw_n = np.ascontiguousarray(ntensor.detach().cpu().numpy(), dtype=np.float32).tobytes()
@@ -2525,22 +2771,34 @@ def export_stage0_ingot(
                 weight_bytes_per_decode_step += len(raw_n)
 
             proj_items = [
-                ("q_proj", lw.q_proj, False),
-                ("k_proj", lw.k_proj, True),
-                ("v_proj", lw.v_proj, True),
-                ("o_proj", lw.o_proj, False),
-                ("gate_proj", lw.gate_proj, False),
-                ("up_proj", lw.up_proj, False),
-                ("down_proj", lw.down_proj, False),
+                ("q_proj", lw_eff.q_proj, False, h_in),
+                ("k_proj", lw_eff.k_proj, True, None),
+                ("v_proj", lw_eff.v_proj, True, None),
+                ("o_proj", lw_eff.o_proj, False, h_o),
+                ("gate_proj", lw_eff.gate_proj, False, h_post),
+                ("up_proj", lw_eff.up_proj, False, h_post),
+                ("down_proj", lw_eff.down_proj, False, h_down),
             ]
-            for pname, ptensor, exempt in proj_items:
+            for pname, ptensor, exempt, proj_h in proj_items:
+                proj_key = f"{lp}.{pname}"
+                eff_arm = arm_name
+                if not exempt and l in promoted_layer_set and arm_name == "pqa8":
+                    eff_arm = "w8a8_int8"
+                    proj_arm_overrides[proj_key] = eff_arm
                 blobs, raw_n = _pack_linear_weight(
-                    ptensor.detach().cpu().numpy(), arm_name, is_bf16_exempt=exempt
+                    ptensor.detach().cpu().numpy(),
+                    eff_arm,
+                    is_bf16_exempt=exempt,
+                    hessian=proj_h,
+                    calibration_preset=calibration_preset,
                 )
                 for suf, bdata in blobs.items():
-                    _add_persistent(f"{lp}.{pname}.{suf}", bdata)
+                    _add_persistent(f"{proj_key}.{suf}", bdata)
                 total_weight_bytes += raw_n
                 weight_bytes_per_decode_step += raw_n
+
+            # Free per-layer Hessians immediately so peak calibration RAM stays < 12 GiB.
+            del h_in, h_o, h_post, h_down, lw_eff
         else:
             for nname, dim in [
                 ("input_layernorm", config.hidden_size),
@@ -2586,8 +2844,8 @@ def export_stage0_ingot(
         max_scratch_tokens = max(max_scratch_tokens, 256)
     T = STAGE0_COMPLETION_TOKEN_CAPACITY_T
     cont_spec = build_qwen3_continuation_layout(config, max_active=max_active, snapshot_rows=max(num_state_rows - max_active - 1, 4))
-    kv_elem_bytes = 2 if arm_name == "bf16" else 1
-    kv_unit_bytes = config.page_tokens * config.num_key_value_heads * config.head_dim * kv_elem_bytes
+    kv_elem_bytes = 2 if resolved_kv == "bf16" else 1
+    kv_unit_bytes = kv_unit_bytes_for_precision(resolved_kv, config)
     eos_id, eos_ids = _resolve_eos_token_ids(
         Path(checkpoint_dir) if checkpoint_dir is not None else None,
         config.vocab_size,
@@ -2703,7 +2961,9 @@ def export_stage0_ingot(
     param_arena = _ParamArena()
 
     # 4. Build compile specs & SerializedProgramBundle
-    compile_specs, pipeline_specs = _build_kernel_source_specs(arm_name=arm_name)
+    compile_specs, pipeline_specs = _build_kernel_source_specs(
+        arm_name=arm_name, kv_precision=resolved_kv
+    )
     pso_map = {spec["archive_label"]: idx for idx, spec in enumerate(pipeline_specs)}
 
     programs_serialized: list[dict[str, Any]] = []
@@ -2811,6 +3071,8 @@ def export_stage0_ingot(
                     pso_map=pso_map,
                     scratch_layout=scratch_layout,
                     num_kv_pages=max_kv_pages_contract,
+                    kv_precision=resolved_kv,
+                    proj_arm_overrides=proj_arm_overrides,
                     num_splits=1,
                     include_lm_head=is_terminal_prefill,
                     include_final_norm=is_terminal_prefill,
@@ -2881,6 +3143,8 @@ def export_stage0_ingot(
                     pso_map=pso_map,
                     scratch_layout=scratch_layout,
                     num_kv_pages=max_kv_pages_contract,
+                    kv_precision=resolved_kv,
+                    proj_arm_overrides=proj_arm_overrides,
                     num_splits=1,
                     include_lm_head=True,
                     include_save_hidden=False,
@@ -3002,6 +3266,8 @@ def export_stage0_ingot(
             pso_map=pso_map,
             scratch_layout=scratch_layout,
             num_kv_pages=num_kv_pages,
+            kv_precision=resolved_kv,
+            proj_arm_overrides=proj_arm_overrides,
             num_splits=1,
             include_lm_head=True,
             include_save_hidden=False,
@@ -3031,6 +3297,8 @@ def export_stage0_ingot(
             pso_map=pso_map,
             scratch_layout=scratch_layout,
             num_kv_pages=num_kv_pages,
+            kv_precision=resolved_kv,
+            proj_arm_overrides=proj_arm_overrides,
             kv_len_for_flash=min(16, max_scratch_tokens),
             q_offset_for_flash=0,
             include_lm_head=True,
@@ -3096,7 +3364,7 @@ def export_stage0_ingot(
                 resolved_model_id = "Qwen/Qwen3-4B"
 
         identity_hash = hashlib.blake2b(
-            f"{resolved_model_id}|{arm.name}|L{config.num_hidden_layers}|H{config.hidden_size}".encode("utf-8"),
+            f"{resolved_model_id}|{arm.name}|{resolved_kv}|{calibration_preset or 'rtn'}|L{config.num_hidden_layers}|H{config.hidden_size}".encode("utf-8"),
             digest_size=12,
         ).hexdigest()
 
@@ -3227,7 +3495,15 @@ def export_stage0_ingot(
             "model_id": resolved_model_id,
             "tokenizer_json_bytes": len(tokenizer_bytes),
             "chat_template_bytes": len(chat_template_bytes),
+            "kv_precision": resolved_kv,
+            "kv_unit_bytes": kv_unit_bytes,
+            "calibration_preset": calibration_preset,
+            "calibration_tokens": calib_num_tokens,
+            "proj_arm_overrides": proj_arm_overrides,
         },
+        kv_precision=resolved_kv,
+        kv_unit_bytes=kv_unit_bytes,
+        calibration_preset=calibration_preset,
     )
 
 
@@ -3266,6 +3542,10 @@ class Stage0MetalRunner:
         self.bundle = bundle
         self.cfg = bundle.config
         self.arm_name = bundle.arm_name
+        self.kv_precision = bundle.kv_precision
+        self.proj_arm_overrides: dict[str, str] = dict(
+            bundle.extra_metadata.get("proj_arm_overrides", {})
+        )
         self.alloc_ids = dict(bundle.alloc_ids)
         self.scratch_layout: dict[str, int] = dict(bundle.extra_metadata["scratch_layout"])
         self.max_pages_per_seq: int = int(bundle.extra_metadata.get("max_pages_per_seq", 16))
@@ -3294,10 +3574,14 @@ class Stage0MetalRunner:
 
         # Allocate dynamic KV_PAGES planes (one K + one V per layer)
         self.kv_unit_bytes = (
-            self.cfg.page_tokens
-            * self.cfg.num_key_value_heads
-            * self.cfg.head_dim
-            * bundle.kv_elem_bytes
+            bundle.kv_unit_bytes
+            if bundle.kv_unit_bytes > 0
+            else (
+                self.cfg.page_tokens
+                * self.cfg.num_key_value_heads
+                * self.cfg.head_dim
+                * bundle.kv_elem_bytes
+            )
         )
         plane_bytes = bundle.num_kv_pages * self.kv_unit_bytes
         for l in range(self.cfg.num_hidden_layers):
@@ -3431,6 +3715,8 @@ class Stage0MetalRunner:
             pso_map=self.pso_map,
             scratch_layout=self.scratch_layout,
             num_kv_pages=self.bundle.num_kv_pages,
+            kv_precision=self.kv_precision,
+            proj_arm_overrides=self.proj_arm_overrides,
             kv_len_for_flash=kv_len,
             q_offset_for_flash=q_offset,
             include_lm_head=include_lm_head,
@@ -3487,6 +3773,8 @@ class Stage0MetalRunner:
             pso_map=self.pso_map,
             scratch_layout=self.scratch_layout,
             num_kv_pages=self.bundle.num_kv_pages,
+            kv_precision=self.kv_precision,
+            proj_arm_overrides=self.proj_arm_overrides,
             num_splits=num_splits,
             include_lm_head=True,
             include_save_hidden=(save_hidden_rows is not None),
@@ -3536,6 +3824,8 @@ class Stage0MetalRunner:
             pso_map=self.pso_map,
             scratch_layout=self.scratch_layout,
             num_kv_pages=self.bundle.num_kv_pages,
+            kv_precision=self.kv_precision,
+            proj_arm_overrides=self.proj_arm_overrides,
             include_lm_head=True,
             max_pages_per_seq=self.max_pages_per_seq,
         )

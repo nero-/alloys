@@ -20,6 +20,7 @@ from alloys.recipes import (
 from alloys.recipes.qwen3_dense import (
     ARM_BF16,
     ARM_MXFP4,
+    ARM_MXFP8,
     ARM_PQA8,
     ARM_QA8,
     ARM_W8A8_INT8,
@@ -69,6 +70,7 @@ def test_qwen3_three_export_arms() -> None:
         "qa8",
         "w8a8_int8",
         "pqa8",
+        "mxfp8",
     ]
 
     # Arm A: exact BF16 weights + BF16 KV
@@ -112,8 +114,17 @@ def test_qwen3_three_export_arms() -> None:
     assert ARM_PQA8.kv_cache_precision is KvCachePrecision.FP8_E4M3
     assert ARM_PQA8.requires_int8_act_quant_dispatch is True
 
+    # Arm A2 (negative control): OCP MXFP8 g32 linear + exact BF16 K/V, norms & lm_head + FP8 KV
+    assert ARM_MXFP8.linear_precision is WeightPrecision.MXFP8
+    assert ARM_MXFP8.weight_group_size == 32
+    assert ARM_MXFP8.scale_dtype == "ue8m0"
+    assert ARM_MXFP8.kv_proj_precision is WeightPrecision.BF16
+    assert ARM_MXFP8.norm_precision is WeightPrecision.BF16
+    assert ARM_MXFP8.lm_head_precision is WeightPrecision.BF16
+    assert ARM_MXFP8.kv_cache_precision is KvCachePrecision.FP8_E4M3
+
     # Verify tensor map preserves exact BF16 on k_proj, v_proj, norms, and embed_tokens for all quantized arms.
-    for arm in (ARM_MXFP4, ARM_QA8, ARM_W8A8_INT8, ARM_PQA8):
+    for arm in (ARM_MXFP4, ARM_QA8, ARM_W8A8_INT8, ARM_PQA8, ARM_MXFP8):
         tensors = {t.hf_name: t for t in checkpoint_tensor_map(arm)}
         assert tensors["model.embed_tokens.weight"].precision is WeightPrecision.BF16
         assert tensors["model.norm.weight"].precision is WeightPrecision.BF16

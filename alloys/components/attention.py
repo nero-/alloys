@@ -156,9 +156,17 @@ class PreparedPagedGQA:
                     label=f"kv_plane_{plane_alloc.name}",
                 )
             )
+        kv_write_suffix = (
+            "4o6" if self.kv_precision is KvCachePrecision.KV_4O6 else self.kv_precision.value
+        )
+        attn_kv_prec = (
+            "fp8"
+            if self.kv_precision is KvCachePrecision.FP8_E4M3
+            else ("4o6" if self.kv_precision is KvCachePrecision.KV_4O6 else self.kv_precision.value)
+        )
         op_kv_write = recorder.dispatch(
             kernel_name="paged_kv_write",
-            entry_point=f"paged_kv_write_{self.kv_precision.value}",
+            entry_point=f"paged_kv_write_{kv_write_suffix}",
             grid=(num_tokens, self.num_kv_heads, 1),
             tg=(128, 1, 1),
             bindings=tuple(write_bindings),
@@ -172,7 +180,7 @@ class PreparedPagedGQA:
             total_query_tokens=num_tokens,
             num_q_heads=self.num_q_heads,
             head_dim=self.head_dim,
-            kv_precision=self.kv_precision.value,
+            kv_precision=attn_kv_prec,
             is_mixed=is_mixed,
         )
         attn_params = struct.pack(

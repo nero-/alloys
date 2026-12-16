@@ -22,6 +22,7 @@ from alloys.recipes import KvCachePrecision, WeightPrecision
 from alloys.recipes.qwen3_dense import (
     ARM_BF16,
     ARM_MXFP4,
+    ARM_MXFP8,
     ARM_PQA8,
     ARM_QA8,
     ARM_W8A8_INT8,
@@ -307,6 +308,10 @@ def test_qwen3_dense_builder_all_three_arms_33_programs_and_8gib_ceiling(arm) ->
         assert "act_quant_int8_per_row" in breakdown
         assert "gemm_w4a8_longk_128x64" in breakdown
         assert "qmv4_pqa8_bm1" in breakdown
+        assert "paged_kv_write_fp8_e4m3" in breakdown
+    elif arm is ARM_MXFP8:
+        assert "act_pack_mxfp8" in breakdown
+        assert "gemm_mxfp8_a8_64x64" in breakdown
         assert "paged_kv_write_fp8_e4m3" in breakdown
 
     # Contract validates & serializes cleanly to Protobuf wire bytes

@@ -25,9 +25,9 @@ from alloys.recipes import (
 
 
 def test_registry_distinguishes_implemented_and_planned() -> None:
-    assert len(OFFICIAL_RECIPES) == 4
+    assert len(OFFICIAL_RECIPES) == 5
     assert [r.name for r in IMPLEMENTED_RECIPES] == ["qwen3_dense"]
-    assert [r.name for r in PLANNED_RECIPES] == ["gpt_oss", "qwen4_moe", "inkling2"]
+    assert [r.name for r in PLANNED_RECIPES] == ["qwen3_5_gdn", "gpt_oss", "qwen4_moe", "inkling2"]
 
     for recipe in IMPLEMENTED_RECIPES:
         assert recipe.is_implemented
@@ -102,9 +102,9 @@ def test_cli_list_recipes_text_and_json(capsys: pytest.CaptureFixture[str]) -> N
     assert rc_json == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["implemented_count"] == 1
-    assert payload["planned_count"] == 3
+    assert payload["planned_count"] == 4
     names = [r["name"] for r in payload["recipes"]]
-    assert names == ["qwen3_dense", "gpt_oss", "qwen4_moe", "inkling2"]
+    assert names == ["qwen3_dense", "qwen3_5_gdn", "gpt_oss", "qwen4_moe", "inkling2"]
 
     rc_impl = cli.main(["--list-recipes", "--implemented-only", "--json"])
     assert rc_impl == 0

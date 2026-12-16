@@ -34,6 +34,7 @@ from alloys.recipes._types import (
     align_up,
 )
 from alloys.recipes.qwen3_dense.spec import QWEN3_DENSE_RECIPE
+from alloys.recipes.qwen3_5_gdn.reference import QWEN3_5_GDN_RECIPE
 
 # Metadata-only planned stubs for Stage 1–2 architecture matching (PLAN.md §6).
 # Strictly ``RecipeStatus.PLANNED`` with ``implemented_module=None`` — no fake
@@ -105,6 +106,7 @@ _PLANNED_INKLING2_RECIPE = RecipeDeclaration(
 
 OFFICIAL_RECIPES: tuple[RecipeDeclaration, ...] = (
     QWEN3_DENSE_RECIPE,
+    QWEN3_5_GDN_RECIPE,
     _PLANNED_GPT_OSS_RECIPE,
     _PLANNED_QWEN4_MOE_RECIPE,
     _PLANNED_INKLING2_RECIPE,
@@ -174,6 +176,7 @@ __all__ = [
     "PLANNED_RECIPES",
     "ProgramKind",
     "ProgramSpec",
+    "QWEN3_5_GDN_RECIPE",
     "QWEN3_DENSE_RECIPE",
     "QuantArmSpec",
     "RecipeDeclaration",

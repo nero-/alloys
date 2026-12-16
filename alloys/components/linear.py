@@ -28,12 +28,14 @@ from alloys.recipes._types import (
 from alloys.recipes.qwen3_dense.validation import validate_mxfp_padded_stride
 from alloys.reference.quant_math import (
     MXFP4Tensor,
+    MXFP8Tensor,
     Pqa8Quantized,
     QA8Tensor,
     W8A8Int8Quantized,
     bf16_round,
     quantize_int4_qa8,
     quantize_mxfp4,
+    quantize_mxfp8,
     quantize_pqa8,
     quantize_w8a8_int8,
 )
@@ -359,6 +361,59 @@ class PreparedLinear:
                 z2_handle=z2_handle,
             )
 
+        if precision is WeightPrecision.MXFP8:
+            if in_features % 32 != 0:
+                raise ValueError(f"MXFP8 linear {name!r} requires K % 32 == 0, got K={in_features}")
+            s_elems = align_up(in_features, 128)
+            scale_row_bytes = s_elems // 32
+            validate_mxfp_padded_stride(
+                k_logical=in_features,
+                bits=8,
+                data_row_bytes=s_elems,
+                scale_row_bytes=scale_row_bytes,
+                has_ue8m0_scale_plane=True,
+                transpose_right=True,
+            )
+            w_handle = persistent_empty(
+                storage,
+                name=f"{name}.weight_mxfp8",
+                shape=(out_features, s_elems),
+                dtype="fp8_e4m3",
+                alignment=INGOT_PAGE_ALIGN_BYTES,
+            )
+            s_handle = persistent_empty(
+                storage,
+                name=f"{name}.scales_ue8m0",
+                shape=(out_features, scale_row_bytes),
+                dtype="ue8m0",
+                alignment=INGOT_PAGE_ALIGN_BYTES,
+            )
+            td = catalog.register_tensor_desc(
+                name=f"{name}.tensor_mxfp8",
+                dtype="fp8_e4m3",
+                dimensions=(in_features, out_features),
+                strides=(1, s_elems),
+                data_allocation_id=w_handle.allocation_id,
+                data_byte_offset=0,
+                scale_plane=ScalePlaneDescRecord(
+                    scale_allocation_id=s_handle.allocation_id,
+                    scale_byte_offset=0,
+                    scale_row_stride_bytes=scale_row_bytes,
+                    block_size=32,
+                ),
+            )
+            return cls(
+                name=name,
+                in_features=in_features,
+                out_features=out_features,
+                precision=precision,
+                group_size=32,
+                s_elems=s_elems,
+                weight_handle=w_handle,
+                scale_handle=s_handle,
+                tensor_desc=td,
+            )
+
         raise ValueError(f"Unsupported PreparedLinear precision: {precision}")
 
     def pack_weights_from_float(self, w_float: np.ndarray) -> dict[str, bytes]:
@@ -422,6 +477,23 @@ class PreparedLinear:
                 self.scale_handle.name: q_pqa8.s1.tobytes(),
                 self.s2_handle.name: q_pqa8.s2.tobytes(),
                 self.z2_handle.name: q_pqa8.z2.tobytes(),
+            }
+        if self.precision is WeightPrecision.MXFP8:
+            q_fp8: MXFP8Tensor = quantize_mxfp8(arr)
+            validate_mxfp_padded_stride(
+                k_logical=self.in_features,
+                bits=8,
+                data_row_bytes=q_fp8.packed.shape[1],
+                scale_row_bytes=q_fp8.scales.shape[1],
+                has_ue8m0_scale_plane=True,
+                transpose_right=True,
+                packed_data=q_fp8.packed,
+                scale_data=q_fp8.scales,
+            )
+            assert self.scale_handle is not None
+            return {
+                self.weight_handle.name: q_fp8.packed.tobytes(),
+                self.scale_handle.name: q_fp8.scales.tobytes(),
             }
         raise ValueError(f"Unsupported pack precision: {self.precision}")
 
@@ -531,6 +603,11 @@ class PreparedLinear:
             i8_bytes = align_up(m * a_stride, 256)
             scale_bytes = align_up(m * (self.in_features // 64) * 2, 256)
             return i8_bytes + scale_bytes
+        if tactic.prepass_kernel == "act_pack_mxfp8":
+            a_stride = align_up(self.in_features, 128)
+            data_bytes = align_up(m * a_stride, 256)
+            scale_bytes = align_up(m * (a_stride // 32), 256)
+            return data_bytes + scale_bytes
         return 0
 
     def record(
@@ -564,9 +641,18 @@ class PreparedLinear:
             if tactic.prepass_kernel == "act_quant_int8_per_row":
                 out_stride = align_up(self.in_features, 128)
                 prepass_act_bytes = align_up(m * out_stride, 256)
+                scale_stride = 1
+                group_size = 0
+            elif tactic.prepass_kernel == "act_pack_mxfp8":
+                out_stride = align_up(self.in_features, 128)
+                prepass_act_bytes = align_up(m * out_stride, 256)
+                scale_stride = out_stride // 32
+                group_size = 32
             else:
                 out_stride = self.in_features
                 prepass_act_bytes = align_up(m * self.in_features * 2, 256)
+                scale_stride = 1
+                group_size = 0
 
             act_out_b = SymbolicArgBinding.buffer(
                 1,
@@ -585,8 +671,8 @@ class PreparedLinear:
                 k=self.in_features,
                 in_stride=self.in_features,
                 out_stride=out_stride,
-                scale_stride=1,
-                group_size=0,
+                scale_stride=scale_stride,
+                group_size=group_size,
             )
             prepass_op = recorder.dispatch(
                 kernel_name=tactic.prepass_kernel,
@@ -816,6 +902,37 @@ class PreparedLinear:
                     SymbolicArgBinding.buffer(5, self.z2_handle.allocation_id, 0, label="B_z2_u8"),
                     SymbolicArgBinding.buffer(6, output_binding.allocation_id or 0, output_binding.byte_offset, label="C_f32"),
                 )
+        elif self.precision is WeightPrecision.MXFP8:
+            assert self.scale_handle is not None
+            assert prepass_scratch_binding is not None and prepass_scratch_binding.allocation_id is not None
+            scale_stride = self.s_elems // 32
+            params = _pack_gemm_params(
+                m=m,
+                n=self.out_features,
+                k=self.in_features,
+                a_stride=self.s_elems,
+                b_stride=self.s_elems,
+                c_stride=self.out_features,
+                a_scale_stride=scale_stride,
+                b_scale_stride=scale_stride,
+            )
+            bindings = (
+                SymbolicArgBinding.buffer(
+                    0,
+                    prepass_scratch_binding.allocation_id,
+                    prepass_scratch_binding.byte_offset,
+                    label="A_mxfp8",
+                ),
+                SymbolicArgBinding.buffer(
+                    1,
+                    prepass_scratch_binding.allocation_id,
+                    prepass_scratch_binding.byte_offset + prepass_act_bytes,
+                    label="A_ue8m0",
+                ),
+                SymbolicArgBinding.buffer(2, self.weight_handle.allocation_id, 0, label="B_mxfp8"),
+                SymbolicArgBinding.buffer(3, self.scale_handle.allocation_id, 0, label="B_ue8m0"),
+                SymbolicArgBinding.buffer(4, output_binding.allocation_id or 0, output_binding.byte_offset, label="C_f32"),
+            )
         else:
             raise ValueError(f"Unsupported precision: {self.precision}")
 

@@ -2,22 +2,10 @@
 
 from __future__ import annotations
 
-from alloys.recipes.qwen3_dense.builder import (
-    PreparedQwen3Layer,
-    Qwen3DenseProgramBuilder,
-    build_prepared_artifacts,
-)
-from alloys.recipes.qwen3_dense.exporter import (
-    ExportedStage0Bundle,
-    Stage0MetalRunner,
-    export_stage0_ingot,
-    load_external_qwen3_weights,
-    load_hf_frontend_assets,
-    load_hf_qwen3_weights,
-)
 from alloys.recipes.qwen3_dense.spec import (
     ARM_BF16,
     ARM_MXFP4,
+    ARM_MXFP8,
     ARM_PQA8,
     ARM_QA8,
     ARM_W8A8_INT8,
@@ -42,6 +30,9 @@ from alloys.recipes.qwen3_dense.spec import (
     checkpoint_tensor_map,
     default_kv_tokens_for_arm,
     estimate_qwen3_memory_budget,
+    kv_head_bytes_for_precision,
+    kv_unit_bytes_for_precision,
+    resolve_kv_cache_precision,
 )
 from alloys.recipes.qwen3_dense.validation import (
     ConfigValidationError,
@@ -58,14 +49,39 @@ from alloys.recipes.qwen3_dense.validation import (
     validate_safetensors_header_bounds,
     validate_safetensors_quant_contract,
 )
+from alloys.recipes.qwen3_dense.builder import (
+    PreparedQwen3Layer,
+    Qwen3DenseProgramBuilder,
+    build_prepared_artifacts,
+)
+from alloys.recipes.qwen3_dense.calibration import (
+    DEFAULT_CALIBRATION_CORPUS,
+    VALID_CALIBRATION_PRESETS,
+    apply_smoothquant_to_block,
+    apply_smoothquant_to_model,
+    compute_smoothquant_scales_bridge,
+    quantize_mxfp4_calibrated_bridge,
+    quantize_pqa8_calibrated_bridge,
+    tokenize_calibration_corpus,
+)
+from alloys.recipes.qwen3_dense.exporter import (
+    ExportedStage0Bundle,
+    Stage0MetalRunner,
+    export_stage0_ingot,
+    load_external_qwen3_weights,
+    load_hf_frontend_assets,
+    load_hf_qwen3_weights,
+)
 
 __all__ = [
     "ARM_BF16",
     "ARM_MXFP4",
+    "ARM_MXFP8",
     "ARM_PQA8",
     "ARM_QA8",
     "ARM_W8A8_INT8",
     "ConfigValidationError",
+    "DEFAULT_CALIBRATION_CORPUS",
     "ExportedStage0Bundle",
     "INGOT_MAX_HEADER_BYTES",
     "PreparedQwen3Layer",
@@ -90,20 +106,30 @@ __all__ = [
     "Stage0MetalRunner",
     "StrideContractError",
     "TensorContractEntry",
+    "VALID_CALIBRATION_PRESETS",
     "ValidatedMetal4Stride",
     "ValidatedQuantContract",
+    "apply_smoothquant_to_block",
+    "apply_smoothquant_to_model",
     "build_prepared_artifacts",
     "build_qwen3_cache_geometry",
     "build_qwen3_continuation_layout",
     "build_qwen3_program_catalog",
     "checkpoint_tensor_map",
+    "compute_smoothquant_scales_bridge",
     "default_kv_tokens_for_arm",
     "estimate_qwen3_memory_budget",
     "export_stage0_ingot",
+    "kv_head_bytes_for_precision",
+    "kv_unit_bytes_for_precision",
     "load_external_qwen3_weights",
     "load_hf_frontend_assets",
     "load_hf_qwen3_weights",
+    "quantize_mxfp4_calibrated_bridge",
+    "quantize_pqa8_calibrated_bridge",
     "required_outer_stride_elems",
+    "resolve_kv_cache_precision",
+    "tokenize_calibration_corpus",
     "validate_mxfp_padded_stride",
     "validate_qwen3_config",
     "validate_safetensors_header_bounds",

@@ -248,12 +248,34 @@ ARM_PQA8 = QuantArmSpec(
     requires_int8_act_quant_dispatch=True,
 )
 
+ARM_MXFP8 = QuantArmSpec(
+    name="mxfp8",
+    description=(
+        "Arm A2 (Negative Control — OCP MXFP8): OCP MXFP8 (E4M3, g32, UE8M0) linear projections "
+        "(20.81 TF M5 Pro — 3x slower than INT8) + exact BF16 K/V projections, norms & lm_head "
+        "+ FP8 (E4M3) KV cache"
+    ),
+    linear_precision=WeightPrecision.MXFP8,
+    kv_proj_precision=WeightPrecision.BF16,
+    norm_precision=WeightPrecision.BF16,
+    lm_head_precision=WeightPrecision.BF16,
+    embedding_precision=WeightPrecision.BF16,
+    kv_cache_precision=KvCachePrecision.FP8_E4M3,
+    weight_group_size=32,
+    weight_bits_per_param=8.25,
+    kv_bits_per_element=8.5,
+    scale_dtype="ue8m0",
+    requires_bfloat_to_half_pow2_prescale=False,
+    requires_int8_act_quant_dispatch=False,
+)
+
 QWEN3_DENSE_ARMS: tuple[QuantArmSpec, ...] = (
     ARM_BF16,
     ARM_MXFP4,
     ARM_QA8,
     ARM_W8A8_INT8,
     ARM_PQA8,
+    ARM_MXFP8,
 )
 
 
@@ -335,13 +357,76 @@ def build_qwen3_continuation_layout(
     )
 
 
+def _coerce_kv_precision(kv_precision: KvCachePrecision | str) -> KvCachePrecision:
+    """Normalize a ``KvCachePrecision`` enum or CLI string (``bf16``/``fp8``/``4o6``/``int8``)."""
+    if isinstance(kv_precision, KvCachePrecision):
+        return kv_precision
+    key = str(kv_precision).strip().lower()
+    mapping = {
+        "bf16": KvCachePrecision.BF16,
+        "fp8": KvCachePrecision.FP8_E4M3,
+        "fp8_e4m3": KvCachePrecision.FP8_E4M3,
+        "int8": KvCachePrecision.INT8,
+        "4o6": KvCachePrecision.KV_4O6,
+        "4o6kv": KvCachePrecision.KV_4O6,
+    }
+    if key in mapping:
+        return mapping[key]
+    raise ValueError(
+        f"Unsupported kv_precision {kv_precision!r}; expected one of 'bf16', 'fp8', '4o6', 'int8'"
+    )
+
+
+def resolve_kv_cache_precision(
+    arm: QuantArmSpec,
+    kv_precision: KvCachePrecision | str = "auto",
+) -> KvCachePrecision:
+    """Resolve explicit ``kv_precision`` override (or ``'auto'`` -> ``arm.kv_cache_precision``)."""
+    if isinstance(kv_precision, str) and kv_precision.strip().lower() == "auto":
+        return arm.kv_cache_precision
+    return _coerce_kv_precision(kv_precision)
+
+
+def kv_head_bytes_for_precision(
+    kv_precision: KvCachePrecision | str,
+    head_dim: int,
+) -> int:
+    """Contiguous per-head bytes in ``K_cache`` / ``V_cache`` matching ``grain``'s KV layout.
+
+    - ``bf16``: ``2 * D`` bytes (``256 B`` for ``D=128``)
+    - ``fp8`` / ``int8``: ``D`` bytes (``128 B`` for ``D=128``)
+    - ``4o6`` (``4o6kv``): ``9 * (D // 16)`` bytes (``72 B`` for ``D=128``, ``144 B`` for ``D=256``)
+    """
+    resolved = _coerce_kv_precision(kv_precision)
+    if resolved is KvCachePrecision.BF16:
+        return head_dim * 2
+    if resolved in (KvCachePrecision.FP8_E4M3, KvCachePrecision.INT8):
+        return head_dim
+    if resolved is KvCachePrecision.KV_4O6:
+        if head_dim <= 0 or head_dim % 16 != 0:
+            raise ValueError(f"4o6kv requires head_dim % 16 == 0, got {head_dim}")
+        return 9 * (head_dim // 16)
+    raise ValueError(f"Unsupported kv_precision: {resolved}")
+
+
+def kv_unit_bytes_for_precision(
+    kv_precision: KvCachePrecision | str,
+    config: Qwen3DenseConfig = QWEN3_4B_GEOMETRY,
+) -> int:
+    """Exact bytes per physical KV page per plane (K or V) for one transformer layer."""
+    return config.page_tokens * config.num_key_value_heads * kv_head_bytes_for_precision(
+        kv_precision, config.head_dim
+    )
+
+
 def build_qwen3_cache_geometry(
-    kv_precision: KvCachePrecision,
+    kv_precision: KvCachePrecision | str,
     config: Qwen3DenseConfig = QWEN3_4B_GEOMETRY,
     *,
     contiguous_alloc_pages: int = 4,
 ) -> CacheGeometrySpec:
     """Build exact unified ``PageId`` plane geometry for BF16, FP8 (E4M3), INT8, or 4o6kv."""
+    kv_precision = _coerce_kv_precision(kv_precision)
     elems_per_page_per_layer = config.page_tokens * config.num_key_value_heads * config.head_dim
 
     if kv_precision is KvCachePrecision.BF16:
@@ -837,13 +922,17 @@ class Qwen3DenseMemoryBudget:
         return self.total_serving_bytes <= STAGE0_SERVING_RESIDENCY_LIMIT_BYTES
 
 
-def default_kv_tokens_for_arm(arm: QuantArmSpec) -> int:
+def default_kv_tokens_for_arm(
+    arm: QuantArmSpec,
+    *,
+    kv_precision: KvCachePrecision | str = "auto",
+) -> int:
     """Default Stage 0 KV token pool capacity that fits inside the 8 GiB ceiling."""
-    if arm.kv_cache_precision is KvCachePrecision.BF16:
-        # Arm A (BF16 weights = ~7.49 GiB): 2,048 KV tokens (32 pages = 288 MiB) -> ~7.86 GiB <= 8 GiB.
+    resolved_kv = resolve_kv_cache_precision(arm, kv_precision)
+    if resolved_kv is KvCachePrecision.BF16 or arm.linear_precision is WeightPrecision.BF16:
+        # Arm A (BF16 weights = ~7.49 GiB) or BF16 KV override: 2,048 KV tokens -> <= 8 GiB.
         return 2048
-    # Arms B & C (4-bit weights = ~2.8-2.9 GiB, FP8 KV = ~76.5 KiB/tok):
-    # full 32,768 context limit (~2.39 GiB KV) -> ~5.3-5.4 GiB <= 8 GiB!
+    # Quantized weight arms with FP8 or 4o6kv KV fit full 32,768 context limit <= 8 GiB.
     return QWEN3_4B_GEOMETRY.context_limit
 
 
@@ -852,6 +941,7 @@ def estimate_qwen3_memory_budget(
     config: Qwen3DenseConfig = QWEN3_4B_GEOMETRY,
     *,
     kv_tokens: int | None = None,
+    kv_precision: KvCachePrecision | str = "auto",
     max_active: int = STAGE0_MAX_ACTIVE,
     snapshot_rows: int = STAGE0_DEFAULT_SNAPSHOT_ROWS,
     prefill_chunk_size: int = STAGE0_PREFILL_CHUNK_SIZE,
@@ -861,8 +951,9 @@ def estimate_qwen3_memory_budget(
     weights_raw_bytes = sum(t.total_raw_bytes for t in tensors)
     weights_ingot_aligned_bytes = sum(t.aligned_ingot_bytes for t in tensors)
 
-    tokens = default_kv_tokens_for_arm(arm) if kv_tokens is None else kv_tokens
-    cache_geom = build_qwen3_cache_geometry(arm.kv_cache_precision, config)
+    resolved_kv = resolve_kv_cache_precision(arm, kv_precision)
+    tokens = default_kv_tokens_for_arm(arm, kv_precision=resolved_kv) if kv_tokens is None else kv_tokens
+    cache_geom = build_qwen3_cache_geometry(resolved_kv, config)
     kv_cache_bytes = cache_geom.kv_bytes_for_tokens(tokens, align_contiguous_runs=True)
 
     cont_layout = build_qwen3_continuation_layout(
@@ -916,6 +1007,7 @@ def estimate_qwen3_memory_budget(
 __all__ = [
     "ARM_BF16",
     "ARM_MXFP4",
+    "ARM_MXFP8",
     "ARM_PQA8",
     "ARM_QA8",
     "ARM_W8A8_INT8",
@@ -941,4 +1033,7 @@ __all__ = [
     "checkpoint_tensor_map",
     "default_kv_tokens_for_arm",
     "estimate_qwen3_memory_budget",
+    "kv_head_bytes_for_precision",
+    "kv_unit_bytes_for_precision",
+    "resolve_kv_cache_precision",
 ]

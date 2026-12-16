@@ -36,6 +36,7 @@ from alloys.components import (
 )
 from alloys.recipes._types import (
     INGOT_PAGE_ALIGN_BYTES,
+    KvCachePrecision,
     ProgramKind as RecipeProgramKind,
     ProgramSpec,
     QuantArmSpec,
@@ -56,6 +57,7 @@ from alloys.recipes.qwen3_dense.spec import (
     build_qwen3_continuation_layout,
     build_qwen3_program_catalog,
     default_kv_tokens_for_arm,
+    resolve_kv_cache_precision,
 )
 from alloys.recipes.qwen3_dense.validation import validate_qwen3_config
 from smelt.components.capacity import ProgramKind, VisionCapacity
@@ -264,6 +266,7 @@ class Qwen3DenseProgramBuilder:
         max_active: int = STAGE0_MAX_ACTIVE,
         snapshot_rows: int = STAGE0_DEFAULT_SNAPSHOT_ROWS,
         kv_tokens: int | None = None,
+        kv_precision: KvCachePrecision | str = "auto",
         poison_guard_bytes: int = 0,
     ) -> None:
         self.config = config
@@ -274,14 +277,19 @@ class Qwen3DenseProgramBuilder:
         self.selector = KernelTacticSelector(profile=device)
         self.max_active = max_active
         self.snapshot_rows = snapshot_rows
-        self.kv_tokens = default_kv_tokens_for_arm(arm) if kv_tokens is None else kv_tokens
+        self.kv_precision = resolve_kv_cache_precision(arm, kv_precision)
+        self.kv_tokens = (
+            default_kv_tokens_for_arm(arm, kv_precision=self.kv_precision)
+            if kv_tokens is None
+            else kv_tokens
+        )
         self.poison_guard_bytes = poison_guard_bytes
 
         # 1. Dynamic Cache Groups: ContinuationPool (STATE_ROWS) & Unified PageId Planes (KV_PAGES)
         self.cont_spec = build_qwen3_continuation_layout(
             config, max_active=max_active, snapshot_rows=snapshot_rows
         )
-        self.cache_geom_spec = build_qwen3_cache_geometry(arm.kv_cache_precision, config)
+        self.cache_geom_spec = build_qwen3_cache_geometry(self.kv_precision, config)
 
         self.continuation_pool_alloc = storage.allocate_dynamic(
             name="state.continuation_pool",
@@ -444,7 +452,7 @@ class Qwen3DenseProgramBuilder:
                         head_dim=config.head_dim,
                         page_tokens=config.page_tokens,
                         rms_norm_eps=config.rms_norm_eps,
-                        kv_precision=arm.kv_cache_precision,
+                        kv_precision=self.kv_precision,
                         rope=self.rope,
                     ),
                     post_attention_layernorm=PreparedRMSNorm.allocate(
@@ -1189,7 +1197,7 @@ class Qwen3DenseProgramBuilder:
                 resolved_model_id = QWEN3_DENSE_RECIPE.canonical_model_id
 
         identity_hash = hashlib.blake2b(
-            f"{resolved_model_id}|{self.arm.name}|{self.device.hardware_identity}".encode(
+            f"{resolved_model_id}|{self.arm.name}|{self.kv_precision.value}|{self.device.hardware_identity}".encode(
                 "utf-8"
             ),
             digest_size=16,
@@ -1256,6 +1264,7 @@ def _validate_external_source_loader(
 def build_prepared_artifacts(
     *,
     arm_name: str = "mxfp4",
+    kv_precision: KvCachePrecision | str = "auto",
     device: DeviceProfile = M5_PRO_ROOFLINE_PROFILE,
     config: Qwen3DenseConfig | None = None,
     context_limit: int | None = None,
@@ -1309,6 +1318,7 @@ def build_prepared_artifacts(
         device=device,
         max_active=resolved_max_active,
         snapshot_rows=resolved_snapshots,
+        kv_precision=kv_precision,
         poison_guard_bytes=poison_guard_bytes,
     )
     builder.build_all_programs()
@@ -1319,6 +1329,7 @@ def build_prepared_artifacts(
         "recipe": QWEN3_DENSE_RECIPE.name,
         "model_id": contract.model_id,
         "arm": arm.name,
+        "kv_precision": builder.kv_precision.value,
         "source_format": source_format,
         "kv_tokens_planned": builder.kv_tokens,
         "serving_residency_limit_bytes": STAGE0_SERVING_RESIDENCY_LIMIT_BYTES,

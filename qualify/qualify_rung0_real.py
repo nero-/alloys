@@ -35,7 +35,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import superalloy_crucible as crucible
@@ -77,6 +77,70 @@ GATE_MIN_TOP1_8B: float = 0.97
 GATE_MAX_REL_PPL_DELTA_4B: float = 0.025
 GATE_MAX_REL_PPL_DELTA_8B: float = 0.005
 GATE_MAX_RESIDENCY_GIB: float = 8.0
+
+
+class ShootoutArmSpec(NamedTuple):
+    """Single candidate arm in the Week 2 ``report.md §5.2`` shootout matrix."""
+
+    label: str
+    arm_name: str
+    kv_precision: str
+    calibration_preset: str | None = None
+    is_negative_control: bool = False
+
+
+# Week 2 Rung 0 Shootout Arms (report.md §5.2: A0..A6; A7 is Qwen4-35B-A3B NVFP4 QAD in Week 4).
+WEEK2_SHOOTOUT_ARMS: tuple[ShootoutArmSpec, ...] = (
+    ShootoutArmSpec("A0_bf16", "bf16", "bf16", None, False),
+    ShootoutArmSpec("A1_int8_cal", "w8a8_int8", "4o6", "superalloy-int8", False),
+    ShootoutArmSpec("A2_mxfp8_ctrl", "mxfp8", "fp8", None, True),
+    ShootoutArmSpec("A3_mxfp4_rtn", "mxfp4", "4o6", None, False),
+    ShootoutArmSpec("A4_mxfp4_cal", "mxfp4", "4o6", "superalloy-mxfp4", False),
+    ShootoutArmSpec("A5_qa8_rtn", "qa8", "4o6", None, False),
+    ShootoutArmSpec("A6_pqa8_cal", "pqa8", "4o6", "superalloy-w4a8", False),
+)
+
+_AUTO_CALIBRATION_BY_ARM: dict[str, str | None] = {
+    "bf16": None,
+    "w8a8_int8": "superalloy-int8",
+    "mxfp8": None,
+    "mxfp4": "superalloy-mxfp4",
+    "qa8": None,
+    "pqa8": "superalloy-w4a8",
+}
+
+
+def _resolve_calibration_preset(arm_name: str, calibration_preset: str) -> str | None:
+    key = calibration_preset.strip().lower()
+    if key in ("none", "", "rtn"):
+        return None
+    if key == "auto":
+        return _AUTO_CALIBRATION_BY_ARM.get(arm_name)
+    return key
+
+
+def format_comparison_markdown(arms_report: dict[str, Any]) -> str:
+    """Render a clean Markdown comparison table for all evaluated arms."""
+    header = (
+        "| arm | kv | cal | mean_kl | p99_kl | top1 | rel_ppl | "
+        "c1_tok_s | prefill_ms | res_gib | gate |"
+    )
+    sep = "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|"
+    rows = [header, sep]
+    for label, entry in arms_report.items():
+        kv = str(entry.get("kv_precision", "auto"))
+        cal = str(entry.get("calibration_preset") or "rtn")
+        gate = "PASS" if entry["gates"]["all_passed"] else "FAIL"
+        if entry.get("is_negative_control"):
+            gate = f"{gate} (ctrl)"
+        rows.append(
+            f"| {label} | {kv} | {cal} | "
+            f"{entry['mean_kl']:.6f} | {entry['p99_kl']:.6f} | "
+            f"{entry['top1_agreement']:.4f} | {entry['rel_ppl_delta']:+.5f} | "
+            f"{entry['c1_decode_tok_s']:.1f} | {entry.get('prefill_ms', 0.0):.2f} | "
+            f"{entry['residency_gib']:.3f} | {gate} |"
+        )
+    return "\n".join(rows)
 
 # Deterministic built-in mixed corpus: technical prose + Python/Rust code + arithmetic reasoning.
 # Zero network dataset fetch required.
@@ -372,9 +436,10 @@ def _evaluate_arm_gates(
     metrics: dict[str, float],
     residency_gib: float,
     serve_smoke_pass: bool | None = None,
+    kv_precision: str = "auto",
 ) -> dict[str, Any]:
     """Evaluate report.md §5.2 promotion thresholds for an arm."""
-    is_4b = arm_name in ("mxfp4", "qa8", "pqa8")
+    is_4b = arm_name in ("mxfp4", "qa8", "pqa8") or kv_precision == "4o6"
     top1_min = GATE_MIN_TOP1_4B if is_4b else GATE_MIN_TOP1_8B
     ppl_max = GATE_MAX_REL_PPL_DELTA_4B if is_4b else GATE_MAX_REL_PPL_DELTA_8B
 
@@ -640,11 +705,12 @@ def _run_teacher_forced_gpu_eval(
     eval_ids: list[int],
     *,
     chunk_size: int = 64,
-) -> np.ndarray:
-    """Run zero-JIT Metal 4 chunked paged prefill over ``eval_ids`` returning ``[N, V]`` logits."""
+) -> tuple[np.ndarray, float]:
+    """Run zero-JIT Metal 4 chunked paged prefill over ``eval_ids`` returning ``([N, V] logits, prefill_ms)``."""
     cfg = runner.cfg
     runner.clear_kv_and_state()
     chunks: list[np.ndarray] = []
+    chunk_ms: list[float] = []
     total = len(eval_ids)
     for start in range(0, total, chunk_size):
         end = min(start + chunk_size, total)
@@ -653,7 +719,8 @@ def _run_teacher_forced_gpu_eval(
         slots = list(range(start, end))
         n_pages = (end + cfg.page_tokens - 1) // cfg.page_tokens
         bt = list(range(n_pages))
-        lg, _ = runner.run_prefill(
+        t0 = time.perf_counter()
+        lg, rep = runner.run_prefill(
             toks,
             pos,
             slots,
@@ -664,13 +731,16 @@ def _run_teacher_forced_gpu_eval(
             include_lm_head=True,
             poison_scratch=True,
         )
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        gpu_us = rep.get("gpu_us") if isinstance(rep, dict) else None
+        chunk_ms.append(float(gpu_us) / 1000.0 if gpu_us is not None and float(gpu_us) > 0.0 else wall_ms)
         assert lg is not None
         if not np.all(np.isfinite(lg)):
             raise RuntimeError(
                 f"Non-finite GPU logits detected on arm {runner.arm_name!r} chunk [{start}:{end})"
             )
         chunks.append(lg)
-    return np.concatenate(chunks, axis=0)
+    return np.concatenate(chunks, axis=0), float(sum(chunk_ms))
 
 
 def _run_sample_generation(
@@ -736,8 +806,11 @@ def run_qualification(
     superalloy_bin: Path,
     receipt_path: Path | None,
     work_dir: Path | None = None,
+    kv_precision: str = "auto",
+    calibration_preset: str = "none",
+    shootout: bool = False,
 ) -> dict[str, Any]:
-    """Execute the full Rung 0 teacher-forced + optional live serving qualification."""
+    """Execute the full Rung 0 teacher-forced + optional live serving / Week 2 shootout qualification."""
     if not synthetic_smoke and checkpoint_dir is None and not download:
         raise ValueError(
             "Must specify one of --checkpoint-dir <path>, --download (with --model-id), or --synthetic-smoke"
@@ -745,9 +818,38 @@ def run_qualification(
     if eval_tokens < 4:
         raise ValueError(f"--eval-tokens must be >= 4, got {eval_tokens}")
 
+    # Build the explicit list of candidate arm runs.
+    run_specs: list[ShootoutArmSpec] = []
+    if shootout:
+        for s in WEEK2_SHOOTOUT_ARMS:
+            eff_kv = s.kv_precision
+            if kv_precision != "auto" and s.arm_name != "bf16":
+                eff_kv = kv_precision
+            run_specs.append(
+                ShootoutArmSpec(
+                    label=s.label,
+                    arm_name=s.arm_name,
+                    kv_precision=eff_kv,
+                    calibration_preset=s.calibration_preset,
+                    is_negative_control=s.is_negative_control,
+                )
+            )
+    else:
+        for arm_name in arms:
+            eff_cal = _resolve_calibration_preset(arm_name, calibration_preset)
+            run_specs.append(
+                ShootoutArmSpec(
+                    label=arm_name,
+                    arm_name=arm_name,
+                    kv_precision=kv_precision,
+                    calibration_preset=eff_cal,
+                    is_negative_control=(arm_name == "mxfp8"),
+                )
+            )
+
     # Validate requested arms up front.
-    for arm_name in arms:
-        QWEN3_DENSE_RECIPE.get_arm(arm_name)
+    for spec in run_specs:
+        QWEN3_DENSE_RECIPE.get_arm(spec.arm_name)
 
     t_start = time.perf_counter()
 
@@ -808,15 +910,19 @@ def run_qualification(
 
     arm_reports: dict[str, Any] = {}
     try:
-        for arm_name in arms:
+        for spec in run_specs:
             t_arm = time.perf_counter()
+            arm_name = spec.arm_name
             arm_spec = QWEN3_DENSE_RECIPE.get_arm(arm_name)
-            budget = estimate_qwen3_memory_budget(arm_spec, cfg)
+            budget = estimate_qwen3_memory_budget(arm_spec, cfg, kv_precision=spec.kv_precision)
 
-            ingot_path = active_work_dir / f"rung0_{arm_name}.safetensors"
+            ingot_path = active_work_dir / f"rung0_{spec.label}.safetensors"
             bundle = export_stage0_ingot(
                 output_path=ingot_path,
                 arm_name=arm_name,
+                kv_precision=spec.kv_precision,
+                calibration_preset=spec.calibration_preset,
+                calibration_tokens=eval_ids if spec.calibration_preset is not None else None,
                 config=cfg,
                 checkpoint_dir=resolved_ckpt if not synthetic_smoke else None,
                 source_format=source_format,
@@ -833,7 +939,9 @@ def run_qualification(
             )
 
             runner = Stage0MetalRunner(bundle)
-            gpu_logits = _run_teacher_forced_gpu_eval(runner, eval_ids, chunk_size=chunk_size)
+            gpu_logits, prefill_ms = _run_teacher_forced_gpu_eval(
+                runner, eval_ids, chunk_size=chunk_size
+            )
             metrics = _compute_distributional_metrics(ref_logits, gpu_logits, eval_ids)
 
             sample_gen = _run_sample_generation(runner, prompt_ids, decode_fn, max_new_tokens=16)
@@ -856,10 +964,13 @@ def run_qualification(
 
             serve_report: dict[str, Any] | None = None
             if serve_smoke:
-                live_ingot_path = active_work_dir / f"rung0_live_{arm_name}.safetensors"
+                live_ingot_path = active_work_dir / f"rung0_live_{spec.label}.safetensors"
                 live_bundle = export_stage0_ingot(
                     output_path=live_ingot_path,
                     arm_name=arm_name,
+                    kv_precision=spec.kv_precision,
+                    calibration_preset=spec.calibration_preset,
+                    calibration_tokens=eval_ids if spec.calibration_preset is not None else None,
                     config=cfg,
                     checkpoint_dir=resolved_ckpt if not synthetic_smoke else None,
                     source_format=source_format,
@@ -888,10 +999,15 @@ def run_qualification(
                 metrics,
                 residency_gib=residency_gib,
                 serve_smoke_pass=(serve_report["passed"] if serve_report is not None else None),
+                kv_precision=bundle.kv_precision,
             )
 
             arm_entry: dict[str, Any] = {
+                "label": spec.label,
                 "arm": arm_name,
+                "kv_precision": bundle.kv_precision,
+                "calibration_preset": spec.calibration_preset,
+                "is_negative_control": spec.is_negative_control,
                 "mean_kl": metrics["mean_kl"],
                 "p99_kl": metrics["p99_kl"],
                 "top1_agreement": metrics["top1_agreement"],
@@ -901,6 +1017,7 @@ def run_qualification(
                 "max_abs_logit_diff": metrics["max_abs_logit_diff"],
                 "c1_decode_tok_s": round(c1_decode_tok_s, 2),
                 "c1_gpu_median_ms": round(gpu_med_ms, 3),
+                "prefill_ms": round(prefill_ms, 2),
                 "effective_bw_gbs": round(eff_bw_gbs, 2),
                 "roofline_pct": round(100.0 * eff_bw_gbs / M0_BW_READ_ROOFLINE_GBS, 2),
                 "residency_gib": round(residency_gib, 4),
@@ -912,19 +1029,23 @@ def run_qualification(
             }
             if serve_report is not None:
                 arm_entry["serve_smoke"] = serve_report
-            arm_reports[arm_name] = arm_entry
+            arm_reports[spec.label] = arm_entry
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
 
-    all_gates_passed = all(bool(r["gates"]["all_passed"]) for r in arm_reports.values())
+    all_gates_passed = all(
+        bool(r["gates"]["all_passed"])
+        for r in arm_reports.values()
+        if not r.get("is_negative_control")
+    )
     # In synthetic-smoke mode, untrained random Gaussian logits have near-uniform top-1 margins,
     # so smoke_passed verifies finite outputs, KL/PPL/residency gates on all arms, and strict
     # all_passed on BF16 (plus serve_smoke if enabled).
     smoke_passed = True
-    for arm_name, r in arm_reports.items():
+    for label, r in arm_reports.items():
         g = r["gates"]
-        if arm_name == "bf16":
+        if r["arm"] == "bf16":
             smoke_passed = smoke_passed and bool(g["all_passed"])
         else:
             smoke_passed = (
@@ -937,11 +1058,16 @@ def run_qualification(
                 and float(r["c1_decode_tok_s"]) > 0.0
             )
 
+    markdown_summary = format_comparison_markdown(arm_reports)
+
     receipt: dict[str, Any] = {
-        "protocol": "rung0-real-checkpoint-v1",
+        "protocol": "rung0-week2-shootout-v1" if shootout else "rung0-real-checkpoint-v1",
         "spec_reference": "research/mac-quantization-strategy/report.md §5.2",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "synthetic_smoke": synthetic_smoke,
+        "shootout": shootout,
+        "kv_precision_override": kv_precision,
+        "calibration_preset_override": calibration_preset,
         "model_id": resolved_model_id,
         "checkpoint_dir": str(resolved_ckpt) if resolved_ckpt is not None else None,
         "source_format": source_format,
@@ -958,8 +1084,9 @@ def run_qualification(
         "eval_tokens": len(eval_ids),
         "reference_forward_seconds": round(ref_elapsed_s, 2),
         "total_elapsed_seconds": round(time.perf_counter() - t_start, 2),
-        "arms_evaluated": list(arms),
+        "arms_evaluated": [s.label for s in run_specs],
         "arms": arm_reports,
+        "markdown_summary": markdown_summary,
         "all_gates_passed": all_gates_passed,
         "smoke_passed": smoke_passed,
     }
@@ -1009,6 +1136,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default="bf16,w8a8_int8,mxfp4,qa8,pqa8",
         help="Comma-separated list of arms to qualify (default: bf16,w8a8_int8,mxfp4,qa8,pqa8).",
+    )
+    parser.add_argument(
+        "--shootout",
+        action="store_true",
+        help=(
+            "Run the full Week 2 report.md §5.2 shootout matrix "
+            "(A0_bf16, A1_int8_cal, A2_mxfp8_ctrl, A3_mxfp4_rtn, A4_mxfp4_cal, A5_qa8_rtn, A6_pqa8_cal)."
+        ),
+    )
+    parser.add_argument(
+        "--kv-precision",
+        type=str,
+        choices=("auto", "bf16", "fp8", "4o6"),
+        default="auto",
+        help="KV cache precision override (default: auto).",
+    )
+    parser.add_argument(
+        "--calibration-preset",
+        type=str,
+        choices=("none", "auto", "superalloy-int8", "superalloy-mxfp4", "superalloy-w4a8"),
+        default="none",
+        help="Offline quantization calibration preset for --arms mode (default: none = RTN).",
     )
     parser.add_argument(
         "--source-format",
@@ -1069,17 +1218,12 @@ def main(argv: list[str] | None = None) -> int:
         superalloy_bin=args.superalloy_bin,
         receipt_path=args.receipt_path,
         work_dir=args.work_dir,
+        kv_precision=args.kv_precision,
+        calibration_preset=args.calibration_preset,
+        shootout=bool(args.shootout),
     )
 
-    for arm_name, entry in receipt["arms"].items():
-        g = entry["gates"]
-        print(
-            f"[rung0] {arm_name:10s} | mean_kl={entry['mean_kl']:.6f} p99_kl={entry['p99_kl']:.6f} "
-            f"top1={entry['top1_agreement']:.4f} rel_ppl={entry['rel_ppl_delta']:+.5f} "
-            f"c1={entry['c1_decode_tok_s']:.1f} tok/s res={entry['residency_gib']:.3f} GiB "
-            f"gates={'PASS' if g['all_passed'] else 'FAIL'}",
-            flush=True,
-        )
+    print(receipt["markdown_summary"], flush=True)
 
     passed = bool(receipt["smoke_passed"] if args.synthetic_smoke else receipt["all_gates_passed"])
     if args.receipt_path is not None:
