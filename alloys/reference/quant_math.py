@@ -846,6 +846,249 @@ def dequantize_4o6kv_fp64(tensor: KV4o6Tensor) -> np.ndarray:
     return (vals * scales).reshape(tensor.original_shape).astype(np.float64, copy=False)
 
 
+# ---------------------------------------------------------------------------
+# 6. Per-Channel Symmetric Long-K W8A8 INT8 ([-127, 127], S_elems=align_up(K,128))
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class W8A8Int8Quantized:
+    """Per-channel symmetric signed INT8 weight tensor for Metal 4 long-K W8A8 NAX.
+
+    Stored as ``int8[N, S_elems]`` in ``[-127, 127]`` where ``S_elems = align_up(K, 128)``
+    with zero-filled padding tail ``[K .. S_elems)`` and per-row FP32 scales ``scales[N]``.
+    Dequantization formula: ``w[n, k] = float64(q_i8[n, k]) * float64(scales[n])``.
+    """
+
+    q_i8: np.ndarray  # int8 [N, S_elems]
+    scales: np.ndarray  # float32 [N]
+    n_rows: int
+    k_logical: int
+    s_elems: int
+
+    @property
+    def packed(self) -> np.ndarray:
+        return self.q_i8
+
+
+def quantize_w8a8_int8(w_f64: np.ndarray) -> W8A8Int8Quantized:
+    """Quantize 2D NT weight ``[N, K]`` (``K % 32 == 0``) to per-channel symmetric INT8 ``[-127, 127]``."""
+    arr = np.asarray(w_f64, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"quantize_w8a8_int8 expects 2D [N, K], got shape {arr.shape}")
+    n_rows, k_logical = arr.shape
+    if k_logical <= 0 or k_logical % 32 != 0:
+        raise ValueError(f"W8A8 INT8 requires K > 0 and K % 32 == 0, got K={k_logical}")
+
+    s_elems = align_up(k_logical, 128)
+    row_amax = np.max(np.abs(arr), axis=-1)
+    scales_f32 = np.where(row_amax > 0.0, row_amax / 127.0, 0.0).astype(np.float32)
+    scales_f64 = scales_f32.astype(np.float64)[:, None]
+    safe_s = np.where(scales_f64 > 0.0, scales_f64, 1.0)
+    q_vals = np.where(
+        scales_f64 > 0.0,
+        np.clip(np.rint(arr / safe_s), -127, 127),
+        0,
+    ).astype(np.int8)
+
+    padded = np.zeros((n_rows, s_elems), dtype=np.int8)
+    padded[:, :k_logical] = q_vals
+    return W8A8Int8Quantized(
+        q_i8=padded,
+        scales=scales_f32,
+        n_rows=n_rows,
+        k_logical=k_logical,
+        s_elems=s_elems,
+    )
+
+
+def dequantize_w8a8_int8(q: W8A8Int8Quantized) -> np.ndarray:
+    """Bit-exact FP64 dequantization of per-channel symmetric ``W8A8Int8Quantized``."""
+    if q.q_i8.dtype != np.int8 or q.q_i8.ndim != 2:
+        raise ValueError(f"Expected 2D int8 q_i8, got shape={q.q_i8.shape}, dtype={q.q_i8.dtype}")
+    if q.scales.dtype != np.float32 or q.scales.shape != (q.n_rows,):
+        raise ValueError(f"Expected float32 scales[{(q.n_rows,)}], got shape={q.scales.shape}, dtype={q.scales.dtype}")
+    if q.s_elems % 128 != 0 or q.q_i8.shape != (q.n_rows, q.s_elems):
+        raise ValueError(f"Invalid W8A8Int8Quantized shape {q.q_i8.shape} for s_elems={q.s_elems}")
+    if q.s_elems > q.k_logical and np.any(q.q_i8[:, q.k_logical :] != 0):
+        raise ValueError("Non-zero padding bytes found in W8A8Int8Quantized tail [K..S_elems)")
+    return (
+        q.q_i8[:, : q.k_logical].astype(np.float64) * q.scales.astype(np.float64)[:, None]
+    ).astype(np.float64, copy=False)
+
+
+# ---------------------------------------------------------------------------
+# 7. QServe Two-Level Progressive W4A8 (`PQA8`, [-119, 119] protective range)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Pqa8Quantized:
+    """QServe two-level progressive W4A8 (``PQA8``) quantized weight tensor.
+
+    Level-1: per-channel FP32 scale ``s1[N]`` mapping weights into protective ``[-119, 119]``.
+    Level-2: per-group ``uint8`` scale ``s2[N, G]`` and zero-point ``z2[N, G]`` in ``0..15``
+    with packed ``UINT4`` codes ``q_u4[N, align_up(K, 256) // 2]`` (low=even, high=odd).
+    Guarantees ``(int(q_u4) - int(z2)) * int(s2) in [-119, 119]`` for every element.
+    """
+
+    q_u4: np.ndarray  # uint8 [N, S_elems // 2]
+    s1: np.ndarray  # float32 [N]
+    s2: np.ndarray  # uint8 [N, G]
+    z2: np.ndarray  # uint8 [N, G] (values in 0..15)
+    n_rows: int
+    k_logical: int
+    s_elems: int
+    group_size: int
+    num_groups: int
+
+    @property
+    def packed(self) -> np.ndarray:
+        return self.q_u4
+
+    def unpack_int8(self) -> np.ndarray:
+        """Exact integer unpack ``(int(q_u4) - int(z2)) * int(s2)`` into ``int8[N, K]`` in ``[-119, 119]``."""
+        if self.q_u4.dtype != np.uint8 or self.q_u4.ndim != 2:
+            raise ValueError(f"Expected 2D uint8 q_u4, got shape={self.q_u4.shape}, dtype={self.q_u4.dtype}")
+        if self.s_elems % 256 != 0 or self.q_u4.shape != (self.n_rows, self.s_elems // 2):
+            raise ValueError(f"Invalid Pqa8Quantized q_u4 shape {self.q_u4.shape} for s_elems={self.s_elems}")
+        if self.s2.shape != (self.n_rows, self.num_groups) or self.z2.shape != (self.n_rows, self.num_groups):
+            raise ValueError(
+                f"s2 {self.s2.shape} / z2 {self.z2.shape} must match {(self.n_rows, self.num_groups)}"
+            )
+        if np.any(self.z2 > 15):
+            raise ValueError("Pqa8Quantized z2 values must lie in [0, 15]")
+
+        nibbles = _unpack_nibbles_even_low(self.q_u4)
+        if self.s_elems > self.k_logical and np.any(nibbles[:, self.k_logical :] != 0):
+            raise ValueError("Non-zero padding nibbles found in Pqa8Quantized tail [K..S_elems)")
+
+        valid_nib = nibbles[:, : self.k_logical].astype(np.int32)
+        group_idx = np.arange(self.k_logical, dtype=np.int64) // self.group_size
+        s2_exp = self.s2[:, group_idx].astype(np.int32)
+        z2_exp = self.z2[:, group_idx].astype(np.int32)
+        w_i8 = (valid_nib - z2_exp) * s2_exp
+        if np.any(w_i8 < -119) or np.any(w_i8 > 119):
+            raise ValueError(
+                f"PQA8 protective range [-119, 119] violated: [{int(w_i8.min())}, {int(w_i8.max())}]"
+            )
+        return w_i8.astype(np.int8)
+
+
+def _eval_pqa8_level2_candidate(
+    blocks: np.ndarray,
+    valid_mask: np.ndarray,
+    neg: np.ndarray,
+    s2_cand: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate a candidate uint8 Level-2 scale ``s2_cand`` under strict ``[-119, 119]`` clamping."""
+    safe_s2 = np.where(s2_cand > 0, s2_cand, 1)
+    z2_cand = np.where(
+        s2_cand > 0,
+        np.clip(np.rint(neg / safe_s2), 0, 15),
+        0,
+    ).astype(np.int32)
+    max_step = np.where(s2_cand > 0, 119 // safe_s2, 0)
+    q_lo = np.maximum(0, z2_cand - max_step)
+    q_hi = np.minimum(15, z2_cand + max_step)
+    q_cand = np.where(
+        s2_cand[..., None] > 0,
+        np.clip(
+            np.rint(blocks / safe_s2[..., None]) + z2_cand[..., None],
+            q_lo[..., None],
+            q_hi[..., None],
+        ),
+        0,
+    ).astype(np.int32)
+    recon = (q_cand - z2_cand[..., None]) * s2_cand[..., None]
+    err = np.sum(np.where(valid_mask, (blocks - recon) ** 2, 0), axis=-1)
+    return q_cand, z2_cand, err
+
+
+def quantize_pqa8(w_f64: np.ndarray, *, group_size: int = 128) -> Pqa8Quantized:
+    """Quantize 2D NT weight ``[N, K]`` to QServe two-level progressive W4A8 (``PQA8``).
+
+    Level 1 maps each output channel into protective ``int8`` range ``[-119, 119]`` via FP32
+    ``s1[N]``. Level 2 quantizes each group of ``group_size in {64, 128}`` elements into packed
+    ``UINT4`` codes ``q_u4`` with ``uint8`` scale ``s2`` and zero-point ``z2 in [0, 15]`` while
+    strictly guaranteeing ``(int(q_u4) - int(z2)) * int(s2) in [-119, 119]``.
+    """
+    arr = np.asarray(w_f64, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"quantize_pqa8 expects 2D [N, K], got shape {arr.shape}")
+    if group_size not in (64, 128):
+        raise ValueError(f"PQA8 requires group_size in {{64, 128}}, got {group_size}")
+    n_rows, k_logical = arr.shape
+    if k_logical <= 0 or k_logical % 32 != 0:
+        raise ValueError(f"PQA8 requires K > 0 and K % 32 == 0, got K={k_logical}")
+
+    # Level-1: per-channel symmetric into protective [-119, 119]
+    row_amax = np.max(np.abs(arr), axis=-1)
+    s1_f32 = np.where(row_amax > 0.0, row_amax / 119.0, 0.0).astype(np.float32)
+    s1_f64 = s1_f32.astype(np.float64)[:, None]
+    safe_s1 = np.where(s1_f64 > 0.0, s1_f64, 1.0)
+    w_i8 = np.where(
+        s1_f64 > 0.0,
+        np.clip(np.rint(arr / safe_s1), -119, 119),
+        0,
+    ).astype(np.int32)
+
+    # Level-2: per-group integer scale s2 (uint8) + zero-point z2 (0..15) + UINT4 q_u4
+    s_elems = align_up(k_logical, 256)
+    num_groups = (k_logical + group_size - 1) // group_size
+    padded_g_elems = num_groups * group_size
+
+    w_g = np.zeros((n_rows, padded_g_elems), dtype=np.int32)
+    w_g[:, :k_logical] = w_i8
+    valid_flat = np.zeros((1, padded_g_elems), dtype=bool)
+    valid_flat[0, :k_logical] = True
+
+    blocks = w_g.reshape(n_rows, num_groups, group_size)
+    vmask = valid_flat.reshape(1, num_groups, group_size)
+
+    # Zero is always representable since z2 in [0, 15], so span covers [min(w_min, 0), max(w_max, 0)].
+    w_min = np.min(np.where(vmask, blocks, 0), axis=-1)
+    w_max = np.max(np.where(vmask, blocks, 0), axis=-1)
+    neg = -w_min
+    pos = w_max
+    eff_span = neg + pos
+
+    s2_floor = np.where(eff_span > 0, np.maximum(1, eff_span // 15), 0).astype(np.int32)
+    s2_ceil = np.where(eff_span > 0, np.maximum(1, (eff_span + 14) // 15), 0).astype(np.int32)
+
+    q_a, z2_a, err_a = _eval_pqa8_level2_candidate(blocks, vmask, neg, s2_floor)
+    q_b, z2_b, err_b = _eval_pqa8_level2_candidate(blocks, vmask, neg, s2_ceil)
+
+    choose_b = err_b < err_a
+    s2 = np.where(choose_b, s2_ceil, s2_floor).astype(np.uint8)
+    z2 = np.where(choose_b, z2_b, z2_a).astype(np.uint8)
+    q_nib = np.where(choose_b[..., None], q_b, q_a).astype(np.uint8).reshape(n_rows, padded_g_elems)
+
+    padded_nib = np.zeros((n_rows, s_elems), dtype=np.uint8)
+    padded_nib[:, :k_logical] = q_nib[:, :k_logical] & np.uint8(0x0F)
+    q_u4 = _pack_nibbles_even_low(padded_nib)
+
+    return Pqa8Quantized(
+        q_u4=q_u4,
+        s1=s1_f32,
+        s2=s2,
+        z2=z2,
+        n_rows=n_rows,
+        k_logical=k_logical,
+        s_elems=s_elems,
+        group_size=group_size,
+        num_groups=num_groups,
+    )
+
+
+def dequantize_pqa8(q: Pqa8Quantized) -> np.ndarray:
+    """Bit-exact FP64 dequantization of QServe ``Pqa8Quantized``."""
+    if q.s1.dtype != np.float32 or q.s1.shape != (q.n_rows,):
+        raise ValueError(f"Expected float32 s1[{(q.n_rows,)}], got shape={q.s1.shape}, dtype={q.s1.dtype}")
+    w_i8 = q.unpack_int8().astype(np.float64)
+    return (w_i8 * q.s1.astype(np.float64)[:, None]).astype(np.float64, copy=False)
+
+
 __all__ = [
     "AWQ_NIBBLE_SHIFTS",
     "FP4_E2M1_LUT",
@@ -853,7 +1096,9 @@ __all__ = [
     "KV4o6Tensor",
     "MXFP4Tensor",
     "MXFP8Tensor",
+    "Pqa8Quantized",
     "QA8Tensor",
+    "W8A8Int8Quantized",
     "bf16_round",
     "dequantize_4o6kv_fp64",
     "dequantize_awq_raw_fp64",
@@ -864,6 +1109,8 @@ __all__ = [
     "dequantize_int4_qa8_fp64",
     "dequantize_mxfp4_fp64",
     "dequantize_mxfp8_fp64",
+    "dequantize_pqa8",
+    "dequantize_w8a8_int8",
     "matmul_half_mxfp4_prescaled_fp64",
     "pack_int4_qa8",
     "prescale_bfloat_to_half",
@@ -874,6 +1121,8 @@ __all__ = [
     "quantize_mxfp4",
     "quantize_mxfp8",
     "quantize_plain_fp4_kv",
+    "quantize_pqa8",
+    "quantize_w8a8_int8",
     "repack_awq_to_qa8",
     "repack_gguf_q4_0_to_qa8",
     "repack_gguf_q4_k_to_qa8",

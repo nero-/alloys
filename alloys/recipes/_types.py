@@ -43,6 +43,8 @@ class WeightPrecision(StrEnum):
     MXFP4 = "mxfp4"
     MXFP8 = "mxfp8"
     INT4_QA8 = "int4_qa8"
+    W8A8_INT8 = "w8a8_int8"
+    PQA8 = "pqa8"
     NVFP4 = "nvfp4"
     NVFP4_CSF = "nvfp4_csf"
 
@@ -219,6 +221,10 @@ class QuantArmSpec:
             raise ValueError("OCP MXFP8 requires weight_group_size == 32")
         if self.linear_precision is WeightPrecision.INT4_QA8 and self.weight_group_size not in (32, 64):
             raise ValueError("Signed INT4 QA8 requires weight_group_size in {32, 64}")
+        if self.linear_precision is WeightPrecision.W8A8_INT8 and self.weight_group_size is not None:
+            raise ValueError("Per-channel W8A8 INT8 requires weight_group_size is None")
+        if self.linear_precision is WeightPrecision.PQA8 and self.weight_group_size not in (64, 128):
+            raise ValueError("Progressive W4A8 PQA8 requires weight_group_size in {64, 128}")
 
 
 @dataclass(frozen=True, slots=True)

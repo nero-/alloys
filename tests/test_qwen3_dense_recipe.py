@@ -20,7 +20,10 @@ from alloys.recipes import (
 from alloys.recipes.qwen3_dense import (
     ARM_BF16,
     ARM_MXFP4,
+    ARM_PQA8,
     ARM_QA8,
+    ARM_W8A8_INT8,
+    QWEN3_1_7B_GEOMETRY,
     QWEN3_4B_DEFAULT_SAMPLING,
     QWEN3_4B_GEOMETRY,
     QWEN3_DENSE_ARMS,
@@ -60,7 +63,13 @@ def test_qwen3_4b_exact_geometry() -> None:
 
 
 def test_qwen3_three_export_arms() -> None:
-    assert [arm.name for arm in QWEN3_DENSE_ARMS] == ["bf16", "mxfp4", "qa8"]
+    assert [arm.name for arm in QWEN3_DENSE_ARMS] == [
+        "bf16",
+        "mxfp4",
+        "qa8",
+        "w8a8_int8",
+        "pqa8",
+    ]
 
     # Arm A: exact BF16 weights + BF16 KV
     assert ARM_BF16.linear_precision is WeightPrecision.BF16
@@ -85,8 +94,26 @@ def test_qwen3_three_export_arms() -> None:
     assert ARM_QA8.kv_cache_precision is KvCachePrecision.FP8_E4M3
     assert ARM_QA8.requires_int8_act_quant_dispatch is True
 
-    # Verify tensor map preserves exact BF16 on k_proj, v_proj, norms, and embed_tokens for Arms B & C.
-    for arm in (ARM_MXFP4, ARM_QA8):
+    # Arm D: long-K W8A8 INT8 linear + exact BF16 K/V, norms & lm_head + FP8 KV
+    assert ARM_W8A8_INT8.linear_precision is WeightPrecision.W8A8_INT8
+    assert ARM_W8A8_INT8.weight_group_size is None
+    assert ARM_W8A8_INT8.kv_proj_precision is WeightPrecision.BF16
+    assert ARM_W8A8_INT8.norm_precision is WeightPrecision.BF16
+    assert ARM_W8A8_INT8.lm_head_precision is WeightPrecision.BF16
+    assert ARM_W8A8_INT8.kv_cache_precision is KvCachePrecision.FP8_E4M3
+    assert ARM_W8A8_INT8.requires_int8_act_quant_dispatch is True
+
+    # Arm E: progressive W4A8 PQA8 linear + exact BF16 K/V, norms & lm_head + FP8 KV
+    assert ARM_PQA8.linear_precision is WeightPrecision.PQA8
+    assert ARM_PQA8.weight_group_size == 128
+    assert ARM_PQA8.kv_proj_precision is WeightPrecision.BF16
+    assert ARM_PQA8.norm_precision is WeightPrecision.BF16
+    assert ARM_PQA8.lm_head_precision is WeightPrecision.BF16
+    assert ARM_PQA8.kv_cache_precision is KvCachePrecision.FP8_E4M3
+    assert ARM_PQA8.requires_int8_act_quant_dispatch is True
+
+    # Verify tensor map preserves exact BF16 on k_proj, v_proj, norms, and embed_tokens for all quantized arms.
+    for arm in (ARM_MXFP4, ARM_QA8, ARM_W8A8_INT8, ARM_PQA8):
         tensors = {t.hf_name: t for t in checkpoint_tensor_map(arm)}
         assert tensors["model.embed_tokens.weight"].precision is WeightPrecision.BF16
         assert tensors["model.norm.weight"].precision is WeightPrecision.BF16
@@ -406,3 +433,62 @@ def test_safetensors_header_bounds_validation() -> None:
     # Fabricate unaligned ingot -> must fail when require_16k_alignment=True.
     with pytest.raises(SafetensorsHeaderError, match="16384-byte aligned"):
         validate_safetensors_header_bounds(raw, is_ingot_core=True, require_16k_alignment=True)
+
+
+def test_qwen3_1_7b_geometry_residency_program_catalog_and_validation() -> None:
+    g = QWEN3_1_7B_GEOMETRY
+    assert g.num_hidden_layers == 28
+    assert g.hidden_size == 2048
+    assert g.intermediate_size == 6144
+    assert g.num_attention_heads == 16
+    assert g.num_key_value_heads == 8
+    assert g.gqa_group_size == 2
+    assert g.head_dim == 128
+    assert g.vocab_size == 151_936
+    assert g.tie_word_embeddings is True
+    assert g.rms_norm_eps == 1e-6
+    assert g.rope_theta == 1_000_000.0
+
+    # All 5 arms must fit strictly <= 8 GiB on BOTH Qwen3-1.7B and Qwen3-4B.
+    for cfg in (QWEN3_1_7B_GEOMETRY, QWEN3_4B_GEOMETRY):
+        for arm in QWEN3_DENSE_ARMS:
+            budget = estimate_qwen3_memory_budget(arm, cfg)
+            assert budget.fits_stage0_ceiling, (
+                f"L={cfg.num_hidden_layers} arm={arm.name} exceeded 8 GiB: {budget.total_serving_gib:.3f} GiB"
+            )
+            assert budget.total_serving_bytes <= STAGE0_SERVING_RESIDENCY_LIMIT_BYTES
+
+    # Verify Qwen3-4B w8a8_int8 & pqa8 weight footprints sit in expected ranges.
+    b4_i8 = estimate_qwen3_memory_budget(ARM_W8A8_INT8, QWEN3_4B_GEOMETRY)
+    b4_pqa8 = estimate_qwen3_memory_budget(ARM_PQA8, QWEN3_4B_GEOMETRY)
+    assert 4.0 <= b4_i8.weights_gib <= 4.7
+    assert 2.5 <= b4_pqa8.weights_gib <= 3.1
+
+    # Program catalog stays 33 entries.
+    assert len(build_qwen3_program_catalog(max_active=4)) == 33
+
+    # validate_qwen3_config accepts both Qwen3-1.7B and Qwen3-4B cleanly.
+    cfg_1_7b = {
+        "model_type": "qwen3",
+        "architectures": ["Qwen3ForCausalLM"],
+        "num_hidden_layers": 28,
+        "hidden_size": 2048,
+        "intermediate_size": 6144,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "vocab_size": 151936,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "max_position_embeddings": 40960,
+        "tie_word_embeddings": True,
+        "attention_bias": False,
+        "hidden_act": "silu",
+    }
+    parsed = validate_qwen3_config(cfg_1_7b, require_known_geometry=True)
+    assert parsed == QWEN3_1_7B_GEOMETRY
+
+    unknown_cfg = dict(cfg_1_7b, num_hidden_layers=24)
+    assert validate_qwen3_config(unknown_cfg).num_hidden_layers == 24
+    with pytest.raises(ConfigValidationError, match="canonical Qwen3-1.7B or Qwen3-4B"):
+        validate_qwen3_config(unknown_cfg, require_known_geometry=True)

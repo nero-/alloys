@@ -1,14 +1,18 @@
-"""Stage 0 ``qwen3_dense`` recipe declaration for ``Qwen/Qwen3-4B``.
+"""Stage 0 / Rung 0 ``qwen3_dense`` recipe declaration for ``Qwen/Qwen3-1.7B`` & ``Qwen/Qwen3-4B``.
 
-Matches PLAN.md §7.4 1:1:
+Matches PLAN.md §7.4 and ``research/mac-quantization-strategy/report.md`` 1:1:
 - Exact ``Qwen/Qwen3-4B`` geometry (36 layers, H=2560, I=9728, 32 Q heads,
   8 KV heads, D=128, vocab_size=151936, QK-RMSNorm, RoPE, SwiGLU,
   page_tokens=64, context_limit=32768).
-- All 3 export arms: ``bf16`` (Arm A), ``mxfp4`` (Arm B), ``qa8`` (Arm C).
+- Exact ``Qwen/Qwen3-1.7B`` geometry (28 layers, H=2048, I=6144, 16 Q heads,
+  8 KV heads, D=128, vocab_size=151936, QK-RMSNorm, RoPE, SwiGLU,
+  page_tokens=64, context_limit=32768).
+- All 5 export arms: ``bf16`` (Arm A), ``mxfp4`` (Arm B), ``qa8`` (Arm C),
+  ``w8a8_int8`` (Arm D), and ``pqa8`` (Arm E).
 - Model-card ``DefaultSamplingParameters`` (non-zero temperature, inclusive bounds).
 - Exact ``ContinuationPool``, ``PageId`` plane byte math, 33-entry ``Program``
   catalog, and serving residency budget estimator (verifying <= 8 GiB across all
-  3 arms).
+  5 arms on both ``Qwen3-1.7B`` and ``Qwen3-4B``).
 """
 
 from __future__ import annotations
@@ -113,6 +117,19 @@ class Qwen3DenseConfig:
 
 QWEN3_4B_GEOMETRY = Qwen3DenseConfig()
 
+QWEN3_1_7B_GEOMETRY = Qwen3DenseConfig(
+    num_hidden_layers=28,
+    hidden_size=2048,
+    intermediate_size=6144,
+    num_attention_heads=16,
+    num_key_value_heads=8,
+    head_dim=128,
+    vocab_size=151_936,
+    tie_word_embeddings=True,
+    rms_norm_eps=1e-6,
+    rope_theta=1_000_000.0,
+)
+
 
 # Verified Qwen/Qwen3-4B model-card sampling recommendations (never read from
 # generation_config.json). Temperature is strictly > 0 per PLAN.md §4.C.
@@ -190,7 +207,54 @@ ARM_QA8 = QuantArmSpec(
     requires_int8_act_quant_dispatch=True,
 )
 
-QWEN3_DENSE_ARMS: tuple[QuantArmSpec, ...] = (ARM_BF16, ARM_MXFP4, ARM_QA8)
+ARM_W8A8_INT8 = QuantArmSpec(
+    name="w8a8_int8",
+    description=(
+        "Arm D (Quality-First Long-K INT8): per-channel symmetric W8A8 INT8 linear projections "
+        "(63.84 TOPS M5 Pro NAX) + exact BF16 K/V projections, norms & lm_head + FP8 (E4M3) KV cache"
+    ),
+    linear_precision=WeightPrecision.W8A8_INT8,
+    kv_proj_precision=WeightPrecision.BF16,
+    norm_precision=WeightPrecision.BF16,
+    lm_head_precision=WeightPrecision.BF16,
+    embedding_precision=WeightPrecision.BF16,
+    kv_cache_precision=KvCachePrecision.FP8_E4M3,
+    weight_group_size=None,
+    weight_bits_per_param=8.0,
+    kv_bits_per_element=8.5,
+    scale_dtype="fp32",
+    requires_bfloat_to_half_pow2_prescale=False,
+    requires_int8_act_quant_dispatch=True,
+)
+
+ARM_PQA8 = QuantArmSpec(
+    name="pqa8",
+    description=(
+        "Arm E (Progressive Long-K W4A8): QServe two-level progressive UINT4->INT8 ([-119, 119] "
+        "protective range, g128) linear projections + exact BF16 K/V projections, norms & lm_head "
+        "+ FP8 (E4M3) KV cache"
+    ),
+    linear_precision=WeightPrecision.PQA8,
+    kv_proj_precision=WeightPrecision.BF16,
+    norm_precision=WeightPrecision.BF16,
+    lm_head_precision=WeightPrecision.BF16,
+    embedding_precision=WeightPrecision.BF16,
+    kv_cache_precision=KvCachePrecision.FP8_E4M3,
+    weight_group_size=128,
+    weight_bits_per_param=4.125,
+    kv_bits_per_element=8.5,
+    scale_dtype="fp32",
+    requires_bfloat_to_half_pow2_prescale=False,
+    requires_int8_act_quant_dispatch=True,
+)
+
+QWEN3_DENSE_ARMS: tuple[QuantArmSpec, ...] = (
+    ARM_BF16,
+    ARM_MXFP4,
+    ARM_QA8,
+    ARM_W8A8_INT8,
+    ARM_PQA8,
+)
 
 
 QWEN3_DENSE_RECIPE = RecipeDeclaration(
@@ -205,9 +269,9 @@ QWEN3_DENSE_RECIPE = RecipeDeclaration(
     quant_arms=QWEN3_DENSE_ARMS,
     implemented_module="alloys.recipes.qwen3_dense",
     notes=(
-        "Stage 0 dense GQA smoke/skeleton target (36L, H=2560, I=9728, 32Q/8KV, D=128, "
-        "QK-RMSNorm, RoPE, SwiGLU) qualifying BF16, OCP MXFP4, and signed INT4 QA8 arms "
-        "under <= 8 GiB serving residency."
+        "Stage 0 / Rung 0 dense GQA target (Qwen3-1.7B 28L/H=2048 & Qwen3-4B 36L/H=2560, "
+        "D=128, QK-RMSNorm, RoPE, SwiGLU) qualifying BF16, OCP MXFP4, signed INT4 QA8, "
+        "long-K W8A8 INT8, and progressive W4A8 PQA8 arms under <= 8 GiB serving residency."
     ),
 )
 
@@ -498,10 +562,11 @@ class TensorContractEntry:
     data_bytes: int
     scale_bytes: int
     bias_bytes: int
+    l1_scale_bytes: int = 0
 
     @property
     def total_raw_bytes(self) -> int:
-        return self.data_bytes + self.scale_bytes + self.bias_bytes
+        return self.data_bytes + self.scale_bytes + self.bias_bytes + self.l1_scale_bytes
 
     @property
     def aligned_ingot_bytes(self) -> int:
@@ -510,6 +575,8 @@ class TensorContractEntry:
             total += align_up(self.scale_bytes, INGOT_PAGE_ALIGN_BYTES)
         if self.bias_bytes > 0:
             total += align_up(self.bias_bytes, INGOT_PAGE_ALIGN_BYTES)
+        if self.l1_scale_bytes > 0:
+            total += align_up(self.l1_scale_bytes, INGOT_PAGE_ALIGN_BYTES)
         return total
 
 
@@ -565,6 +632,41 @@ def _matrix_entry(
             data_bytes=data_bytes,
             scale_bytes=scale_bytes,
             bias_bytes=bias_bytes,
+        )
+    if precision is WeightPrecision.W8A8_INT8:
+        padded_k = align_up(in_features, 128)
+        data_bytes = out_features * padded_k  # int8[N, align_up(K, 128)]
+        scale_bytes = out_features * 4  # fp32[N]
+        return TensorContractEntry(
+            hf_name=hf_name,
+            out_features=out_features,
+            in_features=in_features,
+            precision=precision,
+            group_size=None,
+            padded_in_features=padded_k,
+            data_bytes=data_bytes,
+            scale_bytes=scale_bytes,
+            bias_bytes=0,
+        )
+    if precision is WeightPrecision.PQA8:
+        g = 128 if group_size is None else group_size
+        padded_k = align_up(in_features, 256)
+        num_groups = (in_features + g - 1) // g
+        data_bytes = out_features * (padded_k // 2)  # u8[N, align_up(K, 256) // 2]
+        scale_bytes = out_features * num_groups  # s2: u8[N, G]
+        bias_bytes = out_features * num_groups  # z2: u8[N, G]
+        l1_scale_bytes = out_features * 4  # s1: fp32[N]
+        return TensorContractEntry(
+            hf_name=hf_name,
+            out_features=out_features,
+            in_features=in_features,
+            precision=precision,
+            group_size=g,
+            padded_in_features=padded_k,
+            data_bytes=data_bytes,
+            scale_bytes=scale_bytes,
+            bias_bytes=bias_bytes,
+            l1_scale_bytes=l1_scale_bytes,
         )
     if precision is WeightPrecision.MXFP8:
         padded_k = align_up(in_features, 128)
@@ -814,8 +916,11 @@ def estimate_qwen3_memory_budget(
 __all__ = [
     "ARM_BF16",
     "ARM_MXFP4",
+    "ARM_PQA8",
     "ARM_QA8",
+    "ARM_W8A8_INT8",
     "METAL4_STRIDE_ALIGN_BYTES",
+    "QWEN3_1_7B_GEOMETRY",
     "QWEN3_4B_DEFAULT_SAMPLING",
     "QWEN3_4B_GEOMETRY",
     "QWEN3_DENSE_ARMS",

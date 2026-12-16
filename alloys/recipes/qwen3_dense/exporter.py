@@ -21,6 +21,7 @@ Every exported ``ingot`` contains:
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import math
 import struct
@@ -36,6 +37,7 @@ import torch
 
 from alloys.recipes._types import INGOT_PAGE_ALIGN_BYTES, align_up
 from alloys.recipes.qwen3_dense.spec import (
+    QWEN3_1_7B_GEOMETRY,
     QWEN3_4B_DEFAULT_SAMPLING,
     QWEN3_4B_GEOMETRY,
     QWEN3_DENSE_RECIPE,
@@ -46,7 +48,13 @@ from alloys.recipes.qwen3_dense.spec import (
     build_qwen3_cache_geometry,
     build_qwen3_continuation_layout,
 )
-from alloys.reference.quant_math import quantize_int4_qa8, quantize_mxfp4
+from alloys.recipes.qwen3_dense.validation import validate_qwen3_config
+from alloys.reference.quant_math import (
+    quantize_int4_qa8,
+    quantize_mxfp4,
+    quantize_pqa8,
+    quantize_w8a8_int8,
+)
 from alloys.reference.qwen3_dense import (
     Qwen3BlockWeights,
     Qwen3ModelReference,
@@ -79,12 +87,26 @@ struct Stage0ElemParams {
     uint32_t _pad2;
 };
 
+struct Stage0SamplingParams {
+    float    temperature;
+    float    top_p;
+    float    min_p;
+    float    repetition_penalty;
+    float    presence_penalty;
+    float    frequency_penalty;
+    uint32_t top_k;
+    uint32_t max_output_tokens;
+};
+static_assert(sizeof(Stage0SamplingParams) == 32, "Stage0SamplingParams must be 32 bytes");
+
 struct Stage0ForgeStepParams {
     uint32_t B;
     uint32_t C;
     uint32_t T;
     uint32_t vocab_size;
     uint32_t page_tokens;
+    uint32_t max_pages_per_seq;
+    uint32_t token_cap;
     uint32_t max_generated;
     int32_t  eos_token_id;
     uint32_t is_decode;
@@ -92,7 +114,10 @@ struct Stage0ForgeStepParams {
     float    top_p;
     uint32_t top_k;
     uint32_t _pad0;
+    uint32_t _pad1;
+    uint32_t _pad2;
 };
+static_assert(sizeof(Stage0ForgeStepParams) == 64, "Stage0ForgeStepParams must be 64 bytes");
 
 // Vectorized FP32 -> BF16 cast (bridges grain linear FP32 outputs to BF16 consumers).
 [[kernel]] void stage0_f32_to_bf16(
@@ -311,77 +336,237 @@ template [[host_name("stage0_gemv_bf16_bf16")]] kernel void stage0_gemv_bf16_imp
     out_hidden[dst_off] = src_bf[h];
 }
 
-// Bridge `forge` staged inputs (`request_slots`, `request_gens`) into real grain transformer +
-// sampling ABI buffers (`token_ids`, `positions`, `kv_write_slots`, `block_tables`, `seq_lens`,
-// `GrainLaneSamplingConfig`, `GrainLaneCompletionInput`) so `superalloy run <INGOT>` executes
-// the real `grain` transformer + `philox_sample_f32` + `completion_finalize_abi6` end-to-end!
-[[kernel]] void stage0_prepare_forge_step(
-    device const int* request_slots         [[buffer(0)]], // [C]
-    device const long* request_gens         [[buffer(1)]], // [C]
-    device ulong* step_state                [[buffer(2)]], // [C, 4]: last_gen, step_cnt, last_tok, _
-    device int* token_ids                   [[buffer(3)]], // [B]
-    device int* positions                   [[buffer(4)]], // [B]
-    device int* kv_write_slots              [[buffer(5)]], // [B]
-    device int* block_tables                [[buffer(6)]], // [B, max_pages] (stride 16)
-    device int* seq_lens                    [[buffer(7)]], // [B]
-    device GrainLaneSamplingConfig* scfgs   [[buffer(8)]], // [B]
-    device GrainLaneCompletionInput* cinps  [[buffer(9)]], // [B]
-    device ulong* rng_seeds                 [[buffer(10)]], // [C]
-    device ulong* rng_counters              [[buffer(11)]], // [C]
-    constant Stage0ForgeStepParams& p       [[buffer(12)]],
-    uint tid                                [[thread_position_in_grid]])
+// Build a validated `GrainLaneSamplingConfig` from `forge`-staged `Stage0SamplingParams`
+// (falling back to contract defaults only when the 32-byte struct is zero-initialized).
+GRAIN_INLINE GrainLaneSamplingConfig stage0_build_sampling_cfg(
+    const Stage0SamplingParams sp,
+    constant Stage0ForgeStepParams& p,
+    uint lane_id,
+    bool active)
+{
+    const bool uninit_sp =
+        (sp.temperature == 0.0f) && (sp.top_p == 0.0f) && (sp.repetition_penalty == 0.0f);
+
+    GrainLaneSamplingConfig sc;
+    if (uninit_sp) {
+        sc.temperature = max(p.temperature, 1e-5f);
+        sc.top_p = clamp(p.top_p, 1e-5f, 1.0f);
+        sc.min_p = 0.0f;
+        sc.repetition_penalty = 1.0f;
+        sc.presence_penalty = 0.0f;
+        sc.frequency_penalty = 0.0f;
+        sc.top_k = p.top_k;
+    } else {
+        const float raw_temp = isfinite(sp.temperature) ? sp.temperature : p.temperature;
+        sc.temperature = max(raw_temp, 1e-5f);
+
+        const float raw_top_p = (isfinite(sp.top_p) && sp.top_p > 0.0f) ? sp.top_p : 1.0f;
+        sc.top_p = clamp(raw_top_p, 1e-5f, 1.0f);
+
+        const float raw_min_p = isfinite(sp.min_p) ? sp.min_p : 0.0f;
+        sc.min_p = clamp(raw_min_p, 0.0f, 1.0f);
+
+        const float raw_rep =
+            (isfinite(sp.repetition_penalty) && sp.repetition_penalty > 0.0f)
+                ? sp.repetition_penalty
+                : 1.0f;
+        sc.repetition_penalty = raw_rep;
+
+        sc.presence_penalty = isfinite(sp.presence_penalty) ? sp.presence_penalty : 0.0f;
+        sc.frequency_penalty = isfinite(sp.frequency_penalty) ? sp.frequency_penalty : 0.0f;
+        sc.top_k = sp.top_k;
+    }
+    sc.slot_id = lane_id;
+    sc.active = active ? 1u : 0u;
+    sc.use_grammar_mask = (active && lane_id == 0u) ? 1u : 0u;
+    sc._pad0 = 0u;
+    sc._pad1 = 0u;
+    return sc;
+}
+
+// Prepare dynamic chunked/full prefill inputs from `forge`'s staged `ValueSource` buffers
+// (`request_slots`, `request_gens`, `query_lengths`, `prompt_tokens`, `prompt_positions`,
+// `page_block_table`, `consumed_tokens`, `sampling_params`) for `paged_extend` + optional
+// last-row `lm_head` + `philox_sample_f32` + `completion_finalize_abi6`.
+[[kernel]] void stage0_prepare_prefill_step(
+    device const int* request_slots                  [[buffer(0)]],  // [C]
+    device const long* request_gens                  [[buffer(1)]],  // [C]
+    device const int* query_lengths                  [[buffer(2)]],  // [C]
+    device const int* prompt_tokens                  [[buffer(3)]],  // [token_cap]
+    device const int* prompt_positions               [[buffer(4)]],  // [token_cap]
+    device const int* page_block_table               [[buffer(5)]],  // [C * max_pages_per_seq]
+    device const long* consumed_tokens               [[buffer(6)]],  // [C]
+    device const Stage0SamplingParams* samp_params   [[buffer(7)]],  // [C]
+    device ulong* step_state                         [[buffer(8)]],  // [C, 4]: last_gen, gen_cnt, rng_ctr, init_flag
+    device int* token_ids                            [[buffer(9)]],  // [token_cap]
+    device int* positions                            [[buffer(10)]], // [token_cap]
+    device int* kv_write_slots                       [[buffer(11)]], // [token_cap]
+    device int* req_idx                              [[buffer(12)]], // [token_cap]
+    device int* seq_lens                             [[buffer(13)]], // [C]
+    device int* save_token_rows                      [[buffer(14)]], // [C]
+    device GrainLaneSamplingConfig* scfgs            [[buffer(15)]], // [C]
+    device GrainLaneCompletionInput* cinps           [[buffer(16)]], // [C]
+    device ulong* rng_counters                       [[buffer(17)]], // [C]
+    constant Stage0ForgeStepParams& p                [[buffer(18)]],
+    uint m                                           [[thread_position_in_grid]])
+{
+    if (m >= p.token_cap) {
+        return;
+    }
+
+    const int rslot = request_slots[0];
+    const long rgen = request_gens[0];
+    const int raw_q_len = query_lengths[0];
+    const uint q_len = (raw_q_len > 0) ? min(uint(raw_q_len), p.token_cap) : 0u;
+    const bool active = (rslot > 0) && (q_len > 0u);
+
+    if (active && m < q_len) {
+        const int tok = prompt_tokens[m];
+        const int pos = prompt_positions[m];
+        token_ids[m] = (tok >= 0 && uint(tok) < p.vocab_size) ? tok : 0;
+        positions[m] = pos;
+        if (pos >= 0 && p.page_tokens > 0u) {
+            const uint page_idx = uint(pos) / p.page_tokens;
+            const uint page_off = uint(pos) % p.page_tokens;
+            const int phys_page = (page_idx < p.max_pages_per_seq)
+                ? page_block_table[page_idx]
+                : -1;
+            kv_write_slots[m] = (phys_page >= 0)
+                ? int(uint(phys_page) * p.page_tokens + page_off)
+                : -1;
+            req_idx[m] = 0;
+        } else {
+            kv_write_slots[m] = -1;
+            req_idx[m] = -1;
+        }
+    } else {
+        token_ids[m] = 0;
+        positions[m] = -1;
+        kv_write_slots[m] = -1;
+        req_idx[m] = -1;
+    }
+
+    if (m == 0u) {
+        const long prev_consumed = active ? max(0l, consumed_tokens[0]) : 0l;
+        seq_lens[0] = active ? int(prev_consumed + long(q_len)) : 0;
+        save_token_rows[0] = active ? int(q_len - 1u) : -1;
+
+        if (active) {
+            const uint req_slot_idx = uint(rslot - 1) % p.C;
+            const ulong st_base = ulong(req_slot_idx) * 4ull;
+            if (step_state[st_base + 3ull] == 0ull || step_state[st_base + 0ull] != ulong(rgen)) {
+                step_state[st_base + 0ull] = ulong(rgen);
+                step_state[st_base + 1ull] = 0ull;
+                step_state[st_base + 2ull] = 0ull;
+                step_state[st_base + 3ull] = 1ull;
+            }
+            rng_counters[0] = step_state[st_base + 2ull];
+        } else {
+            rng_counters[0] = 0ull;
+        }
+
+        const Stage0SamplingParams sp = samp_params[0];
+        scfgs[0] = stage0_build_sampling_cfg(sp, p, 0u, active);
+
+        const bool uninit_sp =
+            (sp.temperature == 0.0f) && (sp.top_p == 0.0f) && (sp.repetition_penalty == 0.0f);
+        const int max_gen = uninit_sp ? int(p.max_generated) : int(sp.max_output_tokens);
+
+        GrainLaneCompletionInput ci;
+        ci.generation = rgen;
+        ci.prev_consumed_tokens = prev_consumed;
+        ci.prev_generated_tokens = 0l;
+        ci.step_consumed_tokens = active ? int(q_len) : 0;
+        ci.max_generated_tokens = max_gen;
+        ci.eos_token_id = p.eos_token_id;
+        ci.slot_id = 0u;
+        ci.active = active ? 1u : 0u;
+        ci._pad0 = 0u;
+        cinps[0] = ci;
+    }
+}
+
+// Prepare batched autoregressive decode inputs from `forge`'s staged `ValueSource` buffers
+// (`request_slots`, `request_gens`, `decode_tokens`, `decode_positions`, `page_block_table`,
+// `consumed_tokens`, `sampling_params`) for `paged_decode` + `philox_sample_f32` +
+// `completion_finalize_abi6`.
+[[kernel]] void stage0_prepare_decode_step(
+    device const int* request_slots                  [[buffer(0)]],  // [C]
+    device const long* request_gens                  [[buffer(1)]],  // [C]
+    device const int* decode_tokens                  [[buffer(2)]],  // [C]
+    device const int* decode_positions               [[buffer(3)]],  // [C]
+    device const int* page_block_table               [[buffer(4)]],  // [C * max_pages_per_seq]
+    device const long* consumed_tokens               [[buffer(5)]],  // [C]
+    device const Stage0SamplingParams* samp_params   [[buffer(6)]],  // [C]
+    device ulong* step_state                         [[buffer(7)]],  // [C, 4]: last_gen, gen_cnt, rng_ctr, init_flag
+    device int* token_ids                            [[buffer(8)]],  // [B]
+    device int* positions                            [[buffer(9)]],  // [B]
+    device int* kv_write_slots                       [[buffer(10)]], // [B]
+    device int* seq_lens                             [[buffer(11)]], // [B]
+    device GrainLaneSamplingConfig* scfgs            [[buffer(12)]], // [B]
+    device GrainLaneCompletionInput* cinps           [[buffer(13)]], // [B]
+    device ulong* rng_counters                       [[buffer(14)]], // [C]
+    constant Stage0ForgeStepParams& p                [[buffer(15)]],
+    uint tid                                         [[thread_position_in_grid]])
 {
     if (tid >= p.B) {
         return;
     }
+
     const int rslot = request_slots[tid];
     const long rgen = request_gens[tid];
-    const bool active = (rslot > 0);
+    const int tok = decode_tokens[tid];
+    const int pos = decode_positions[tid];
+    const bool active = (rslot > 0) && (pos >= 0);
 
-    ulong st_base = ulong(tid) * 4ull;
-    ulong last_gen = step_state[st_base + 0ull];
-    ulong step_cnt = step_state[st_base + 1ull];
-    ulong last_tok = step_state[st_base + 2ull];
-
-    if (active && ulong(rgen) != last_gen) {
-        last_gen = ulong(rgen);
-        step_cnt = 0ull;
-        last_tok = 65ull; // 'A'
-        step_state[st_base + 0ull] = last_gen;
-        step_state[st_base + 1ull] = 0ull;
-        step_state[st_base + 2ull] = last_tok;
-        rng_seeds[tid] = 0x9E3779B97F4A7C15ull ^ (ulong(rgen) * 0xBF58476D1CE4E5B9ull);
+    ulong prev_gen_cnt = 0ull;
+    if (active) {
+        const uint req_slot_idx = uint(rslot - 1) % p.C;
+        const ulong st_base = ulong(req_slot_idx) * 4ull;
+        if (step_state[st_base + 3ull] == 0ull || step_state[st_base + 0ull] != ulong(rgen)) {
+            step_state[st_base + 0ull] = ulong(rgen);
+            step_state[st_base + 1ull] = 0ull;
+            step_state[st_base + 2ull] = 0ull;
+            step_state[st_base + 3ull] = 1ull;
+        }
+        prev_gen_cnt = step_state[st_base + 1ull];
+        rng_counters[tid] = step_state[st_base + 2ull];
+    } else {
         rng_counters[tid] = 0ull;
     }
 
-    const uint pos = active ? uint(step_cnt % ulong(p.page_tokens)) : 0u;
-    token_ids[tid] = active ? int(last_tok % ulong(p.vocab_size)) : 0;
-    positions[tid] = active ? int(pos) : -1;
-    kv_write_slots[tid] = active ? int(tid * p.page_tokens + pos) : -1;
-    block_tables[tid * 16u] = int(tid);
-    seq_lens[tid] = active ? int(pos + 1u) : 0;
+    token_ids[tid] = (active && tok >= 0 && uint(tok) < p.vocab_size) ? tok : 0;
+    positions[tid] = active ? pos : -1;
 
-    GrainLaneSamplingConfig sc;
-    sc.temperature = p.temperature;
-    sc.top_p = p.top_p;
-    sc.min_p = 0.0f;
-    sc.repetition_penalty = 1.0f;
-    sc.presence_penalty = 0.0f;
-    sc.frequency_penalty = 0.0f;
-    sc.top_k = p.top_k;
-    sc.slot_id = tid;
-    sc.active = active ? 1u : 0u;
-    sc.use_grammar_mask = (active && tid == 0u) ? 1u : 0u;
-    sc._pad0 = 0u;
-    sc._pad1 = 0u;
-    scfgs[tid] = sc;
+    if (active && p.page_tokens > 0u) {
+        const uint page_idx = uint(pos) / p.page_tokens;
+        const uint page_off = uint(pos) % p.page_tokens;
+        const ulong bt_off = ulong(tid) * ulong(p.max_pages_per_seq) + ulong(page_idx);
+        const int phys_page = (page_idx < p.max_pages_per_seq)
+            ? page_block_table[bt_off]
+            : -1;
+        kv_write_slots[tid] = (phys_page >= 0)
+            ? int(uint(phys_page) * p.page_tokens + page_off)
+            : -1;
+        seq_lens[tid] = pos + 1;
+    } else {
+        kv_write_slots[tid] = -1;
+        seq_lens[tid] = 0;
+    }
+
+    const Stage0SamplingParams sp = samp_params[tid];
+    scfgs[tid] = stage0_build_sampling_cfg(sp, p, tid, active);
+
+    const bool uninit_sp =
+        (sp.temperature == 0.0f) && (sp.top_p == 0.0f) && (sp.repetition_penalty == 0.0f);
+    const int max_gen = uninit_sp ? int(p.max_generated) : int(sp.max_output_tokens);
 
     GrainLaneCompletionInput ci;
     ci.generation = rgen;
-    ci.prev_consumed_tokens = long(step_cnt);
-    ci.prev_generated_tokens = long(step_cnt);
-    ci.step_consumed_tokens = 1;
-    ci.max_generated_tokens = int(p.max_generated);
+    ci.prev_consumed_tokens = active ? max(0l, consumed_tokens[tid]) : 0l;
+    ci.prev_generated_tokens = long(prev_gen_cnt);
+    ci.step_consumed_tokens = 0;
+    ci.max_generated_tokens = max_gen;
     ci.eos_token_id = p.eos_token_id;
     ci.slot_id = tid;
     ci.active = active ? 1u : 0u;
@@ -389,23 +574,93 @@ template [[host_name("stage0_gemv_bf16_bf16")]] kernel void stage0_gemv_bf16_imp
     cinps[tid] = ci;
 }
 
+// Finalize ABI 6 `(16 + T)` completion frame for non-terminal encoder-only `Prefill`
+// (no lm_head / sampling; records `consumed_tokens = prev_consumed + q_len`, `emitted_count = 0`).
+[[kernel]] void stage0_finalize_prefill_only(
+    device const int* request_slots         [[buffer(0)]], // [C]
+    device const long* request_gens         [[buffer(1)]], // [C]
+    device const int* query_lengths         [[buffer(2)]], // [C]
+    device const long* consumed_tokens      [[buffer(3)]], // [C]
+    device const int* frame_index           [[buffer(4)]], // [1]
+    device const long* submission_seq       [[buffer(5)]], // [1]
+    device long* completion_records         [[buffer(6)]], // [2, C, 16 + T]
+    constant Stage0ForgeStepParams& p       [[buffer(7)]],
+    uint tid                                [[thread_position_in_grid]])
+{
+    if (tid >= p.C) {
+        return;
+    }
+    const uint frame = uint(frame_index[0]) & 1u;
+    const long sub_seq = submission_seq[0];
+    const uint stride = GRAIN_CR_HEADER_FIELDS + p.T;
+    const ulong base = (ulong(frame) * ulong(p.C) + ulong(tid)) * ulong(stride);
+    device long* rec = completion_records + base;
+
+    const int raw_q_len = query_lengths[0];
+    const uint q_len = (raw_q_len > 0) ? min(uint(raw_q_len), p.token_cap) : 0u;
+    const bool active = (tid == 0u) && (request_slots[0] > 0) && (q_len > 0u);
+    if (!active) {
+        rec[GRAIN_CR_GENERATION]           = 0l;
+        rec[GRAIN_CR_SUBMISSION_SEQ]       = sub_seq;
+        rec[GRAIN_CR_CONSUMED_TOKENS]      = 0l;
+        rec[GRAIN_CR_GENERATED_TOKENS]     = 0l;
+        rec[GRAIN_CR_TOKEN_ID]             = -1l;
+        rec[GRAIN_CR_STATUS]               = GRAIN_COMPLETION_STATUS_INACTIVE;
+        rec[GRAIN_CR_ERROR_CODE]           = 0l;
+        rec[GRAIN_CR_RESERVED0]            = 0l;
+        rec[GRAIN_CR_EMITTED_COUNT]        = 0l;
+        rec[GRAIN_CR_OFFERED_DRAFTS]       = 0l;
+        rec[GRAIN_CR_ACCEPTED_DRAFTS]      = 0l;
+        rec[GRAIN_CR_COPY_OFFERED_MASK]    = 0l;
+        rec[GRAIN_CR_CONTRACT_RESERVED]    = -1l;
+        rec[GRAIN_CR_DRAFT_CACHE_CONSUMED] = -1l;
+        rec[GRAIN_CR_RESERVED1]            = 0l;
+        rec[GRAIN_CR_VERIFICATION_WIDTH]   = 0l;
+        for (uint t = 0u; t < p.T; ++t) {
+            rec[GRAIN_CR_HEADER_FIELDS + t] = -1l;
+        }
+        return;
+    }
+
+    const long prev_c = max(0l, consumed_tokens[0]);
+    rec[GRAIN_CR_GENERATION]           = request_gens[0];
+    rec[GRAIN_CR_SUBMISSION_SEQ]       = sub_seq;
+    rec[GRAIN_CR_CONSUMED_TOKENS]      = prev_c + long(q_len);
+    rec[GRAIN_CR_GENERATED_TOKENS]     = 0l;
+    rec[GRAIN_CR_TOKEN_ID]             = -1l;
+    rec[GRAIN_CR_STATUS]               = GRAIN_COMPLETION_STATUS_ACTIVE;
+    rec[GRAIN_CR_ERROR_CODE]           = 0l;
+    rec[GRAIN_CR_RESERVED0]            = 0l;
+    rec[GRAIN_CR_EMITTED_COUNT]        = 0l;
+    rec[GRAIN_CR_OFFERED_DRAFTS]       = 0l;
+    rec[GRAIN_CR_ACCEPTED_DRAFTS]      = 0l;
+    rec[GRAIN_CR_COPY_OFFERED_MASK]    = 0l;
+    rec[GRAIN_CR_CONTRACT_RESERVED]    = -1l;
+    rec[GRAIN_CR_DRAFT_CACHE_CONSUMED] = -1l;
+    rec[GRAIN_CR_RESERVED1]            = 0l;
+    rec[GRAIN_CR_VERIFICATION_WIDTH]   = 0l;
+    for (uint t = 0u; t < p.T; ++t) {
+        rec[GRAIN_CR_HEADER_FIELDS + t] = -1l;
+    }
+}
+
 [[kernel]] void stage0_commit_forge_step(
     device const int* request_slots         [[buffer(0)]],
     device const int* sampled_tokens        [[buffer(1)]],
-    device ulong* step_state                [[buffer(2)]],
-    constant Stage0ForgeStepParams& p       [[buffer(3)]],
+    device const ulong* rng_counters        [[buffer(2)]],
+    device ulong* step_state                [[buffer(3)]],
+    constant Stage0ForgeStepParams& p       [[buffer(4)]],
     uint tid                                [[thread_position_in_grid]])
 {
     if (tid >= p.B) {
         return;
     }
-    if (request_slots[tid] > 0) {
-        ulong st_base = ulong(tid) * 4ull;
+    const int rslot = request_slots[tid];
+    if (rslot > 0 && sampled_tokens[tid] >= 0) {
+        const uint req_slot_idx = uint(rslot - 1) % p.C;
+        const ulong st_base = ulong(req_slot_idx) * 4ull;
         step_state[st_base + 1ull] += 1ull;
-        const int tok = sampled_tokens[tid];
-        if (tok >= 0) {
-            step_state[st_base + 2ull] = ulong(tok);
-        }
+        step_state[st_base + 2ull] = rng_counters[tid];
     }
 }
 
@@ -469,6 +724,30 @@ def _pack_elem_params(count: int) -> bytes:
     return struct.pack("<4I", int(count), 0, 0, 0)
 
 
+def _pack_pqa8_params(
+    m: int,
+    n: int,
+    k: int,
+    a_stride: int,
+    b_stride: int,
+    c_stride: int,
+    group_size: int,
+    num_groups: int,
+) -> bytes:
+    """Pack exact 32-byte ``GrainPqa8Params`` struct (``8 * uint32_t``)."""
+    return struct.pack(
+        "<8I",
+        int(m),
+        int(n),
+        int(k),
+        int(a_stride),
+        int(b_stride),
+        int(c_stride),
+        int(group_size),
+        int(num_groups),
+    )
+
+
 def _pack_forge_step_params(
     *,
     b: int,
@@ -476,6 +755,8 @@ def _pack_forge_step_params(
     t: int,
     vocab_size: int,
     page_tokens: int,
+    max_pages_per_seq: int,
+    token_cap: int,
     max_generated: int,
     eos_token_id: int,
     is_decode: int,
@@ -484,12 +765,14 @@ def _pack_forge_step_params(
     top_k: int = 20,
 ) -> bytes:
     return struct.pack(
-        "<6IiI2f2I",
+        "<8IiI2f4I",
         int(b),
         int(c),
         int(t),
         int(vocab_size),
         int(page_tokens),
+        int(max_pages_per_seq),
+        int(token_cap),
         int(max_generated),
         int(eos_token_id),
         int(is_decode),
@@ -497,7 +780,41 @@ def _pack_forge_step_params(
         float(top_p),
         int(top_k),
         0,
+        0,
+        0,
     )
+
+
+def _resolve_eos_token_ids(checkpoint_dir: Path | None, vocab_size: int) -> tuple[int, list[int]]:
+    """Resolve primary EOS token ID and full EOS list from checkpoint metadata (or Qwen3 defaults)."""
+    candidates: list[int] = []
+
+    def _collect(val: Any) -> None:
+        if isinstance(val, int) and not isinstance(val, bool):
+            if 0 <= val < vocab_size and val not in candidates:
+                candidates.append(val)
+        elif isinstance(val, list):
+            for item in val:
+                _collect(item)
+
+    if checkpoint_dir is not None and checkpoint_dir.is_dir():
+        for fname in ("generation_config.json", "config.json"):
+            fpath = checkpoint_dir / fname
+            if fpath.is_file():
+                try:
+                    raw = json.loads(fpath.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if isinstance(raw, dict) and "eos_token_id" in raw:
+                    _collect(raw["eos_token_id"])
+
+    if not candidates:
+        for tid in (151645, 151643):
+            if tid < vocab_size:
+                candidates.append(tid)
+    if not candidates:
+        candidates.append(vocab_size - 1)
+    return candidates[0], candidates
 
 
 def _build_default_tokenizer_json(vocab_size: int) -> bytes:
@@ -558,27 +875,78 @@ DEFAULT_CHAT_TEMPLATE_JINJA: bytes = (
 # ---------------------------------------------------------------------------
 
 
+def load_hf_frontend_assets(checkpoint_dir: Path, vocab_size: int) -> tuple[bytes, bytes]:
+    """Extract ``(tokenizer_json_bytes, chat_template_jinja_bytes)`` from an HF checkpoint dir."""
+    tok_path = checkpoint_dir / "tokenizer.json"
+    if tok_path.is_file():
+        tokenizer_bytes = tok_path.read_bytes()
+    else:
+        tokenizer_bytes = _build_default_tokenizer_json(vocab_size)
+
+    chat_template_bytes = DEFAULT_CHAT_TEMPLATE_JINJA
+    ct_path = checkpoint_dir / "chat_template.jinja"
+    if ct_path.is_file():
+        chat_template_bytes = ct_path.read_bytes()
+    else:
+        tcfg_path = checkpoint_dir / "tokenizer_config.json"
+        if tcfg_path.is_file():
+            tcfg = json.loads(tcfg_path.read_text(encoding="utf-8"))
+            ct = tcfg.get("chat_template")
+            if isinstance(ct, str) and ct.strip():
+                chat_template_bytes = ct.encode("utf-8")
+            elif isinstance(ct, list) and ct:
+                chosen: str | None = None
+                for entry in ct:
+                    if isinstance(entry, dict) and entry.get("name") == "default":
+                        tmpl = entry.get("template")
+                        if isinstance(tmpl, str) and tmpl.strip():
+                            chosen = tmpl
+                            break
+                if chosen is None and isinstance(ct[0], dict):
+                    tmpl = ct[0].get("template")
+                    if isinstance(tmpl, str) and tmpl.strip():
+                        chosen = tmpl
+                if chosen is not None:
+                    chat_template_bytes = chosen.encode("utf-8")
+
+    return tokenizer_bytes, chat_template_bytes
+
+
 def load_hf_qwen3_weights(checkpoint_dir: Path) -> tuple[Qwen3DenseConfig, Qwen3ModelWeights]:
-    """Load a real HuggingFace ``Qwen/Qwen3-4B`` safetensors checkpoint into ``Qwen3ModelWeights``."""
+    """Load a HuggingFace ``Qwen3-1.7B`` / ``Qwen3-4B`` safetensors checkpoint into ``Qwen3ModelWeights``."""
     cfg_path = checkpoint_dir / "config.json"
     if not cfg_path.is_file():
         raise FileNotFoundError(f"Missing config.json in {checkpoint_dir}")
     raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    cfg = Qwen3DenseConfig(
-        num_hidden_layers=int(raw_cfg["num_hidden_layers"]),
-        hidden_size=int(raw_cfg["hidden_size"]),
-        intermediate_size=int(raw_cfg["intermediate_size"]),
-        num_attention_heads=int(raw_cfg["num_attention_heads"]),
-        num_key_value_heads=int(raw_cfg["num_key_value_heads"]),
-        head_dim=int(raw_cfg.get("head_dim", int(raw_cfg["hidden_size"]) // int(raw_cfg["num_attention_heads"]))),
-        vocab_size=int(raw_cfg["vocab_size"]),
-        rms_norm_eps=float(raw_cfg.get("rms_norm_eps", 1e-6)),
-        rope_theta=float(raw_cfg.get("rope_theta", 1_000_000.0)),
-        max_position_embeddings=int(raw_cfg.get("max_position_embeddings", 40_960)),
-        tie_word_embeddings=bool(raw_cfg.get("tie_word_embeddings", True)),
-    )
+    max_pos = int(raw_cfg.get("max_position_embeddings", 40_960))
+    page_tokens = 64
+    ctx_limit = min(32_768, max_pos)
+    if ctx_limit >= page_tokens:
+        ctx_limit = (ctx_limit // page_tokens) * page_tokens
+    else:
+        page_tokens = 16
+        ctx_limit = max(page_tokens, (ctx_limit // page_tokens) * page_tokens)
+    cfg = validate_qwen3_config(raw_cfg, context_limit=ctx_limit, page_tokens=page_tokens)
 
-    shard_paths = sorted(checkpoint_dir.glob("*.safetensors"))
+    # Prefer model.safetensors.index.json when present so stray non-model .safetensors files are ignored.
+    index_path = checkpoint_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        index_data = json.loads(index_path.read_text(encoding="utf-8"))
+        weight_map = index_data.get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError(f"Invalid or empty weight_map in {index_path}")
+        shard_names = sorted({str(v) for v in weight_map.values()})
+        shard_paths = [checkpoint_dir / s for s in shard_names]
+        for sp in shard_paths:
+            if not sp.is_file():
+                raise FileNotFoundError(f"Shard {sp} referenced by {index_path} does not exist")
+    else:
+        single_shard = checkpoint_dir / "model.safetensors"
+        if single_shard.is_file():
+            shard_paths = [single_shard]
+        else:
+            shard_paths = sorted(checkpoint_dir.glob("*.safetensors"))
+
     if not shard_paths:
         raise FileNotFoundError(f"No .safetensors files found in {checkpoint_dir}")
 
@@ -594,6 +962,89 @@ def load_hf_qwen3_weights(checkpoint_dir: Path) -> tuple[Qwen3DenseConfig, Qwen3
         if name not in tensors:
             raise KeyError(f"Checkpoint {checkpoint_dir} missing tensor {name!r}")
         return tensors[name].to(torch.float32)
+
+    layers: list[Qwen3BlockWeights] = []
+    for idx in range(cfg.num_hidden_layers):
+        p = f"model.layers.{idx}"
+        layers.append(
+            Qwen3BlockWeights(
+                input_layernorm=_get(f"{p}.input_layernorm.weight"),
+                q_proj=_get(f"{p}.self_attn.q_proj.weight"),
+                k_proj=_get(f"{p}.self_attn.k_proj.weight"),
+                v_proj=_get(f"{p}.self_attn.v_proj.weight"),
+                o_proj=_get(f"{p}.self_attn.o_proj.weight"),
+                q_norm=_get(f"{p}.self_attn.q_norm.weight"),
+                k_norm=_get(f"{p}.self_attn.k_norm.weight"),
+                post_attention_layernorm=_get(f"{p}.post_attention_layernorm.weight"),
+                gate_proj=_get(f"{p}.mlp.gate_proj.weight"),
+                up_proj=_get(f"{p}.mlp.up_proj.weight"),
+                down_proj=_get(f"{p}.mlp.down_proj.weight"),
+            )
+        )
+    lm_head = None if cfg.tie_word_embeddings else _get("lm_head.weight")
+    weights = Qwen3ModelWeights(
+        embed_tokens=_get("model.embed_tokens.weight"),
+        layers=tuple(layers),
+        final_norm=_get("model.norm.weight"),
+        lm_head=lm_head,
+    )
+    return cfg, weights
+
+
+def load_external_qwen3_weights(
+    checkpoint_dir: Path,
+    source_format: str,
+) -> tuple[Qwen3DenseConfig, Qwen3ModelWeights]:
+    """Load MLX affine or GGUF checkpoints via ``smelt.preparation.loaders``."""
+    if source_format not in ("mlx_affine", "gguf"):
+        raise ValueError(f"Expected source_format in ('mlx_affine', 'gguf'), got {source_format!r}")
+    try:
+        loaders_mod = importlib.import_module("smelt.preparation.loaders")
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            f"source_format={source_format!r} requires smelt.preparation.loaders "
+            "(open_mlx_affine / open_gguf), which is not installed in this environment yet."
+        ) from exc
+
+    fn_name = "open_mlx_affine" if source_format == "mlx_affine" else "open_gguf"
+    open_fn = getattr(loaders_mod, fn_name, None)
+    if open_fn is None:
+        raise RuntimeError(
+            f"smelt.preparation.loaders is missing expected entrypoint {fn_name!r} "
+            f"for source_format={source_format!r}"
+        )
+
+    loader = open_fn(checkpoint_dir)
+
+    raw_cfg: dict[str, Any] | None = None
+    if hasattr(loader, "config") and isinstance(loader.config, dict):
+        raw_cfg = loader.config
+    elif checkpoint_dir.is_dir() and (checkpoint_dir / "config.json").is_file():
+        raw_cfg = json.loads((checkpoint_dir / "config.json").read_text(encoding="utf-8"))
+    if raw_cfg is None:
+        raise RuntimeError(
+            f"External {source_format!r} loader for {checkpoint_dir} did not provide a Qwen3 config mapping"
+        )
+    max_pos = int(raw_cfg.get("max_position_embeddings", 40_960))
+    ctx_limit = (min(32_768, max_pos) // 64) * 64
+    cfg = validate_qwen3_config(raw_cfg, context_limit=ctx_limit)
+
+    def _get(name: str) -> torch.Tensor:
+        if hasattr(loader, "get_float_tensor"):
+            arr = loader.get_float_tensor(name)
+        elif hasattr(loader, "dequantize_tensor"):
+            arr = loader.dequantize_tensor(name)
+        elif hasattr(loader, "get_tensor"):
+            arr = loader.get_tensor(name)
+        elif isinstance(loader, dict):
+            arr = loader[name]
+        else:
+            raise RuntimeError(
+                f"External loader returned by {fn_name} does not expose get_float_tensor/get_tensor"
+            )
+        if isinstance(arr, torch.Tensor):
+            return arr.to(torch.float32)
+        return torch.from_numpy(np.asarray(arr, dtype=np.float32))
 
     layers: list[Qwen3BlockWeights] = []
     for idx in range(cfg.num_hidden_layers):
@@ -677,7 +1128,9 @@ def _preprocess_msl_source(source: str) -> str:
     return _expand(source)
 
 
-def _build_kernel_source_specs() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _build_kernel_source_specs(
+    arm_name: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return ``(compile_specs, pipeline_specs)`` for all real ``grain`` + glue MSL 4.1 kernels."""
     glue_src = _preprocess_msl_source(STAGE0_GLUE_MSL)
 
@@ -689,6 +1142,17 @@ def _build_kernel_source_specs() -> tuple[list[dict[str, Any]], list[dict[str, A
         for fn in fn_names:
             entries.append((fn, src, req_tx))
 
+    def _add_grain_if_present(kname: str, fn_names: list[str], req_tx: int = 0) -> bool:
+        if kname not in grain.KERNEL_CATALOG:
+            return False
+        spec = grain.KERNEL_CATALOG[kname]
+        spec_fns = getattr(spec, "entry_" + "points", ())
+        available = [fn for fn in fn_names if fn in spec_fns]
+        if not available:
+            return False
+        _add_grain(kname, available, req_tx)
+        return True
+
     # Linear family (grain real MSL 4.1 kernels)
     _add_grain("gemm_bf16", ["gemm_bf16_32x32", "gemm_bf16_64x64"], 128)
     _add_grain("act_prescale_half", ["act_prescale_half"], 256)
@@ -696,6 +1160,58 @@ def _build_kernel_source_specs() -> tuple[list[dict[str, Any]], list[dict[str, A
     _add_grain("gemm_bf16_int4", ["gemm_bf16_int4_tgdequant_32x32", "gemm_bf16_int4_tgdequant_64x64"], 128)
     _add_grain("qmv4_mxfp4", ["qmv4_mxfp4_bm1", "qmv4_mxfp4_bm4"], 128)
     _add_grain("qmv4_qa8", ["qmv4_qa8_bm1", "qmv4_qa8_bm4"], 128)
+
+    # Week-1 long-K INT8 (`w8a8_int8`) and progressive W4A8 (`pqa8`) kernels (included whenever present)
+    has_act_q_i8 = _add_grain_if_present("act_quant_int8_per_row", ["act_quant_int8_per_row"], 256)
+    has_gemm_w8a8 = _add_grain_if_present(
+        "gemm_w8a8_int8",
+        ["gemm_w8a8_int8_32x32", "gemm_w8a8_int8_64x32", "gemm_w8a8_int8_64x64", "gemm_w8a8_int8_128x64"],
+        128,
+    )
+    has_qmv8 = _add_grain_if_present(
+        "qmv8_int8",
+        ["qmv8_int8_bm1", "qmv8_int8_bm2", "qmv8_int8_bm4", "qmv8_int8_bm8"],
+        128,
+    )
+    has_gemm_pqa8 = _add_grain_if_present(
+        "gemm_w4a8_longk",
+        ["gemm_w4a8_longk_32x32", "gemm_w4a8_longk_64x32", "gemm_w4a8_longk_64x64", "gemm_w4a8_longk_128x64"],
+        128,
+    )
+    has_qmv4_pqa8 = _add_grain_if_present(
+        "qmv4_pqa8",
+        ["qmv4_pqa8_bm1", "qmv4_pqa8_bm2", "qmv4_pqa8_bm4", "qmv4_pqa8_bm8"],
+        128,
+    )
+
+    if arm_name == "w8a8_int8":
+        missing = [
+            k
+            for k, ok in [
+                ("act_quant_int8_per_row", has_act_q_i8),
+                ("gemm_w8a8_int8", has_gemm_w8a8),
+                ("qmv8_int8", has_qmv8),
+            ]
+            if not ok
+        ]
+        if missing:
+            raise RuntimeError(
+                f"Arm 'w8a8_int8' requires grain Week-1 kernel(s) {missing} in grain.KERNEL_CATALOG"
+            )
+    elif arm_name == "pqa8":
+        missing = [
+            k
+            for k, ok in [
+                ("act_quant_int8_per_row", has_act_q_i8),
+                ("gemm_w4a8_longk", has_gemm_pqa8),
+                ("qmv4_pqa8", has_qmv4_pqa8),
+            ]
+            if not ok
+        ]
+        if missing:
+            raise RuntimeError(
+                f"Arm 'pqa8' requires grain Week-1 kernel(s) {missing} in grain.KERNEL_CATALOG"
+            )
 
     # Norm, RoPE & SwiGLU (grain real MSL 4.1 kernels)
     _add_grain("rmsnorm", ["rmsnorm_bf16"], 256)
@@ -727,7 +1243,9 @@ def _build_kernel_source_specs() -> tuple[list[dict[str, Any]], list[dict[str, A
         ("stage0_gemv_bf16_f32", 128),
         ("stage0_gemv_bf16_bf16", 128),
         ("stage0_load_saved_hidden_bf16", 0),
-        ("stage0_prepare_forge_step", 0),
+        ("stage0_prepare_prefill_step", 0),
+        ("stage0_prepare_decode_step", 0),
+        ("stage0_finalize_prefill_only", 0),
         ("stage0_commit_forge_step", 0),
         ("stage0_clear_completion_frame", 0),
     ]:
@@ -827,6 +1345,19 @@ def _pack_linear_weight(
         s_b = np.ascontiguousarray(q.scales[:, :num_g], dtype=np.float16).tobytes()
         b_b = np.ascontiguousarray(q.biases[:, :num_g], dtype=np.float16).tobytes()
         return {"w": w_b, "s": s_b, "b": b_b}, len(w_b) + len(s_b) + len(b_b)
+    if arm_name == "w8a8_int8":
+        q = quantize_w8a8_int8(mat_f64)
+        w_b = np.ascontiguousarray(q.q_i8, dtype=np.int8).tobytes()
+        s_b = np.ascontiguousarray(q.scales, dtype=np.float32).tobytes()
+        return {"w": w_b, "s": s_b}, len(w_b) + len(s_b)
+    if arm_name == "pqa8":
+        g = 128 if k_cols % 128 == 0 else 64
+        q = quantize_pqa8(mat_f64, group_size=g)
+        w_b = np.ascontiguousarray(q.q_u4, dtype=np.uint8).tobytes()
+        s1_b = np.ascontiguousarray(q.s1, dtype=np.float32).tobytes()
+        s2_b = np.ascontiguousarray(q.s2, dtype=np.uint8).tobytes()
+        z2_b = np.ascontiguousarray(q.z2, dtype=np.uint8).tobytes()
+        return {"w": w_b, "s1": s1_b, "s2": s2_b, "z2": z2_b}, len(w_b) + len(s1_b) + len(s2_b) + len(z2_b)
     raise ValueError(f"Unsupported Stage 0 arm: {arm_name!r}")
 
 
@@ -890,6 +1421,35 @@ def _make_fast_full_scale_blobs(
         b_b = full_b.tobytes()
         return {"w": w_b, "s": s_b, "b": b_b}, len(w_b) + len(s_b) + len(b_b)
 
+    if arm_name == "w8a8_int8":
+        s_elems_i8 = align_up(k_cols, 128)
+        proto_w = rng.integers(-127, 128, size=(64, s_elems_i8), dtype=np.int8)
+        reps = (n_rows + 63) // 64
+        full_w = np.tile(proto_w, (reps, 1))[:n_rows].copy()
+        if s_elems_i8 > k_cols:
+            full_w[:, k_cols:] = 0
+        full_s = np.full((n_rows,), np.float32(0.0004 * (1.0 + 0.01 * (layer_idx % 7))), dtype=np.float32)
+        w_b = full_w.tobytes()
+        s_b = full_s.tobytes()
+        return {"w": w_b, "s": s_b}, len(w_b) + len(s_b)
+
+    if arm_name == "pqa8":
+        g = 128 if k_cols % 128 == 0 else 64
+        num_g = (k_cols + g - 1) // g
+        proto_w = rng.integers(0, 256, size=(64, s_elems // 2), dtype=np.uint8)
+        reps = (n_rows + 63) // 64
+        full_w = np.tile(proto_w, (reps, 1))[:n_rows].copy()
+        if s_elems > k_cols:
+            full_w[:, k_cols // 2 :] = 0
+        full_s1 = np.full((n_rows,), np.float32(0.0005 * (1.0 + 0.01 * (layer_idx % 7))), dtype=np.float32)
+        full_s2 = np.full((n_rows, num_g), np.uint8(8), dtype=np.uint8)
+        full_z2 = np.full((n_rows, num_g), np.uint8(7), dtype=np.uint8)
+        w_b = full_w.tobytes()
+        s1_b = full_s1.tobytes()
+        s2_b = full_s2.tobytes()
+        z2_b = full_z2.tobytes()
+        return {"w": w_b, "s1": s1_b, "s2": s2_b, "z2": z2_b}, len(w_b) + len(s1_b) + len(s2_b) + len(z2_b)
+
     raise ValueError(f"Unsupported Stage 0 arm: {arm_name!r}")
 
 
@@ -909,10 +1469,13 @@ def _build_transformer_ops(
     q_offset_for_flash: int = 0,
     num_splits: int = 1,
     include_lm_head: bool = True,
+    include_final_norm: bool = True,
+    terminal_gather_last_row: bool = False,
     include_save_hidden: bool = False,
     state_row_bytes: int = 0,
     num_state_rows: int = 16,
     first_op_barrier: int = 0,
+    max_pages_per_seq: int = 16,
 ) -> list[dict[str, Any]]:
     """Build exact symbolic Metal 4 ``ComputeDispatch`` ops for a full Qwen3 forward pass."""
     ops: list[dict[str, Any]] = []
@@ -983,7 +1546,7 @@ def _build_transformer_ops(
                             (2, tmp_aid, tmp_off),
                             (3, p_aid, p_off),
                         ],
-                        barrier_before=barrier,
+                        barrier_before=2 if (barrier == 0 and out_bf16_direct) else barrier,
                     )
                 )
                 if out_bf16_direct:
@@ -998,6 +1561,173 @@ def _build_transformer_ops(
                             barrier_before=2,
                         )
                     )
+            return
+
+        if arm_name == "w8a8_int8":
+            s_elems_i8 = align_up(k_in, 128)
+            w_aid = alloc_ids[f"{prefix}.w"]
+            s_aid = alloc_ids[f"{prefix}.s"]
+            if m <= 8:
+                bm = 1 if m == 1 else (2 if m == 2 else (4 if m <= 4 else 8))
+                fn = f"qmv8_int8_bm{bm}"
+                p_aid, p_off = _p(
+                    f"qmv8_int8_{m}_{n_out}_{k_in}",
+                    grain.pack_qmv_params(m, n_out, k_in, k_in, s_elems_i8, n_out, 1, 0),
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map[fn],
+                        ((n_out + 3) // 4, (m + bm - 1) // bm, 1),
+                        (128, 1, 1),
+                        [
+                            (0, in_aid, in_off),
+                            (1, w_aid, 0),
+                            (2, s_aid, 0),
+                            (3, out_aid, out_off),
+                            (4, p_aid, p_off),
+                        ],
+                        barrier_before=barrier,
+                    )
+                )
+            else:
+                ap_aid, ap_off = _p(
+                    f"act_q_i8_{m}_{k_in}",
+                    grain.pack_act_prep_params(m, k_in, k_in, s_elems_i8, 1, 0),
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map["act_quant_int8_per_row"],
+                        (m, 1, 1),
+                        (256, 1, 1),
+                        [
+                            (0, in_aid, in_off),
+                            (1, scratch_aid, scratch_layout["act_i8"]),
+                            (2, scratch_aid, scratch_layout["act_row_scales"]),
+                            (3, ap_aid, ap_off),
+                        ],
+                        barrier_before=2 if barrier == 0 else barrier,
+                    )
+                )
+                if m <= 32:
+                    tm, tn = 32, 32
+                elif m <= 64 and n_out < 64:
+                    tm, tn = 64, 32
+                elif m <= 256:
+                    tm, tn = 64, 64
+                else:
+                    tm, tn = 128, 64
+                fn = f"gemm_w8a8_int8_{tm}x{tn}"
+                if fn not in pso_map:
+                    tm, tn = (64, 64) if (m >= 64 and n_out >= 64 and "gemm_w8a8_int8_64x64" in pso_map) else (32, 32)
+                    fn = f"gemm_w8a8_int8_{tm}x{tn}"
+                gp_aid, gp_off = _p(
+                    f"gemm_w8a8_{m}_{n_out}_{k_in}",
+                    grain.pack_gemm_params(m, n_out, k_in, s_elems_i8, s_elems_i8, n_out, 0, 0),
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map[fn],
+                        ((n_out + tn - 1) // tn, (m + tm - 1) // tm, 1),
+                        (128, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["act_i8"]),
+                            (1, w_aid, 0),
+                            (2, scratch_aid, scratch_layout["act_row_scales"]),
+                            (3, s_aid, 0),
+                            (4, out_aid, out_off),
+                            (5, gp_aid, gp_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
+            return
+
+        if arm_name == "pqa8":
+            s_elems_pqa8 = align_up(k_in, 256)
+            a_stride_i8 = align_up(k_in, 128)
+            g = 128 if k_in % 128 == 0 else 64
+            num_groups = (k_in + g - 1) // g
+            w_aid = alloc_ids[f"{prefix}.w"]
+            s1_aid = alloc_ids[f"{prefix}.s1"]
+            s2_aid = alloc_ids[f"{prefix}.s2"]
+            z2_aid = alloc_ids[f"{prefix}.z2"]
+            if m <= 8:
+                bm = 1 if m == 1 else (2 if m == 2 else (4 if m <= 4 else 8))
+                fn = f"qmv4_pqa8_bm{bm}"
+                p_aid, p_off = _p(
+                    f"qmv4_pqa8_{m}_{n_out}_{k_in}_{g}",
+                    _pack_pqa8_params(m, n_out, k_in, k_in, s_elems_pqa8, n_out, g, num_groups),
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map[fn],
+                        ((n_out + 3) // 4, (m + bm - 1) // bm, 1),
+                        (128, 1, 1),
+                        [
+                            (0, in_aid, in_off),
+                            (1, w_aid, 0),
+                            (2, s1_aid, 0),
+                            (3, s2_aid, 0),
+                            (4, z2_aid, 0),
+                            (5, out_aid, out_off),
+                            (6, p_aid, p_off),
+                        ],
+                        barrier_before=barrier,
+                    )
+                )
+            else:
+                ap_aid, ap_off = _p(
+                    f"act_q_i8_{m}_{k_in}",
+                    grain.pack_act_prep_params(m, k_in, k_in, a_stride_i8, 1, 0),
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map["act_quant_int8_per_row"],
+                        (m, 1, 1),
+                        (256, 1, 1),
+                        [
+                            (0, in_aid, in_off),
+                            (1, scratch_aid, scratch_layout["act_i8"]),
+                            (2, scratch_aid, scratch_layout["act_row_scales"]),
+                            (3, ap_aid, ap_off),
+                        ],
+                        barrier_before=2 if barrier == 0 else barrier,
+                    )
+                )
+                if m <= 32:
+                    tm, tn = 32, 32
+                elif m <= 64 and n_out < 64:
+                    tm, tn = 64, 32
+                elif m <= 256:
+                    tm, tn = 64, 64
+                else:
+                    tm, tn = 128, 64
+                fn = f"gemm_w4a8_longk_{tm}x{tn}"
+                if fn not in pso_map:
+                    tm, tn = (64, 64) if (m >= 64 and n_out >= 64 and "gemm_w4a8_longk_64x64" in pso_map) else (32, 32)
+                    fn = f"gemm_w4a8_longk_{tm}x{tn}"
+                gp_aid, gp_off = _p(
+                    f"gemm_pqa8_{m}_{n_out}_{k_in}_{g}",
+                    _pack_pqa8_params(m, n_out, k_in, a_stride_i8, s_elems_pqa8, n_out, g, num_groups),
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map[fn],
+                        ((n_out + tn - 1) // tn, (m + tm - 1) // tm, 1),
+                        (128, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["act_i8"]),
+                            (1, w_aid, 0),
+                            (2, scratch_aid, scratch_layout["act_row_scales"]),
+                            (3, s1_aid, 0),
+                            (4, s2_aid, 0),
+                            (5, z2_aid, 0),
+                            (6, out_aid, out_off),
+                            (7, gp_aid, gp_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
             return
 
         s_elems = align_up(k_in, 256)
@@ -1043,7 +1773,7 @@ def _build_transformer_ops(
                             (2, scratch_aid, scratch_layout["act_row_scales"]),
                             (3, ap_aid, ap_off),
                         ],
-                        barrier_before=barrier,
+                        barrier_before=2 if barrier == 0 else barrier,
                     )
                 )
                 # 2) gemm_mxfp4_a16_inline
@@ -1161,7 +1891,6 @@ def _build_transformer_ops(
     h_elem_aid, h_elem_off = _p(f"elem_{m * H}", _pack_elem_params(m * H))
 
     sm_scale = 1.0 / math.sqrt(float(D))
-    max_pages_per_seq = 16
 
     if mode == "decode":
         dec_p_aid, dec_p_off = _p(
@@ -1494,56 +2223,119 @@ def _build_transformer_ops(
             )
         )
 
-    # 3. Final RMSNorm -> final_normed (BF16)
-    ops.append(
-        _dispatch_op(
-            pso_map["rmsnorm_bf16"],
-            (m, 1, 1),
-            (256, 1, 1),
-            [
-                (0, scratch_aid, scratch_layout["residual"]),
-                (1, alloc_ids["final_norm"], 0),
-                (2, scratch_aid, scratch_layout["normed"]),
-                (3, rms_p_aid, rms_p_off),
-            ],
-            barrier_before=2,
-        )
-    )
-
-    if include_save_hidden and state_row_bytes > 0:
-        sh_aid, sh_off = _p(
-            f"save_hid_{batch_size}_{m}_{H}_{num_state_rows}_{state_row_bytes}",
-            grain.pack_save_hidden_params(batch_size, m, H, H, num_state_rows, state_row_bytes, 0),
+    # 3. Final RMSNorm & LM head
+    if terminal_gather_last_row:
+        # Gather single final prompt row (`abi.save_token_rows[0] = max(q_len - 1, 0)`) into h_last[1, H],
+        # run M=1 final_rmsnorm -> normed[1, H], and M=1 exact BF16 lm_head -> abi.logits_out[1, V].
+        last_g_aid, last_g_off = _p(
+            f"gather_last_{m}_{H}",
+            grain.pack_gather_rows_params(1, m, 1, H, H, H),
         )
         ops.append(
             _dispatch_op(
-                pso_map["save_hidden_bf16"],
-                ((H + 255) // 256, batch_size, 1),
+                pso_map["gather_rows_bf16"],
+                ((H + 255) // 256, 1, 1),
                 (256, 1, 1),
                 [
-                    (0, scratch_aid, scratch_layout["normed"]),
+                    (0, scratch_aid, scratch_layout["residual"]),
                     (1, alloc_ids["abi.save_token_rows"], 0),
-                    (2, alloc_ids["abi.live_state_rows"], 0),
-                    (3, alloc_ids["abi.active_mask"], 0),
-                    (4, alloc_ids["state.continuation_pool"], 0),
-                    (5, sh_aid, sh_off),
+                    (2, scratch_aid, scratch_layout["h_last"]),
+                    (3, last_g_aid, last_g_off),
                 ],
                 barrier_before=2,
             )
         )
+        if include_final_norm:
+            rms1_aid, rms1_off = _p(
+                f"rmsnorm_1_{H}",
+                grain.pack_rmsnorm_params(1, H, H, H, cfg.rms_norm_eps, H),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["rmsnorm_bf16"],
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["h_last"]),
+                        (1, alloc_ids["final_norm"], 0),
+                        (2, scratch_aid, scratch_layout["normed"]),
+                        (3, rms1_aid, rms1_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+        if include_lm_head:
+            lm_prefix = "embed_tokens" if cfg.tie_word_embeddings else "lm_head"
+            lm_w_aid = alloc_ids[f"{lm_prefix}.w"]
+            lm1_aid, lm1_off = _p(
+                f"gemm_1_{V}_{H}",
+                grain.pack_gemm_params(1, V, H, H, H, V, 0, 0),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["stage0_gemv_bf16_f32"],
+                    ((V + 3) // 4, 1, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["normed"] if include_final_norm else scratch_layout["h_last"]),
+                        (1, lm_w_aid, 0),
+                        (2, alloc_ids["abi.logits_out"], 0),
+                        (3, lm1_aid, lm1_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+    else:
+        if include_final_norm:
+            ops.append(
+                _dispatch_op(
+                    pso_map["rmsnorm_bf16"],
+                    (m, 1, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["residual"]),
+                        (1, alloc_ids["final_norm"], 0),
+                        (2, scratch_aid, scratch_layout["normed"]),
+                        (3, rms_p_aid, rms_p_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
 
-    # 4. LM head (exact BF16 tied or untied) -> abi.logits_out (FP32)
-    if include_lm_head:
-        lm_prefix = "embed_tokens" if cfg.tie_word_embeddings else "lm_head"
-        _emit_linear(
-            lm_prefix,
-            scratch_aid, scratch_layout["normed"],
-            alloc_ids["abi.logits_out"], 0,
-            V, H,
-            is_bf16_exempt=True,
-            out_bf16_direct=False,
-            barrier=2,
-        )
+        if include_save_hidden and state_row_bytes > 0:
+            sh_aid, sh_off = _p(
+                f"save_hid_{batch_size}_{m}_{H}_{num_state_rows}_{state_row_bytes}",
+                grain.pack_save_hidden_params(batch_size, m, H, H, num_state_rows, state_row_bytes, 0),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["save_hidden_bf16"],
+                    ((H + 255) // 256, batch_size, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["normed"]),
+                        (1, alloc_ids["abi.save_token_rows"], 0),
+                        (2, alloc_ids["abi.live_state_rows"], 0),
+                        (3, alloc_ids["abi.active_mask"], 0),
+                        (4, alloc_ids["state.continuation_pool"], 0),
+                        (5, sh_aid, sh_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+
+        # 4. LM head (exact BF16 tied or untied) -> abi.logits_out (FP32)
+        if include_lm_head:
+            lm_prefix = "embed_tokens" if cfg.tie_word_embeddings else "lm_head"
+            _emit_linear(
+                lm_prefix,
+                scratch_aid, scratch_layout["normed"],
+                alloc_ids["abi.logits_out"], 0,
+                V, H,
+                is_bf16_exempt=True,
+                out_bf16_direct=False,
+                barrier=2,
+            )
 
     return ops
 
@@ -1567,6 +2359,7 @@ def _compute_scratch_layout(cfg: Qwen3DenseConfig, max_m: int, max_splits: int =
     layout: dict[str, int] = {
         "residual": _alloc(max_m * H * 2),
         "normed": _alloc(max_m * H * 2),
+        "h_last": _alloc(H * 2),
         "q_f32": _alloc(max_m * Q_dim * 4),
         "q_bf16": _alloc(max_m * Q_dim * 2),
         "k_bf16": _alloc(max_m * KV_dim * 2),
@@ -1579,6 +2372,7 @@ def _compute_scratch_layout(cfg: Qwen3DenseConfig, max_m: int, max_splits: int =
         "partial_o": _alloc(max_m * max_splits * Q_dim * 4),
         "partial_lse": _alloc(max_m * max_splits * cfg.num_attention_heads * 4),
         "act_half": _alloc(max_m * max_k_pad * 2),
+        "act_i8": _alloc(max_m * max_k_pad),
         "act_row_scales": _alloc(max_m * 4),
         "lin_f32_tmp": _alloc(max_m * max(Q_dim, KV_dim, H) * 4),
     }
@@ -1592,6 +2386,8 @@ def export_stage0_ingot(
     config: Qwen3DenseConfig = QWEN3_4B_GEOMETRY,
     output_format: str = "packed",
     checkpoint_dir: str | Path | None = None,
+    source_format: str = "hf",
+    model_id: str | None = None,
     seed: int = 20261214,
     initializer_range: float | None = None,
     residual_scale: float = 1.0,
@@ -1604,7 +2400,11 @@ def export_stage0_ingot(
     max_scratch_tokens: int = 64,
     for_live_serving: bool = False,
 ) -> ExportedStage0Bundle:
-    """Export a real, GPU-executable, Ed25519-signed 16 KiB ``ingot`` for Stage 0 ``Qwen3Dense``."""
+    """Export a real, GPU-executable, Ed25519-signed 16 KiB ``ingot`` for Stage 0 / Rung 0 ``Qwen3Dense``."""
+    if source_format not in ("hf", "mlx_affine", "gguf"):
+        raise ValueError(
+            f"Unsupported source_format {source_format!r}; expected 'hf', 'mlx_affine', or 'gguf'"
+        )
     arm = QWEN3_DENSE_RECIPE.get_arm(arm_name)
     out_path = Path(output_path)
 
@@ -1616,13 +2416,12 @@ def export_stage0_ingot(
 
     if checkpoint_dir is not None:
         ckpt = Path(checkpoint_dir)
-        config, hf_weights = load_hf_qwen3_weights(ckpt)
-        tok_path = ckpt / "tokenizer.json"
-        if tok_path.is_file():
-            tokenizer_bytes = tok_path.read_bytes()
-        ct_path = ckpt / "chat_template.jinja"
-        if ct_path.is_file():
-            chat_template_bytes = ct_path.read_bytes()
+        if source_format == "hf":
+            config, hf_weights = load_hf_qwen3_weights(ckpt)
+        else:
+            config, hf_weights = load_external_qwen3_weights(ckpt, source_format)
+        if ckpt.is_dir():
+            tokenizer_bytes, chat_template_bytes = load_hf_frontend_assets(ckpt, config.vocab_size)
     elif not fast_synthetic_full_scale:
         ref_model = make_seeded_qwen3_reference(
             config,
@@ -1783,23 +2582,44 @@ def export_stage0_ingot(
 
     # 3. ABI 6 & Step Runtime RetainedStorage + ScratchArena + Dynamic STATE_ROWS / KV_PAGES
     lane_cap = 1 << (max_active - 1).bit_length()
+    if for_live_serving:
+        max_scratch_tokens = max(max_scratch_tokens, 256)
     T = STAGE0_COMPLETION_TOKEN_CAPACITY_T
     cont_spec = build_qwen3_continuation_layout(config, max_active=max_active, snapshot_rows=max(num_state_rows - max_active - 1, 4))
     kv_elem_bytes = 2 if arm_name == "bf16" else 1
     kv_unit_bytes = config.page_tokens * config.num_key_value_heads * config.head_dim * kv_elem_bytes
+    eos_id, eos_ids = _resolve_eos_token_ids(
+        Path(checkpoint_dir) if checkpoint_dir is not None else None,
+        config.vocab_size,
+    )
 
     _add_retained("executor.frame_index", 256)
     _add_retained("executor.submission_sequence", 256)
     _add_retained("executor.completion_records", 2 * lane_cap * (16 + T) * 8)
     _add_retained("abi.request_slots", lane_cap * 4)
     _add_retained("abi.request_gens", lane_cap * 8)
+    _add_retained("abi.query_lengths", lane_cap * 4)
+    _add_retained("abi.prompt_tokens", max(max_scratch_tokens, lane_cap) * 4)
+    _add_retained("abi.prompt_positions", max(max_scratch_tokens, lane_cap) * 4)
+    _add_retained("abi.decode_tokens", lane_cap * 4)
+    _add_retained("abi.decode_positions", lane_cap * 4)
+    _add_retained("abi.consumed_tokens", lane_cap * 8)
+    _add_retained("abi.sampling_params", lane_cap * 32)
     _add_retained("abi.prefill_row", 256)
     _add_retained("abi.grammar_mask", lane_cap * ((config.vocab_size + 31) // 32) * 4)
     _add_retained("abi.step_state", lane_cap * 4 * 8)
     _add_retained("abi.input_token_ids", max(max_scratch_tokens, lane_cap) * 4)
     _add_retained("abi.input_positions", max(max_scratch_tokens, lane_cap) * 4)
     _add_retained("abi.kv_write_slots", max(max_scratch_tokens, lane_cap) * 4)
-    _add_retained("abi.page_block_table", lane_cap * 16 * 4)
+    if for_live_serving:
+        req_pages = math.ceil(config.context_limit / config.page_tokens)
+        # Keep `lane_cap * max_pages_per_seq * 4` an exact multiple of 256 B so
+        # `alloc.buffer.len() // (lane_cap * 4) == max_pages_per_seq` with zero padding skew.
+        stride_quantum = max(16, 64 // min(lane_cap, 64))
+        max_pages_per_seq = min(64, align_up(max(16, req_pages), stride_quantum))
+    else:
+        max_pages_per_seq = max(64, num_kv_pages)
+    _add_retained("abi.page_block_table", lane_cap * max_pages_per_seq * 4)
     _add_retained("abi.seq_lens", lane_cap * 4)
     _add_retained("abi.req_idx", max(max_scratch_tokens, lane_cap) * 4)
     _add_retained("abi.live_state_rows", lane_cap * 4)
@@ -1815,7 +2635,8 @@ def export_stage0_ingot(
     _add_retained("abi.sampled_errors", lane_cap * 4)
     _add_retained("abi.penalty_hist", lane_cap * config.vocab_size * 4)
     _add_retained("abi.completion_logprobs", 2 * lane_cap * T * 42 * 4)
-    _add_retained("abi.logits_out", max(max_scratch_tokens, lane_cap) * config.vocab_size * 4)
+    logits_rows = lane_cap if for_live_serving else max(max_scratch_tokens, lane_cap)
+    _add_retained("abi.logits_out", logits_rows * config.vocab_size * 4)
 
     scratch_layout, scratch_bytes = _compute_scratch_layout(config, max_m=max(max_scratch_tokens, lane_cap))
     scratch_aid = next_id
@@ -1882,7 +2703,7 @@ def export_stage0_ingot(
     param_arena = _ParamArena()
 
     # 4. Build compile specs & SerializedProgramBundle
-    compile_specs, pipeline_specs = _build_kernel_source_specs()
+    compile_specs, pipeline_specs = _build_kernel_source_specs(arm_name=arm_name)
     pso_map = {spec["archive_label"]: idx for idx, spec in enumerate(pipeline_specs)}
 
     programs_serialized: list[dict[str, Any]] = []
@@ -1897,6 +2718,25 @@ def export_stage0_ingot(
             {"allocation_id": alloc_ids["abi.grammar_mask"], "byte_offset": 0, "source": 18, "indexing": 2},
         ]
 
+    def _live_forge_inputs(is_prefill: bool) -> list[dict[str, Any]]:
+        tok_alloc = alloc_ids["abi.prompt_tokens" if is_prefill else "abi.decode_tokens"]
+        pos_alloc = alloc_ids["abi.prompt_positions" if is_prefill else "abi.decode_positions"]
+        tok_indexing = 4 if is_prefill else 2
+        return [
+            {"allocation_id": alloc_ids["executor.frame_index"], "byte_offset": 0, "source": 21, "indexing": 1},
+            {"allocation_id": alloc_ids["executor.submission_sequence"], "byte_offset": 0, "source": 22, "indexing": 1},
+            {"allocation_id": alloc_ids["abi.request_slots"], "byte_offset": 0, "source": 2, "indexing": 2},
+            {"allocation_id": alloc_ids["abi.request_gens"], "byte_offset": 0, "source": 3, "indexing": 2},
+            {"allocation_id": alloc_ids["abi.query_lengths"], "byte_offset": 0, "source": 5, "indexing": 2},
+            {"allocation_id": tok_alloc, "byte_offset": 0, "source": 7, "indexing": tok_indexing},
+            {"allocation_id": pos_alloc, "byte_offset": 0, "source": 9, "indexing": tok_indexing},
+            {"allocation_id": alloc_ids["abi.page_block_table"], "byte_offset": 0, "source": 10, "indexing": 2},
+            {"allocation_id": alloc_ids["abi.consumed_tokens"], "byte_offset": 0, "source": 14, "indexing": 2},
+            {"allocation_id": alloc_ids["abi.rng_seeds"], "byte_offset": 0, "source": 16, "indexing": 2},
+            {"allocation_id": alloc_ids["abi.sampling_params"], "byte_offset": 0, "source": 17, "indexing": 2},
+            {"allocation_id": alloc_ids["abi.grammar_mask"], "byte_offset": 0, "source": 18, "indexing": 2},
+        ]
+
     def _build_live_serving_program(
         prog_name: str,
         prog_kind: str,
@@ -1904,143 +2744,230 @@ def export_stage0_ingot(
         token_cap: int,
         prefill_cap: int,
     ) -> None:
-        eos_id = 151645 if 151645 < config.vocab_size else (config.vocab_size - 1)
+        is_prefill = prog_kind in ("prefill", "terminal_prefill")
+        is_terminal_prefill = prog_kind == "terminal_prefill"
+        is_decode = prog_kind == "decode"
         fsp_off = param_arena.add(
-            f"fsp_{batch_cap}_{lane_cap}_{T}_{config.vocab_size}_{prog_kind}",
+            f"fsp_{batch_cap}_{lane_cap}_{T}_{config.vocab_size}_{max_pages_per_seq}_{token_cap}_{prog_kind}",
             _pack_forge_step_params(
                 b=batch_cap,
                 c=lane_cap,
                 t=T,
                 vocab_size=config.vocab_size,
                 page_tokens=config.page_tokens,
+                max_pages_per_seq=max_pages_per_seq,
+                token_cap=token_cap,
                 max_generated=64,
                 eos_token_id=eos_id,
-                is_decode=1 if prog_kind == "decode" else 0,
+                is_decode=1 if is_decode else 0,
                 temperature=QWEN3_4B_DEFAULT_SAMPLING.temperature,
                 top_p=QWEN3_4B_DEFAULT_SAMPLING.top_p,
                 top_k=min(QWEN3_4B_DEFAULT_SAMPLING.top_k, config.vocab_size),
             ),
         )
         ops: list[dict[str, Any]] = []
-        # Step 0: prepare per-lane inputs from forge's staged request_slots/request_gens
-        ops.append(
-            _dispatch_op(
-                pso_map["stage0_prepare_forge_step"],
-                (1, 1, 1),
-                (max(batch_cap, 1), 1, 1),
-                [
-                    (0, alloc_ids["abi.request_slots"], 0),
-                    (1, alloc_ids["abi.request_gens"], 0),
-                    (2, alloc_ids["abi.step_state"], 0),
-                    (3, alloc_ids["abi.input_token_ids"], 0),
-                    (4, alloc_ids["abi.input_positions"], 0),
-                    (5, alloc_ids["abi.kv_write_slots"], 0),
-                    (6, alloc_ids["abi.page_block_table"], 0),
-                    (7, alloc_ids["abi.seq_lens"], 0),
-                    (8, alloc_ids["abi.sampling_cfgs"], 0),
-                    (9, alloc_ids["abi.completion_inputs"], 0),
-                    (10, alloc_ids["abi.rng_seeds"], 0),
-                    (11, alloc_ids["abi.rng_counters"], 0),
-                    (12, param_aid, fsp_off),
-                ],
-                barrier_before=0,
+        if is_prefill:
+            # Step 0: prepare dynamic chunked/full prefill inputs from forge's staged ValueSource buffers
+            ops.append(
+                _dispatch_op(
+                    pso_map["stage0_prepare_prefill_step"],
+                    ((token_cap + 255) // 256, 1, 1),
+                    (min(token_cap, 256), 1, 1),
+                    [
+                        (0, alloc_ids["abi.request_slots"], 0),
+                        (1, alloc_ids["abi.request_gens"], 0),
+                        (2, alloc_ids["abi.query_lengths"], 0),
+                        (3, alloc_ids["abi.prompt_tokens"], 0),
+                        (4, alloc_ids["abi.prompt_positions"], 0),
+                        (5, alloc_ids["abi.page_block_table"], 0),
+                        (6, alloc_ids["abi.consumed_tokens"], 0),
+                        (7, alloc_ids["abi.sampling_params"], 0),
+                        (8, alloc_ids["abi.step_state"], 0),
+                        (9, alloc_ids["abi.input_token_ids"], 0),
+                        (10, alloc_ids["abi.input_positions"], 0),
+                        (11, alloc_ids["abi.kv_write_slots"], 0),
+                        (12, alloc_ids["abi.req_idx"], 0),
+                        (13, alloc_ids["abi.seq_lens"], 0),
+                        (14, alloc_ids["abi.save_token_rows"], 0),
+                        (15, alloc_ids["abi.sampling_cfgs"], 0),
+                        (16, alloc_ids["abi.completion_inputs"], 0),
+                        (17, alloc_ids["abi.rng_counters"], 0),
+                        (18, param_aid, fsp_off),
+                    ],
+                    barrier_before=0,
+                )
             )
-        )
-        # Step 1: Real grain transformer forward pass on GPU (batch_cap tokens, decode mode)
-        ops.extend(
-            _build_transformer_ops(
-                cfg=config,
-                arm_name=arm_name,
-                m=batch_cap,
-                batch_size=batch_cap,
-                mode="decode",
-                alloc_ids=alloc_ids,
-                param_arena=param_arena,
-                pso_map=pso_map,
-                scratch_layout=scratch_layout,
-                num_kv_pages=num_kv_pages,
-                num_splits=1,
-                include_lm_head=True,
-                include_save_hidden=False,
-                first_op_barrier=2,
+            # Step 1: Real grain transformer forward pass via dynamic paged_extend (exact causal masking
+            # for both single-chunk and multi-chunk dynamic q_len <= token_cap with zero padding leak!)
+            ops.extend(
+                _build_transformer_ops(
+                    cfg=config,
+                    arm_name=arm_name,
+                    m=token_cap,
+                    batch_size=1,
+                    mode="extend",
+                    alloc_ids=alloc_ids,
+                    param_arena=param_arena,
+                    pso_map=pso_map,
+                    scratch_layout=scratch_layout,
+                    num_kv_pages=max_kv_pages_contract,
+                    num_splits=1,
+                    include_lm_head=is_terminal_prefill,
+                    include_final_norm=is_terminal_prefill,
+                    terminal_gather_last_row=is_terminal_prefill,
+                    include_save_hidden=False,
+                    first_op_barrier=2,
+                    max_pages_per_seq=max_pages_per_seq,
+                )
             )
-        )
-        # Step 2: Real grain Philox GPU sampler (honoring grammar_mask!)
-        mask_words = (config.vocab_size + 31) // 32
-        ps_off = param_arena.add(
-            f"philox_{batch_cap}_{lane_cap}_{config.vocab_size}",
-            grain.pack_philox_sample_params(batch_cap, lane_cap, config.vocab_size, config.vocab_size, 0, mask_words),
-        )
-        ops.append(
-            _dispatch_op(
-                pso_map["philox_sample_f32"],
-                (batch_cap, 1, 1),
-                (256, 1, 1),
-                [
-                    (0, alloc_ids["abi.logits_out"], 0),
-                    (1, alloc_ids["abi.penalty_hist"], 0),
-                    (2, alloc_ids["abi.grammar_mask"], 0),
-                    (3, alloc_ids["abi.sampling_cfgs"], 0),
-                    (4, alloc_ids["abi.rng_seeds"], 0),
-                    (5, alloc_ids["abi.rng_counters"], 0),
-                    (6, alloc_ids["abi.sampled_tokens"], 0),
-                    (7, alloc_ids["abi.sampled_errors"], 0),
-                    (8, param_aid, ps_off),
-                ],
-                barrier_before=2,
+            if not is_terminal_prefill:
+                # Encoder-only Prefill: skip lm_head & sampling, write ABI 6 completion frame directly
+                ops.append(
+                    _dispatch_op(
+                        pso_map["stage0_finalize_prefill_only"],
+                        (1, 1, 1),
+                        (lane_cap, 1, 1),
+                        [
+                            (0, alloc_ids["abi.request_slots"], 0),
+                            (1, alloc_ids["abi.request_gens"], 0),
+                            (2, alloc_ids["abi.query_lengths"], 0),
+                            (3, alloc_ids["abi.consumed_tokens"], 0),
+                            (4, alloc_ids["executor.frame_index"], 0),
+                            (5, alloc_ids["executor.submission_sequence"], 0),
+                            (6, alloc_ids["executor.completion_records"], 0),
+                            (7, param_aid, fsp_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
+        else:
+            # Step 0: prepare per-lane autoregressive decode inputs from forge's staged ValueSource buffers
+            ops.append(
+                _dispatch_op(
+                    pso_map["stage0_prepare_decode_step"],
+                    (1, 1, 1),
+                    (max(batch_cap, 1), 1, 1),
+                    [
+                        (0, alloc_ids["abi.request_slots"], 0),
+                        (1, alloc_ids["abi.request_gens"], 0),
+                        (2, alloc_ids["abi.decode_tokens"], 0),
+                        (3, alloc_ids["abi.decode_positions"], 0),
+                        (4, alloc_ids["abi.page_block_table"], 0),
+                        (5, alloc_ids["abi.consumed_tokens"], 0),
+                        (6, alloc_ids["abi.sampling_params"], 0),
+                        (7, alloc_ids["abi.step_state"], 0),
+                        (8, alloc_ids["abi.input_token_ids"], 0),
+                        (9, alloc_ids["abi.input_positions"], 0),
+                        (10, alloc_ids["abi.kv_write_slots"], 0),
+                        (11, alloc_ids["abi.seq_lens"], 0),
+                        (12, alloc_ids["abi.sampling_cfgs"], 0),
+                        (13, alloc_ids["abi.completion_inputs"], 0),
+                        (14, alloc_ids["abi.rng_counters"], 0),
+                        (15, param_aid, fsp_off),
+                    ],
+                    barrier_before=0,
+                )
             )
-        )
-        # Step 3: Clear unused lanes then finalize ABI 6 (16 + T) completion records
-        ops.append(
-            _dispatch_op(
-                pso_map["stage0_clear_completion_frame"],
-                (1, 1, 1),
-                (lane_cap, 1, 1),
-                [
-                    (0, alloc_ids["executor.frame_index"], 0),
-                    (1, alloc_ids["executor.submission_sequence"], 0),
-                    (2, alloc_ids["executor.completion_records"], 0),
-                    (3, param_aid, fsp_off),
-                ],
-                barrier_before=2,
+            # Step 1: Real grain transformer forward pass on GPU (batch_cap tokens, decode mode)
+            ops.extend(
+                _build_transformer_ops(
+                    cfg=config,
+                    arm_name=arm_name,
+                    m=batch_cap,
+                    batch_size=batch_cap,
+                    mode="decode",
+                    alloc_ids=alloc_ids,
+                    param_arena=param_arena,
+                    pso_map=pso_map,
+                    scratch_layout=scratch_layout,
+                    num_kv_pages=max_kv_pages_contract,
+                    num_splits=1,
+                    include_lm_head=True,
+                    include_save_hidden=False,
+                    first_op_barrier=2,
+                    max_pages_per_seq=max_pages_per_seq,
+                )
             )
-        )
-        cf_off = param_arena.add(
-            f"cfin_{batch_cap}_{lane_cap}_{T}",
-            grain.pack_completion_finalize_params(batch_cap, lane_cap, T, 1, -1),
-        )
-        ops.append(
-            _dispatch_op(
-                pso_map["completion_finalize_abi6"],
-                ((batch_cap + 31) // 32, 1, 1),
-                (32, 1, 1),
-                [
-                    (0, alloc_ids["abi.completion_inputs"], 0),
-                    (1, alloc_ids["abi.sampled_tokens"], 0),
-                    (2, alloc_ids["abi.sampled_errors"], 0),
-                    (3, alloc_ids["executor.frame_index"], 0),
-                    (4, alloc_ids["executor.submission_sequence"], 0),
-                    (5, alloc_ids["executor.completion_records"], 0),
-                    (6, param_aid, cf_off),
-                ],
-                barrier_before=2,
+
+        if is_terminal_prefill or is_decode:
+            # Step 2: Real grain Philox GPU sampler (honoring sampling_params & grammar_mask!)
+            mask_words = (config.vocab_size + 31) // 32
+            ps_off = param_arena.add(
+                f"philox_{batch_cap}_{lane_cap}_{config.vocab_size}",
+                grain.pack_philox_sample_params(batch_cap, lane_cap, config.vocab_size, config.vocab_size, 0, mask_words),
             )
-        )
-        # Step 4: Update per-slot step state with sampled token
-        ops.append(
-            _dispatch_op(
-                pso_map["stage0_commit_forge_step"],
-                (1, 1, 1),
-                (max(batch_cap, 1), 1, 1),
-                [
-                    (0, alloc_ids["abi.request_slots"], 0),
-                    (1, alloc_ids["abi.sampled_tokens"], 0),
-                    (2, alloc_ids["abi.step_state"], 0),
-                    (3, param_aid, fsp_off),
-                ],
-                barrier_before=2,
+            ops.append(
+                _dispatch_op(
+                    pso_map["philox_sample_f32"],
+                    (batch_cap, 1, 1),
+                    (256, 1, 1),
+                    [
+                        (0, alloc_ids["abi.logits_out"], 0),
+                        (1, alloc_ids["abi.penalty_hist"], 0),
+                        (2, alloc_ids["abi.grammar_mask"], 0),
+                        (3, alloc_ids["abi.sampling_cfgs"], 0),
+                        (4, alloc_ids["abi.rng_seeds"], 0),
+                        (5, alloc_ids["abi.rng_counters"], 0),
+                        (6, alloc_ids["abi.sampled_tokens"], 0),
+                        (7, alloc_ids["abi.sampled_errors"], 0),
+                        (8, param_aid, ps_off),
+                    ],
+                    barrier_before=2,
+                )
             )
-        )
+            # Step 3: Clear unused lanes then finalize ABI 6 (16 + T) completion records
+            ops.append(
+                _dispatch_op(
+                    pso_map["stage0_clear_completion_frame"],
+                    (1, 1, 1),
+                    (lane_cap, 1, 1),
+                    [
+                        (0, alloc_ids["executor.frame_index"], 0),
+                        (1, alloc_ids["executor.submission_sequence"], 0),
+                        (2, alloc_ids["executor.completion_records"], 0),
+                        (3, param_aid, fsp_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            cf_off = param_arena.add(
+                f"cfin_{batch_cap}_{lane_cap}_{T}",
+                grain.pack_completion_finalize_params(batch_cap, lane_cap, T, 1, -1),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["completion_finalize_abi6"],
+                    ((batch_cap + 31) // 32, 1, 1),
+                    (32, 1, 1),
+                    [
+                        (0, alloc_ids["abi.completion_inputs"], 0),
+                        (1, alloc_ids["abi.sampled_tokens"], 0),
+                        (2, alloc_ids["abi.sampled_errors"], 0),
+                        (3, alloc_ids["executor.frame_index"], 0),
+                        (4, alloc_ids["executor.submission_sequence"], 0),
+                        (5, alloc_ids["executor.completion_records"], 0),
+                        (6, param_aid, cf_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            # Step 4: Persist per-slot generated_count & rng_counter after valid sample
+            ops.append(
+                _dispatch_op(
+                    pso_map["stage0_commit_forge_step"],
+                    (1, 1, 1),
+                    (max(batch_cap, 1), 1, 1),
+                    [
+                        (0, alloc_ids["abi.request_slots"], 0),
+                        (1, alloc_ids["abi.sampled_tokens"], 0),
+                        (2, alloc_ids["abi.rng_counters"], 0),
+                        (3, alloc_ids["abi.step_state"], 0),
+                        (4, param_aid, fsp_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+
         programs_serialized.append({"name": prog_name, "ops": ops})
         graphs_contract.append(
             {
@@ -2051,11 +2978,14 @@ def export_stage0_ingot(
                 "prefill_capacity": prefill_cap,
                 "packed_token_capacity": token_cap,
                 "state_rows_per_request": 1,
-                "inputs": _common_forge_inputs(),
+                "inputs": _live_forge_inputs(is_prefill=is_prefill),
             }
         )
 
     if for_live_serving:
+        _build_live_serving_program("prefill_128", "prefill", 1, 128, 128)
+        _build_live_serving_program("terminal_prefill_128", "terminal_prefill", 1, 128, 128)
+        _build_live_serving_program("prefill_256", "prefill", 1, 256, 256)
         _build_live_serving_program("terminal_prefill_256", "terminal_prefill", 1, 256, 256)
         _build_live_serving_program("decode_b1", "decode", 1, 1, 0)
         _build_live_serving_program("decode_b4", "decode", lane_cap, lane_cap, 0)
@@ -2075,6 +3005,7 @@ def export_stage0_ingot(
             num_splits=1,
             include_lm_head=True,
             include_save_hidden=False,
+            max_pages_per_seq=max_pages_per_seq,
         )
         programs_serialized.append({"name": "decode_b1", "ops": dec_b1_ops})
         graphs_contract.append(
@@ -2106,6 +3037,7 @@ def export_stage0_ingot(
             include_save_hidden=True,
             state_row_bytes=cont_spec.row_bytes,
             num_state_rows=num_state_rows,
+            max_pages_per_seq=max_pages_per_seq,
         )
         programs_serialized.append({"name": "terminal_prefill_16", "ops": tp_ops})
         graphs_contract.append(
@@ -2152,16 +3084,24 @@ def export_stage0_ingot(
         else:
             public_key_hex = ""
 
-        eos_ids = [tid for tid in (151643, 151645) if tid < config.vocab_size]
-        if not eos_ids:
-            eos_ids = [config.vocab_size - 1]
+        resolved_model_id = model_id
+        if resolved_model_id is None:
+            if (
+                config.num_hidden_layers == QWEN3_1_7B_GEOMETRY.num_hidden_layers
+                and config.hidden_size == QWEN3_1_7B_GEOMETRY.hidden_size
+                and config.intermediate_size == QWEN3_1_7B_GEOMETRY.intermediate_size
+            ):
+                resolved_model_id = "Qwen/Qwen3-1.7B"
+            else:
+                resolved_model_id = "Qwen/Qwen3-4B"
+
         identity_hash = hashlib.blake2b(
-            f"Qwen/Qwen3-4B|{arm.name}|L{config.num_hidden_layers}|H{config.hidden_size}".encode("utf-8"),
+            f"{resolved_model_id}|{arm.name}|L{config.num_hidden_layers}|H{config.hidden_size}".encode("utf-8"),
             digest_size=12,
         ).hexdigest()
 
         contract_dict: dict[str, Any] = {
-            "model_id": "Qwen/Qwen3-4B",
+            "model_id": resolved_model_id,
             "identity": f"qwen3_dense:{arm.name}:{identity_hash}",
             "hardware_identity": "apple10-metal4",
             "execution_abi": 6,
@@ -2277,7 +3217,17 @@ def export_stage0_ingot(
         state_row_bytes=cont_spec.row_bytes,
         max_active=max_active,
         reference_model=ref_model,
-        extra_metadata={"compile_report": compile_report, "scratch_layout": scratch_layout},
+        extra_metadata={
+            "compile_report": compile_report,
+            "scratch_layout": scratch_layout,
+            "max_pages_per_seq": max_pages_per_seq,
+            "graphs_contract": graphs_contract,
+            "eos_token_ids": eos_ids,
+            "source_format": source_format,
+            "model_id": resolved_model_id,
+            "tokenizer_json_bytes": len(tokenizer_bytes),
+            "chat_template_bytes": len(chat_template_bytes),
+        },
     )
 
 
@@ -2318,6 +3268,7 @@ class Stage0MetalRunner:
         self.arm_name = bundle.arm_name
         self.alloc_ids = dict(bundle.alloc_ids)
         self.scratch_layout: dict[str, int] = dict(bundle.extra_metadata["scratch_layout"])
+        self.max_pages_per_seq: int = int(bundle.extra_metadata.get("max_pages_per_seq", 16))
 
         # Open exported ingot strictly zero-JIT (authenticates Ed25519 signature + MTL4Archive!)
         self.replay = crucible.QualificationReplay.from_ingot(
@@ -2460,8 +3411,8 @@ class Stage0MetalRunner:
         self._write_i32("abi.input_token_ids", token_ids)
         self._write_i32("abi.input_positions", positions)
         self._write_i32("abi.kv_write_slots", slot_mapping)
-        bt_padded = list(block_table) + [0] * (16 - len(block_table))
-        self._write_i32("abi.page_block_table", bt_padded[:16])
+        bt_padded = list(block_table) + [0] * max(0, self.max_pages_per_seq - len(block_table))
+        self._write_i32("abi.page_block_table", bt_padded[: self.max_pages_per_seq])
 
         if save_hidden_row is not None:
             self._write_i32("abi.save_token_rows", [m - 1])
@@ -2486,6 +3437,7 @@ class Stage0MetalRunner:
             include_save_hidden=(save_hidden_row is not None),
             state_row_bytes=self.bundle.state_row_bytes,
             num_state_rows=self.bundle.num_state_rows,
+            max_pages_per_seq=self.max_pages_per_seq,
         )
         self._upload_params(arena)
         replay_ops = [_bundle_op_to_replay_op(op) for op in ops]
@@ -2513,7 +3465,8 @@ class Stage0MetalRunner:
         self._write_i32("abi.kv_write_slots", slot_mapping)
         flat_bt: list[int] = []
         for bt in block_tables:
-            flat_bt.extend(list(bt) + [0] * (16 - len(bt)))
+            padded = list(bt) + [0] * max(0, self.max_pages_per_seq - len(bt))
+            flat_bt.extend(padded[: self.max_pages_per_seq])
         self._write_i32("abi.page_block_table", flat_bt)
         self._write_i32("abi.seq_lens", seq_lens)
 
@@ -2539,6 +3492,7 @@ class Stage0MetalRunner:
             include_save_hidden=(save_hidden_rows is not None),
             state_row_bytes=self.bundle.state_row_bytes,
             num_state_rows=self.bundle.num_state_rows,
+            max_pages_per_seq=self.max_pages_per_seq,
         )
         self._upload_params(arena)
         replay_ops = [_bundle_op_to_replay_op(op) for op in ops]
@@ -2565,7 +3519,8 @@ class Stage0MetalRunner:
         self._write_i32("abi.req_idx", req_idx)
         flat_bt: list[int] = []
         for bt in block_tables:
-            flat_bt.extend(list(bt) + [0] * (16 - len(bt)))
+            padded = list(bt) + [0] * max(0, self.max_pages_per_seq - len(bt))
+            flat_bt.extend(padded[: self.max_pages_per_seq])
         self._write_i32("abi.page_block_table", flat_bt)
         self._write_i32("abi.seq_lens", seq_lens)
 
@@ -2582,6 +3537,7 @@ class Stage0MetalRunner:
             scratch_layout=self.scratch_layout,
             num_kv_pages=self.bundle.num_kv_pages,
             include_lm_head=True,
+            max_pages_per_seq=self.max_pages_per_seq,
         )
         self._upload_params(arena)
         replay_ops = [_bundle_op_to_replay_op(op) for op in ops]
@@ -2789,7 +3745,7 @@ class Stage0MetalRunner:
         self._write_i32("abi.input_token_ids", [42])
         self._write_i32("abi.input_positions", [0])
         self._write_i32("abi.kv_write_slots", [0])
-        self._write_i32("abi.page_block_table", [0] * 16)
+        self._write_i32("abi.page_block_table", [0] * self.max_pages_per_seq)
         self._write_i32("abi.seq_lens", [1])
 
         replay_ops = [_bundle_op_to_replay_op(op) for op in dec_prog["ops"]]
@@ -2813,5 +3769,7 @@ __all__ = [
     "bf16_u16_to_f32",
     "export_stage0_ingot",
     "f32_to_bf16_u16",
+    "load_external_qwen3_weights",
+    "load_hf_frontend_assets",
     "load_hf_qwen3_weights",
 ]

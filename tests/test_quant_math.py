@@ -22,6 +22,8 @@ from alloys.reference.quant_math import (
     dequantize_int4_qa8_fp64,
     dequantize_mxfp4_fp64,
     dequantize_mxfp8_fp64,
+    dequantize_pqa8,
+    dequantize_w8a8_int8,
     matmul_half_mxfp4_prescaled_fp64,
     pack_int4_qa8,
     prescale_bfloat_to_half,
@@ -32,6 +34,8 @@ from alloys.reference.quant_math import (
     quantize_mxfp4,
     quantize_mxfp8,
     quantize_plain_fp4_kv,
+    quantize_pqa8,
+    quantize_w8a8_int8,
     repack_awq_to_qa8,
     repack_gguf_q4_0_to_qa8,
     repack_gguf_q4_k_to_qa8,
@@ -301,3 +305,97 @@ def test_4o6kv_l1_mae_strictly_beats_plain_fp4_at_exact_4p5_bpw() -> None:
     # Aggregate L1-MAE strictly improves over plain FP4, and a meaningful fraction picks 4-scale.
     assert float(np.mean(err_4o6_blk)) < float(np.mean(err_plain_blk))
     assert float(np.mean(q_4o6.used_four_mask)) > 0.25
+
+
+def test_w8a8_int8_quantize_dequantize_and_k2880_padding() -> None:
+    rng = np.random.default_rng(202612)
+    n_rows, k_logical = 12, 2880  # align_up(2880, 128) == 2944
+    w = rng.normal(0.0, 0.25, size=(n_rows, k_logical))
+    w[0, :] = 0.0  # All-zero row edge case
+    w[1, 17] = -42.5  # Extreme outlier row
+
+    q = quantize_w8a8_int8(w)
+    assert q.q_i8.dtype == np.int8
+    assert q.scales.dtype == np.float32
+    assert q.k_logical == 2880
+    assert q.s_elems == 2944
+    assert q.q_i8.shape == (n_rows, 2944)
+    assert q.scales.shape == (n_rows,)
+    assert int(q.q_i8.min()) >= -127 and int(q.q_i8.max()) <= 127
+    assert np.all(q.q_i8[:, k_logical:] == 0)
+    assert q.scales[0] == 0.0
+
+    recon = dequantize_w8a8_int8(q)
+    assert recon.shape == (n_rows, k_logical)
+    assert recon.dtype == np.float64
+    assert np.all(recon[0, :] == 0.0)
+    # Per-channel max error bounded by 0.5 * scale (+ tiny FP32 scale rounding).
+    row_max_err = np.max(np.abs(recon - w), axis=-1)
+    assert np.all(row_max_err <= 0.501 * q.scales.astype(np.float64) + 1e-6)
+
+    # Exact grid round-trip for integer-multiple rows.
+    ints = rng.integers(-127, 128, size=(4, 256), dtype=np.int32)
+    ints[:, 0] = 127
+    exact_s = np.array([0.25, 0.5, 0.125, 1.0], dtype=np.float32)
+    exact_w = ints.astype(np.float64) * exact_s.astype(np.float64)[:, None]
+    q_ex = quantize_w8a8_int8(exact_w)
+    np.testing.assert_allclose(dequantize_w8a8_int8(q_ex), exact_w, rtol=0.0, atol=1e-12)
+
+    # Tampered padding tail must be rejected.
+    bad_q_i8 = q.q_i8.copy()
+    bad_q_i8[2, 2900] = 1
+    with pytest.raises(ValueError, match="Non-zero padding"):
+        dequantize_w8a8_int8(
+            type(q)(q_i8=bad_q_i8, scales=q.scales, n_rows=q.n_rows, k_logical=q.k_logical, s_elems=q.s_elems)
+        )
+
+
+@pytest.mark.parametrize("group_size", [64, 128])
+def test_pqa8_quantize_dequantize_protective_range_and_k2880_padding(group_size: int) -> None:
+    rng = np.random.default_rng(1216 + group_size)
+    n_rows, k_logical = 10, 2880  # align_up(2880, 256) == 3072
+    w = rng.normal(0.0, 0.2, size=(n_rows, k_logical))
+    # Adversarial edge cases: all-zero, all-positive, all-negative, extreme symmetric +-119 spikes, constant.
+    w[0, :] = 0.0
+    w[1, :] = np.abs(w[1, :]) + 0.5
+    w[2, :] = -(np.abs(w[2, :]) + 0.5)
+    w[3, 0] = 1e4
+    w[3, 1] = -1e4
+    w[4, :] = 0.75
+
+    q = quantize_pqa8(w, group_size=group_size)
+    assert q.s1.dtype == np.float32 and q.s1.shape == (n_rows,)
+    assert q.s2.dtype == np.uint8 and q.z2.dtype == np.uint8
+    assert q.q_u4.dtype == np.uint8
+    assert q.k_logical == 2880
+    assert q.s_elems == 3072
+    assert q.q_u4.shape == (n_rows, 1536)  # align_up(2880, 256) // 2
+    expected_groups = (k_logical + group_size - 1) // group_size
+    assert q.num_groups == expected_groups
+    assert q.s2.shape == (n_rows, expected_groups)
+    assert q.z2.shape == (n_rows, expected_groups)
+    assert int(q.z2.max()) <= 15
+    assert np.all(q.q_u4[:, k_logical // 2 :] == 0)
+
+    # Exact integer unpack invariant: (int(q_u4) - int(z2)) * int(s2) strictly in [-119, 119]!
+    w_i8 = q.unpack_int8()
+    assert w_i8.dtype == np.int8 and w_i8.shape == (n_rows, k_logical)
+    assert int(w_i8.min()) >= -119 and int(w_i8.max()) <= 119
+
+    # Cross-check manual nibble unpack matches unpack_int8 & dequantize_pqa8 bit-exactly.
+    lo = q.q_u4[:, : k_logical // 2] & np.uint8(0x0F)
+    hi = (q.q_u4[:, : k_logical // 2] >> np.uint8(4)) & np.uint8(0x0F)
+    manual_u4 = np.empty((n_rows, k_logical), dtype=np.int32)
+    manual_u4[:, 0::2] = lo
+    manual_u4[:, 1::2] = hi
+    g_idx = np.arange(k_logical) // group_size
+    manual_i8 = (manual_u4 - q.z2[:, g_idx].astype(np.int32)) * q.s2[:, g_idx].astype(np.int32)
+    assert int(manual_i8.min()) >= -119 and int(manual_i8.max()) <= 119
+    np.testing.assert_array_equal(manual_i8, w_i8.astype(np.int32))
+
+    recon = dequantize_pqa8(q)
+    expected_recon = manual_i8.astype(np.float64) * q.s1.astype(np.float64)[:, None]
+    np.testing.assert_allclose(recon, expected_recon, rtol=0.0, atol=0.0)
+    assert np.all(recon[0, :] == 0.0)
+    # Normal Gaussian rows (rows 5..9) must reconstruct cleanly.
+    assert float(np.mean(np.abs(recon[5:] - w[5:]))) < 0.04

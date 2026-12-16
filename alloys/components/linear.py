@@ -28,10 +28,14 @@ from alloys.recipes._types import (
 from alloys.recipes.qwen3_dense.validation import validate_mxfp_padded_stride
 from alloys.reference.quant_math import (
     MXFP4Tensor,
+    Pqa8Quantized,
     QA8Tensor,
+    W8A8Int8Quantized,
     bf16_round,
     quantize_int4_qa8,
     quantize_mxfp4,
+    quantize_pqa8,
+    quantize_w8a8_int8,
 )
 from smelt.preparation.core_storage import CoreStorage
 from smelt.preparation.persistent import WeightTensorHandle, persistent_empty
@@ -72,6 +76,22 @@ def _pack_qa8_params(
 ) -> bytes:
     return struct.pack(
         "<8I", m, n, k, a_stride, b_stride, c_stride, group_size, k // group_size
+    )
+
+
+def _pack_pqa8_params(
+    m: int,
+    n: int,
+    k: int,
+    a_stride: int,
+    b_stride: int,
+    c_stride: int,
+    group_size: int = 128,
+    num_groups: int | None = None,
+) -> bytes:
+    resolved_groups = (k + group_size - 1) // group_size if num_groups is None else num_groups
+    return struct.pack(
+        "<8I", m, n, k, a_stride, b_stride, c_stride, group_size, resolved_groups
     )
 
 
@@ -126,6 +146,8 @@ class PreparedLinear:
     weight_handle: WeightTensorHandle
     scale_handle: WeightTensorHandle | None = None
     bias_handle: WeightTensorHandle | None = None
+    s2_handle: WeightTensorHandle | None = None
+    z2_handle: WeightTensorHandle | None = None
     tensor_desc: TensorDescRecord | None = None
 
     @classmethod
@@ -259,6 +281,84 @@ class PreparedLinear:
                 bias_handle=b_handle,
             )
 
+        if precision is WeightPrecision.W8A8_INT8:
+            if in_features % 32 != 0:
+                raise ValueError(f"W8A8 INT8 linear {name!r} requires K % 32 == 0, got K={in_features}")
+            s_elems = align_up(in_features, 128)
+            w_handle = persistent_empty(
+                storage,
+                name=f"{name}.weight_int8",
+                shape=(out_features, s_elems),
+                dtype="int8",
+                alignment=INGOT_PAGE_ALIGN_BYTES,
+            )
+            s_handle = persistent_empty(
+                storage,
+                name=f"{name}.scales_f32",
+                shape=(out_features,),
+                dtype="fp32",
+                alignment=INGOT_PAGE_ALIGN_BYTES,
+            )
+            return cls(
+                name=name,
+                in_features=in_features,
+                out_features=out_features,
+                precision=precision,
+                group_size=None,
+                s_elems=s_elems,
+                weight_handle=w_handle,
+                scale_handle=s_handle,
+            )
+
+        if precision is WeightPrecision.PQA8:
+            g = 128 if group_size is None else group_size
+            if g not in (64, 128):
+                raise ValueError(f"PQA8 linear {name!r} requires group_size in {{64, 128}}, got {g}")
+            if in_features % 32 != 0:
+                raise ValueError(f"PQA8 linear {name!r} requires K % 32 == 0, got K={in_features}")
+            s_elems = align_up(in_features, 256)
+            num_groups = (in_features + g - 1) // g
+            w_handle = persistent_empty(
+                storage,
+                name=f"{name}.weight_pqa8",
+                shape=(out_features, s_elems),
+                dtype="int4",
+                alignment=INGOT_PAGE_ALIGN_BYTES,
+            )
+            s1_handle = persistent_empty(
+                storage,
+                name=f"{name}.s1_f32",
+                shape=(out_features,),
+                dtype="fp32",
+                alignment=INGOT_PAGE_ALIGN_BYTES,
+            )
+            s2_handle = persistent_empty(
+                storage,
+                name=f"{name}.s2_u8",
+                shape=(out_features, num_groups),
+                dtype="u8",
+                alignment=INGOT_PAGE_ALIGN_BYTES,
+            )
+            z2_handle = persistent_empty(
+                storage,
+                name=f"{name}.z2_u8",
+                shape=(out_features, num_groups),
+                dtype="u8",
+                alignment=INGOT_PAGE_ALIGN_BYTES,
+            )
+            return cls(
+                name=name,
+                in_features=in_features,
+                out_features=out_features,
+                precision=precision,
+                group_size=g,
+                s_elems=s_elems,
+                weight_handle=w_handle,
+                scale_handle=s1_handle,
+                s2_handle=s2_handle,
+                z2_handle=z2_handle,
+            )
+
         raise ValueError(f"Unsupported PreparedLinear precision: {precision}")
 
     def pack_weights_from_float(self, w_float: np.ndarray) -> dict[str, bytes]:
@@ -302,21 +402,130 @@ class PreparedLinear:
                 self.scale_handle.name: s_u16.tobytes(),
                 self.bias_handle.name: b_u16.tobytes(),
             }
+        if self.precision is WeightPrecision.W8A8_INT8:
+            q_i8: W8A8Int8Quantized = quantize_w8a8_int8(arr)
+            assert self.scale_handle is not None
+            return {
+                self.weight_handle.name: q_i8.q_i8.tobytes(),
+                self.scale_handle.name: q_i8.scales.tobytes(),
+            }
+        if self.precision is WeightPrecision.PQA8:
+            g = self.group_size or 128
+            q_pqa8: Pqa8Quantized = quantize_pqa8(arr, group_size=g)
+            assert (
+                self.scale_handle is not None
+                and self.s2_handle is not None
+                and self.z2_handle is not None
+            )
+            return {
+                self.weight_handle.name: q_pqa8.q_u4.tobytes(),
+                self.scale_handle.name: q_pqa8.s1.tobytes(),
+                self.s2_handle.name: q_pqa8.s2.tobytes(),
+                self.z2_handle.name: q_pqa8.z2.tobytes(),
+            }
         raise ValueError(f"Unsupported pack precision: {self.precision}")
+
+    def _select_tactic(self, m: int, selector: KernelTacticSelector) -> TacticSelection:
+        try:
+            return selector.select_linear(
+                precision=self.precision.value,
+                m=m,
+                n=self.out_features,
+                k=self.in_features,
+            )
+        except ValueError:
+            if self.precision not in (WeightPrecision.W8A8_INT8, WeightPrecision.PQA8):
+                raise
+
+        def _div_ceil(a: int, b: int) -> int:
+            return (a + b - 1) // b
+
+        def _qmv_bm(rows: int) -> int:
+            if rows <= 1:
+                return 1
+            if rows == 2:
+                return 2
+            if rows <= 4:
+                return 4
+            return 8
+
+        def _gemm_tile(rows: int) -> tuple[int, int]:
+            if rows <= 32:
+                return (32, 32)
+            if rows <= 64:
+                return (64, 32)
+            if rows <= 256:
+                return (64, 64)
+            return (128, 64)
+
+        m_cross = selector.profile.m_cross_qa8
+        if self.precision is WeightPrecision.W8A8_INT8:
+            if m <= m_cross:
+                bm = _qmv_bm(m)
+                return TacticSelection(
+                    kernel_name="qmv8_int8",
+                    entry_point=f"qmv8_int8_bm{bm}",
+                    grid=(_div_ceil(self.out_features, 4), _div_ceil(m, bm), 1),
+                    tg=(128, 1, 1),
+                    required_threads_per_threadgroup=128,
+                    tile=(bm, 4),
+                    reason=f"M={m} <= M_cross({m_cross}): BW-bound qmv8_int8_bm{bm}",
+                )
+            tm, tn = _gemm_tile(m)
+            return TacticSelection(
+                kernel_name="gemm_w8a8_int8",
+                entry_point=f"gemm_w8a8_int8_{tm}x{tn}",
+                grid=(_div_ceil(self.out_features, tn), _div_ceil(m, tm), 1),
+                tg=(128, 1, 1),
+                required_threads_per_threadgroup=128,
+                prepass_kernel="act_quant_int8_per_row",
+                prepass_entry_point="act_quant_int8_per_row",
+                prepass_grid=(m, 1, 1),
+                prepass_tg=(256, 1, 1),
+                tile=(tm, tn),
+                reason=f"M={m} > M_cross({m_cross}): long-K W8A8 INT8 NAX ({tm}x{tn})",
+            )
+
+        # WeightPrecision.PQA8
+        if m <= m_cross:
+            bm = _qmv_bm(m)
+            return TacticSelection(
+                kernel_name="qmv4_pqa8",
+                entry_point=f"qmv4_pqa8_bm{bm}",
+                grid=(_div_ceil(self.out_features, 4), _div_ceil(m, bm), 1),
+                tg=(128, 1, 1),
+                required_threads_per_threadgroup=128,
+                tile=(bm, 4),
+                reason=f"M={m} <= M_cross({m_cross}): BW-bound qmv4_pqa8_bm{bm}",
+            )
+        tm, tn = _gemm_tile(m)
+        return TacticSelection(
+            kernel_name="gemm_w4a8_longk",
+            entry_point=f"gemm_w4a8_longk_{tm}x{tn}",
+            grid=(_div_ceil(self.out_features, tn), _div_ceil(m, tm), 1),
+            tg=(128, 1, 1),
+            required_threads_per_threadgroup=128,
+            prepass_kernel="act_quant_int8_per_row",
+            prepass_entry_point="act_quant_int8_per_row",
+            prepass_grid=(m, 1, 1),
+            prepass_tg=(256, 1, 1),
+            tile=(tm, tn),
+            reason=f"M={m} > M_cross({m_cross}): progressive long-K W4A8 PQA8 ({tm}x{tn})",
+        )
 
     def prepass_scratch_bytes(self, m: int, selector: KernelTacticSelector) -> int:
         """Bytes of temporary scratch needed if the selected tactic requires an activation prepass."""
-        tactic = selector.select_linear(
-            precision=self.precision.value,
-            m=m,
-            n=self.out_features,
-            k=self.in_features,
-        )
+        tactic = self._select_tactic(m, selector)
         if tactic.prepass_kernel == "act_prescale_half":
             # half[M, K] + float32[M] per-row 2^e scale
             half_bytes = align_up(m * self.in_features * 2, 256)
             scale_bytes = align_up(m * 4, 256)
             return half_bytes + scale_bytes
+        if tactic.prepass_kernel == "act_quant_int8_per_row":
+            a_stride = align_up(self.in_features, 128)
+            i8_bytes = align_up(m * a_stride, 256)
+            scale_bytes = align_up(m * 4, 256)
+            return i8_bytes + scale_bytes
         if tactic.prepass_kernel == "act_quant_int8_g64":
             a_stride = align_up(self.in_features, 128)
             i8_bytes = align_up(m * a_stride, 256)
@@ -337,17 +546,13 @@ class PreparedLinear:
         label_prefix: str = "",
     ) -> LinearDispatchInfo:
         """Record symbolic Metal 4 dispatch(es) for ``Y[M, N] = X[M, K] @ W[N, K]^T``."""
-        tactic = selector.select_linear(
-            precision=self.precision.value,
-            m=m,
-            n=self.out_features,
-            k=self.in_features,
-        )
+        tactic = self._select_tactic(m, selector)
         lbl = f"{label_prefix}{self.name}"
         prepass_op: int | None = None
         needed_scratch = self.prepass_scratch_bytes(m, selector)
 
-        # Optional activation pre-pass (e.g. per-row 2^e bfloat -> half for MXFP4 prefill).
+        # Optional activation pre-pass (e.g. per-row 2^e bfloat->half or per-row INT8 quant).
+        prepass_act_bytes = 0
         if tactic.prepass_kernel is not None:
             if prepass_scratch_binding is None or prepass_scratch_binding.allocation_id is None:
                 raise ValueError(
@@ -356,7 +561,13 @@ class PreparedLinear:
             assert tactic.prepass_entry_point is not None
             assert tactic.prepass_grid is not None and tactic.prepass_tg is not None
 
-            half_bytes = align_up(m * self.in_features * 2, 256)
+            if tactic.prepass_kernel == "act_quant_int8_per_row":
+                out_stride = align_up(self.in_features, 128)
+                prepass_act_bytes = align_up(m * out_stride, 256)
+            else:
+                out_stride = self.in_features
+                prepass_act_bytes = align_up(m * self.in_features * 2, 256)
+
             act_out_b = SymbolicArgBinding.buffer(
                 1,
                 prepass_scratch_binding.allocation_id,
@@ -366,14 +577,14 @@ class PreparedLinear:
             scale_out_b = SymbolicArgBinding.buffer(
                 2,
                 prepass_scratch_binding.allocation_id,
-                prepass_scratch_binding.byte_offset + half_bytes,
+                prepass_scratch_binding.byte_offset + prepass_act_bytes,
                 label=f"{lbl}.prepass_row_scale",
             )
             prepass_params = _pack_act_prep_params(
                 m=m,
                 k=self.in_features,
                 in_stride=self.in_features,
-                out_stride=self.in_features,
+                out_stride=out_stride,
                 scale_stride=1,
                 group_size=0,
             )
@@ -497,6 +708,114 @@ class PreparedLinear:
                 SymbolicArgBinding.buffer(3, self.bias_handle.allocation_id, 0, label="B_biases_shifted"),
                 SymbolicArgBinding.buffer(4, output_binding.allocation_id or 0, output_binding.byte_offset, label="C_bf16"),
             )
+        elif self.precision is WeightPrecision.W8A8_INT8:
+            assert self.scale_handle is not None
+            if tactic.kernel_name == "qmv8_int8":
+                params = _pack_qmv_params(
+                    m=m,
+                    n=self.out_features,
+                    k=self.in_features,
+                    a_stride=self.in_features,
+                    b_stride=self.s_elems,
+                    c_stride=self.out_features,
+                    b_scale_stride=1,
+                    group_size=0,
+                )
+                bindings = (
+                    SymbolicArgBinding.buffer(0, input_binding.allocation_id or 0, input_binding.byte_offset, label="A_bf16"),
+                    SymbolicArgBinding.buffer(1, self.weight_handle.allocation_id, 0, label="B_q_i8"),
+                    SymbolicArgBinding.buffer(2, self.scale_handle.allocation_id, 0, label="B_scale_f32"),
+                    SymbolicArgBinding.buffer(3, output_binding.allocation_id or 0, output_binding.byte_offset, label="C_f32"),
+                )
+            else:
+                assert prepass_scratch_binding is not None and prepass_scratch_binding.allocation_id is not None
+                a_stride = align_up(self.in_features, 128)
+                params = _pack_gemm_params(
+                    m=m,
+                    n=self.out_features,
+                    k=self.in_features,
+                    a_stride=a_stride,
+                    b_stride=self.s_elems,
+                    c_stride=self.out_features,
+                    a_scale_stride=1,
+                    b_scale_stride=1,
+                )
+                bindings = (
+                    SymbolicArgBinding.buffer(
+                        0,
+                        prepass_scratch_binding.allocation_id,
+                        prepass_scratch_binding.byte_offset,
+                        label="A_q_i8",
+                    ),
+                    SymbolicArgBinding.buffer(1, self.weight_handle.allocation_id, 0, label="B_q_i8"),
+                    SymbolicArgBinding.buffer(
+                        2,
+                        prepass_scratch_binding.allocation_id,
+                        prepass_scratch_binding.byte_offset + prepass_act_bytes,
+                        label="A_scale_f32",
+                    ),
+                    SymbolicArgBinding.buffer(3, self.scale_handle.allocation_id, 0, label="B_scale_f32"),
+                    SymbolicArgBinding.buffer(4, output_binding.allocation_id or 0, output_binding.byte_offset, label="C_f32"),
+                )
+        elif self.precision is WeightPrecision.PQA8:
+            assert (
+                self.scale_handle is not None
+                and self.s2_handle is not None
+                and self.z2_handle is not None
+            )
+            g = self.group_size or 128
+            num_groups = (self.in_features + g - 1) // g
+            if tactic.kernel_name == "qmv4_pqa8":
+                params = _pack_pqa8_params(
+                    m=m,
+                    n=self.out_features,
+                    k=self.in_features,
+                    a_stride=self.in_features,
+                    b_stride=self.s_elems,
+                    c_stride=self.out_features,
+                    group_size=g,
+                    num_groups=num_groups,
+                )
+                bindings = (
+                    SymbolicArgBinding.buffer(0, input_binding.allocation_id or 0, input_binding.byte_offset, label="A_bf16"),
+                    SymbolicArgBinding.buffer(1, self.weight_handle.allocation_id, 0, label="B_q_u4"),
+                    SymbolicArgBinding.buffer(2, self.scale_handle.allocation_id, 0, label="B_s1_f32"),
+                    SymbolicArgBinding.buffer(3, self.s2_handle.allocation_id, 0, label="B_s2_u8"),
+                    SymbolicArgBinding.buffer(4, self.z2_handle.allocation_id, 0, label="B_z2_u8"),
+                    SymbolicArgBinding.buffer(5, output_binding.allocation_id or 0, output_binding.byte_offset, label="C_f32"),
+                )
+            else:
+                assert prepass_scratch_binding is not None and prepass_scratch_binding.allocation_id is not None
+                a_stride = align_up(self.in_features, 128)
+                params = _pack_pqa8_params(
+                    m=m,
+                    n=self.out_features,
+                    k=self.in_features,
+                    a_stride=a_stride,
+                    b_stride=self.s_elems,
+                    c_stride=self.out_features,
+                    group_size=g,
+                    num_groups=num_groups,
+                )
+                bindings = (
+                    SymbolicArgBinding.buffer(
+                        0,
+                        prepass_scratch_binding.allocation_id,
+                        prepass_scratch_binding.byte_offset,
+                        label="A_q_i8",
+                    ),
+                    SymbolicArgBinding.buffer(1, self.weight_handle.allocation_id, 0, label="B_q_u4"),
+                    SymbolicArgBinding.buffer(
+                        2,
+                        prepass_scratch_binding.allocation_id,
+                        prepass_scratch_binding.byte_offset + prepass_act_bytes,
+                        label="A_scale_f32",
+                    ),
+                    SymbolicArgBinding.buffer(3, self.scale_handle.allocation_id, 0, label="B_s1_f32"),
+                    SymbolicArgBinding.buffer(4, self.s2_handle.allocation_id, 0, label="B_s2_u8"),
+                    SymbolicArgBinding.buffer(5, self.z2_handle.allocation_id, 0, label="B_z2_u8"),
+                    SymbolicArgBinding.buffer(6, output_binding.allocation_id or 0, output_binding.byte_offset, label="C_f32"),
+                )
         else:
             raise ValueError(f"Unsupported precision: {self.precision}")
 

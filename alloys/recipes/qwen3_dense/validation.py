@@ -29,7 +29,11 @@ from alloys.recipes._types import (
     METAL4_STRIDE_ALIGN_BYTES,
     align_up,
 )
-from alloys.recipes.qwen3_dense.spec import Qwen3DenseConfig
+from alloys.recipes.qwen3_dense.spec import (
+    QWEN3_1_7B_GEOMETRY,
+    QWEN3_4B_GEOMETRY,
+    Qwen3DenseConfig,
+)
 
 SAFETENSORS_MAX_HEADER_BYTES: int = 100 * 1000 * 1000  # 100 MB standard safetensors cap
 INGOT_MAX_HEADER_BYTES: int = 128 * 1024 * 1024  # 128 MiB ingot manifest cap
@@ -60,6 +64,7 @@ def validate_qwen3_config(
     context_limit: int = 32_768,
     page_tokens: int = 64,
     require_qwen3_4b_exact: bool = False,
+    require_known_geometry: bool = False,
 ) -> Qwen3DenseConfig:
     """Strictly validate a HuggingFace ``config.json`` mapping for ``qwen3_dense``."""
     model_type = config_dict.get("model_type")
@@ -161,19 +166,29 @@ def validate_qwen3_config(
         tie_word_embeddings=tie_word_embeddings,
     )
 
+    def _matches_geometry(a: Qwen3DenseConfig, b: Qwen3DenseConfig) -> bool:
+        return (
+            a.num_hidden_layers == b.num_hidden_layers
+            and a.hidden_size == b.hidden_size
+            and a.intermediate_size == b.intermediate_size
+            and a.num_attention_heads == b.num_attention_heads
+            and a.num_key_value_heads == b.num_key_value_heads
+            and a.head_dim == b.head_dim
+            and a.vocab_size == b.vocab_size
+        )
+
     if require_qwen3_4b_exact:
-        expected = Qwen3DenseConfig()
-        if (
-            cfg.num_hidden_layers != expected.num_hidden_layers
-            or cfg.hidden_size != expected.hidden_size
-            or cfg.intermediate_size != expected.intermediate_size
-            or cfg.num_attention_heads != expected.num_attention_heads
-            or cfg.num_key_value_heads != expected.num_key_value_heads
-            or cfg.head_dim != expected.head_dim
-            or cfg.vocab_size != expected.vocab_size
-        ):
+        if not _matches_geometry(cfg, QWEN3_4B_GEOMETRY):
             raise ConfigValidationError(
                 f"Config does not match canonical Qwen/Qwen3-4B geometry: got {cfg}"
+            )
+    elif require_known_geometry:
+        if not (
+            _matches_geometry(cfg, QWEN3_4B_GEOMETRY)
+            or _matches_geometry(cfg, QWEN3_1_7B_GEOMETRY)
+        ):
+            raise ConfigValidationError(
+                f"Config does not match canonical Qwen3-1.7B or Qwen3-4B geometry: got {cfg}"
             )
 
     return cfg

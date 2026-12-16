@@ -18,6 +18,8 @@ Constructs for any ``Qwen3DenseConfig`` and ``QuantArmSpec`` (``bf16``, ``mxfp4`
 from __future__ import annotations
 
 import hashlib
+import importlib
+import json
 import struct
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -40,6 +42,7 @@ from alloys.recipes._types import (
     align_up,
 )
 from alloys.recipes.qwen3_dense.spec import (
+    QWEN3_1_7B_GEOMETRY,
     QWEN3_4B_DEFAULT_SAMPLING,
     QWEN3_4B_GEOMETRY,
     QWEN3_DENSE_RECIPE,
@@ -54,6 +57,7 @@ from alloys.recipes.qwen3_dense.spec import (
     build_qwen3_program_catalog,
     default_kv_tokens_for_arm,
 )
+from alloys.recipes.qwen3_dense.validation import validate_qwen3_config
 from smelt.components.capacity import ProgramKind, VisionCapacity
 from smelt.components.sampling import DefaultSamplingParameters, ParameterBounds
 from smelt.components.state import ContinuationPoolLayout, StateRegion
@@ -1121,6 +1125,7 @@ class Qwen3DenseProgramBuilder:
         self,
         *,
         reproduction_args: tuple[str, ...] = (),
+        model_id: str | None = None,
     ) -> ServingContractSpec:
         """Assemble and validate the complete ``ServingContractSpec`` for this build."""
         smelt_cont = ContinuationPoolLayout(
@@ -1172,15 +1177,26 @@ class Qwen3DenseProgramBuilder:
             assistant_marker="<|im_start|>assistant\n",
             message_end_markers=("<|im_end|>",),
         )
+        resolved_model_id = model_id
+        if resolved_model_id is None:
+            if (
+                self.config.num_hidden_layers == QWEN3_1_7B_GEOMETRY.num_hidden_layers
+                and self.config.hidden_size == QWEN3_1_7B_GEOMETRY.hidden_size
+                and self.config.intermediate_size == QWEN3_1_7B_GEOMETRY.intermediate_size
+            ):
+                resolved_model_id = "Qwen/Qwen3-1.7B"
+            else:
+                resolved_model_id = QWEN3_DENSE_RECIPE.canonical_model_id
+
         identity_hash = hashlib.blake2b(
-            f"{QWEN3_DENSE_RECIPE.canonical_model_id}|{self.arm.name}|{self.device.hardware_identity}".encode(
+            f"{resolved_model_id}|{self.arm.name}|{self.device.hardware_identity}".encode(
                 "utf-8"
             ),
             digest_size=16,
         ).hexdigest()
 
         contract = ServingContractSpec(
-            model_id=QWEN3_DENSE_RECIPE.canonical_model_id,
+            model_id=resolved_model_id,
             identity=f"qwen3_dense:{self.arm.name}:{identity_hash}",
             vocab=VocabContract(
                 vocabulary=self.config.vocab_size,
@@ -1201,7 +1217,7 @@ class Qwen3DenseProgramBuilder:
                 reproduction_args=reproduction_args,
                 recipe_name=QWEN3_DENSE_RECIPE.name,
                 arm_name=self.arm.name,
-                model_id=QWEN3_DENSE_RECIPE.canonical_model_id,
+                model_id=resolved_model_id,
                 hardware_identity=self.device.hardware_identity,
             ),
             completion_token_capacity=STAGE0_COMPLETION_TOKEN_CAPACITY_T,
@@ -1211,24 +1227,75 @@ class Qwen3DenseProgramBuilder:
         return contract
 
 
+VALID_SOURCE_FORMATS: frozenset[str] = frozenset({"hf", "mlx_affine", "gguf"})
+
+
+def _validate_external_source_loader(
+    checkpoint_path: Path,
+    source_format: str,
+) -> Any:
+    """Delegate MLX affine / GGUF checkpoint opening to ``smelt.preparation.loaders``."""
+    try:
+        loaders_mod = importlib.import_module("smelt.preparation.loaders")
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            f"source_format={source_format!r} requires smelt.preparation.loaders "
+            "(open_mlx_affine / open_gguf), which is not installed in this environment yet."
+        ) from exc
+
+    fn_name = "open_mlx_affine" if source_format == "mlx_affine" else "open_gguf"
+    loader_fn = getattr(loaders_mod, fn_name, None)
+    if loader_fn is None:
+        raise RuntimeError(
+            f"smelt.preparation.loaders is missing expected entrypoint {fn_name!r} "
+            f"for source_format={source_format!r}"
+        )
+    return loader_fn(checkpoint_path)
+
+
 def build_prepared_artifacts(
     *,
     arm_name: str = "mxfp4",
     device: DeviceProfile = M5_PRO_ROOFLINE_PROFILE,
+    config: Qwen3DenseConfig | None = None,
     context_limit: int | None = None,
     max_active: int | None = None,
     snapshot_rows: int | None = None,
     checkpoint_path: str | Path | None = None,
+    source_format: str = "hf",
+    model_id: str | None = None,
     reproduction_args: tuple[str, ...] = (),
     poison_guard_bytes: int = 0,
 ) -> PreparedBuildArtifacts:
     """Explicit preparation entrypoint invoked by ``smelt.cli`` for ``qwen3_dense``."""
+    if source_format not in VALID_SOURCE_FORMATS:
+        raise ValueError(
+            f"Unsupported source_format {source_format!r}; expected one of {sorted(VALID_SOURCE_FORMATS)}"
+        )
     arm = QWEN3_DENSE_RECIPE.get_arm(arm_name)
-    cfg = (
-        replace(QWEN3_4B_GEOMETRY, context_limit=context_limit)
-        if context_limit is not None
-        else QWEN3_4B_GEOMETRY
-    )
+
+    resolved_cfg = config
+    if checkpoint_path is not None:
+        ckpt = Path(checkpoint_path)
+        if source_format in ("mlx_affine", "gguf"):
+            loader = _validate_external_source_loader(ckpt, source_format)
+            if resolved_cfg is None and hasattr(loader, "config") and isinstance(loader.config, dict):
+                raw_cfg = loader.config
+                max_pos = int(raw_cfg.get("max_position_embeddings", 40_960))
+                eff_ctx = min(32_768 if context_limit is None else context_limit, max_pos)
+                eff_ctx = (eff_ctx // 64) * 64
+                resolved_cfg = validate_qwen3_config(raw_cfg, context_limit=eff_ctx)
+        elif resolved_cfg is None and ckpt.is_dir() and (ckpt / "config.json").is_file():
+            raw_cfg = json.loads((ckpt / "config.json").read_text(encoding="utf-8"))
+            max_pos = int(raw_cfg.get("max_position_embeddings", 40_960))
+            eff_ctx = min(32_768 if context_limit is None else context_limit, max_pos)
+            eff_ctx = (eff_ctx // 64) * 64
+            resolved_cfg = validate_qwen3_config(raw_cfg, context_limit=eff_ctx)
+
+    cfg = QWEN3_4B_GEOMETRY if resolved_cfg is None else resolved_cfg
+    if context_limit is not None and cfg.context_limit != context_limit:
+        cfg = replace(cfg, context_limit=context_limit)
+
     resolved_max_active = STAGE0_MAX_ACTIVE if max_active is None else max_active
     resolved_snapshots = STAGE0_DEFAULT_SNAPSHOT_ROWS if snapshot_rows is None else snapshot_rows
 
@@ -1245,12 +1312,14 @@ def build_prepared_artifacts(
         poison_guard_bytes=poison_guard_bytes,
     )
     builder.build_all_programs()
-    contract = builder.build_contract(reproduction_args=reproduction_args)
+    contract = builder.build_contract(reproduction_args=reproduction_args, model_id=model_id)
     summary = storage.summary()
 
     inspection_summary: dict[str, Any] = {
         "recipe": QWEN3_DENSE_RECIPE.name,
+        "model_id": contract.model_id,
         "arm": arm.name,
+        "source_format": source_format,
         "kv_tokens_planned": builder.kv_tokens,
         "serving_residency_limit_bytes": STAGE0_SERVING_RESIDENCY_LIMIT_BYTES,
         "total_serving_bytes": summary.total_serving_bytes,

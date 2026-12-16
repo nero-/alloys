@@ -22,7 +22,10 @@ from alloys.recipes import KvCachePrecision, WeightPrecision
 from alloys.recipes.qwen3_dense import (
     ARM_BF16,
     ARM_MXFP4,
+    ARM_PQA8,
     ARM_QA8,
+    ARM_W8A8_INT8,
+    QWEN3_1_7B_GEOMETRY,
     QWEN3_4B_GEOMETRY,
     QWEN3_DENSE_ARMS,
     STAGE0_SERVING_RESIDENCY_LIMIT_BYTES,
@@ -295,6 +298,16 @@ def test_qwen3_dense_builder_all_three_arms_33_programs_and_8gib_ceiling(arm) ->
     elif arm is ARM_BF16:
         assert "gemm_bf16_128x64" in breakdown
         assert "paged_kv_write_bf16" in breakdown
+    elif arm is ARM_W8A8_INT8:
+        assert "act_quant_int8_per_row" in breakdown
+        assert "gemm_w8a8_int8_128x64" in breakdown
+        assert "qmv8_int8_bm1" in breakdown
+        assert "paged_kv_write_fp8_e4m3" in breakdown
+    elif arm is ARM_PQA8:
+        assert "act_quant_int8_per_row" in breakdown
+        assert "gemm_w4a8_longk_128x64" in breakdown
+        assert "qmv4_pqa8_bm1" in breakdown
+        assert "paged_kv_write_fp8_e4m3" in breakdown
 
     # Contract validates & serializes cleanly to Protobuf wire bytes
     pb = contract.to_protobuf_bytes()
@@ -359,3 +372,104 @@ def test_alloys_cli_plan_all_three_arms(
     assert payload["program_count"] == 33
     assert payload["inspection"]["fits_stage0_ceiling"] is True
     assert payload["storage_summary"]["total_serving_bytes"] <= STAGE0_SERVING_RESIDENCY_LIMIT_BYTES
+
+
+def test_prepared_linear_w8a8_int8_and_pqa8_abi_bindings() -> None:
+    storage = CoreStorage()
+    catalog = ProgramCatalog()
+    selector = KernelTacticSelector(M5_PRO_ROOFLINE_PROFILE)
+    rng = np.random.default_rng(42)
+
+    lin_i8 = PreparedLinear.allocate(
+        storage=storage,
+        catalog=catalog,
+        name="test.w8a8",
+        in_features=2880,
+        out_features=64,
+        precision=WeightPrecision.W8A8_INT8,
+    )
+    assert lin_i8.s_elems == 2944
+    packed_i8 = lin_i8.pack_weights_from_float(rng.standard_normal((64, 2880)))
+    assert len(packed_i8[lin_i8.weight_handle.name]) == 64 * 2944
+    assert lin_i8.scale_handle is not None
+    assert len(packed_i8[lin_i8.scale_handle.name]) == 64 * 4
+
+    lin_pqa8 = PreparedLinear.allocate(
+        storage=storage,
+        catalog=catalog,
+        name="test.pqa8",
+        in_features=2880,
+        out_features=64,
+        precision=WeightPrecision.PQA8,
+        group_size=64,
+    )
+    assert lin_pqa8.s_elems == 3072
+    packed_pqa8 = lin_pqa8.pack_weights_from_float(rng.standard_normal((64, 2880)))
+    assert len(packed_pqa8[lin_pqa8.weight_handle.name]) == 64 * 1536
+    assert lin_pqa8.scale_handle is not None and lin_pqa8.s2_handle is not None and lin_pqa8.z2_handle is not None
+    assert len(packed_pqa8[lin_pqa8.scale_handle.name]) == 64 * 4
+    assert len(packed_pqa8[lin_pqa8.s2_handle.name]) == 64 * 45
+    assert len(packed_pqa8[lin_pqa8.z2_handle.name]) == 64 * 45
+
+    x_buf = storage.allocate_retained("x_buf", 256 * 2880 * 2)
+    y_buf = storage.allocate_retained("y_buf", 256 * 64 * 4)
+    pre_buf = storage.allocate_retained("pre_buf", lin_pqa8.prepass_scratch_bytes(256, selector))
+
+    rec_dec = ProgramRecorder(
+        ProgramSignature("dec_i8", ProgramKind.DECODE, batch_capacity=1, token_capacity=1)
+    )
+    info_dec_i8 = lin_i8.record(
+        recorder=rec_dec,
+        selector=selector,
+        m=1,
+        input_binding=SymbolicArgBinding.buffer(0, x_buf.id),
+        output_binding=SymbolicArgBinding.buffer(0, y_buf.id),
+    )
+    assert info_dec_i8.prepass_op_index is None
+    assert info_dec_i8.tactic.entry_point == "qmv8_int8_bm1"
+
+    info_dec_pqa8 = lin_pqa8.record(
+        recorder=rec_dec,
+        selector=selector,
+        m=1,
+        input_binding=SymbolicArgBinding.buffer(0, x_buf.id),
+        output_binding=SymbolicArgBinding.buffer(0, y_buf.id),
+    )
+    assert info_dec_pqa8.prepass_op_index is None
+    assert info_dec_pqa8.tactic.entry_point == "qmv4_pqa8_bm1"
+
+    rec_pre = ProgramRecorder(
+        ProgramSignature(
+            "pre_i8", ProgramKind.PREFILL, batch_capacity=1, prefill_capacity=256, skips_lm_head=True
+        )
+    )
+    info_pre_i8 = lin_i8.record(
+        recorder=rec_pre,
+        selector=selector,
+        m=256,
+        input_binding=SymbolicArgBinding.buffer(0, x_buf.id),
+        output_binding=SymbolicArgBinding.buffer(0, y_buf.id),
+        prepass_scratch_binding=SymbolicArgBinding.buffer(0, pre_buf.id),
+    )
+    assert info_pre_i8.prepass_op_index is not None
+    assert info_pre_i8.tactic.entry_point == "gemm_w8a8_int8_64x64"
+
+    info_pre_pqa8 = lin_pqa8.record(
+        recorder=rec_pre,
+        selector=selector,
+        m=256,
+        input_binding=SymbolicArgBinding.buffer(0, x_buf.id),
+        output_binding=SymbolicArgBinding.buffer(0, y_buf.id),
+        prepass_scratch_binding=SymbolicArgBinding.buffer(0, pre_buf.id),
+    )
+    assert info_pre_pqa8.prepass_op_index is not None
+    assert info_pre_pqa8.tactic.entry_point == "gemm_w4a8_longk_64x64"
+
+
+@pytest.mark.parametrize("arm_name", ("bf16", "mxfp4", "qa8", "w8a8_int8", "pqa8"))
+def test_qwen3_1_7b_builder_all_five_arms_fit_8gib(arm_name: str) -> None:
+    artifacts = build_prepared_artifacts(arm_name=arm_name, config=QWEN3_1_7B_GEOMETRY)
+    assert len(artifacts.catalog) == 33
+    assert artifacts.contract.model_id == "Qwen/Qwen3-1.7B"
+    assert artifacts.inspection_summary["fits_stage0_ceiling"] is True
+    assert artifacts.inspection_summary["total_serving_bytes"] <= STAGE0_SERVING_RESIDENCY_LIMIT_BYTES
