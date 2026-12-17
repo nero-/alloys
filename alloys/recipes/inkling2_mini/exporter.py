@@ -1207,7 +1207,8 @@ template [[host_name("ink2_gemm_smallm_bf16_mma_bf16")]] kernel void ink2_gemm_s
     if (m >= p.M || p.H == 0u) return;
     const uint H = p.H;
     const ulong base = grain_offset_2d(m, H, 0u);
-    threadgroup float tg_red[8];
+    threadgroup float tg_red0[8];
+    threadgroup float tg_red1[8];
 
     float sq0 = 0.0f, sq1 = 0.0f;
     for (uint h = tid; h < H; h += 256u) {
@@ -1216,25 +1217,25 @@ template [[host_name("ink2_gemm_smallm_bf16_mma_bf16")]] kernel void ink2_gemm_s
         sq0 = fma(v0, v0, sq0);
         sq1 = fma(v1, v1, sq1);
     }
-    float sg0 = simd_sum(sq0);
-    if (lane == 0u) tg_red[simd_id] = sg0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_id == 0u) {
-        float t0 = simd_sum((lane < 8u) ? tg_red[lane] : 0.0f);
-        if (lane == 0u) tg_red[0] = rsqrt(t0 / float(H) + p.eps);
+    const float sg0 = simd_sum(sq0);
+    const float sg1 = simd_sum(sq1);
+    if (lane == 0u) {
+        tg_red0[simd_id] = sg0;
+        tg_red1[simd_id] = sg1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv0 = tg_red[0];
-
-    float sg1 = simd_sum(sq1);
-    if (lane == 0u) tg_red[simd_id] = sg1;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd_id == 0u) {
-        float t1 = simd_sum((lane < 8u) ? tg_red[lane] : 0.0f);
-        if (lane == 0u) tg_red[0] = rsqrt(t1 / float(H) + p.eps);
+        const float t0 = simd_sum((lane < 8u) ? tg_red0[lane] : 0.0f);
+        const float t1 = simd_sum((lane < 8u) ? tg_red1[lane] : 0.0f);
+        if (lane == 0u) {
+            tg_red0[0] = rsqrt(t0 / float(H) + p.eps);
+            tg_red1[0] = rsqrt(t1 / float(H) + p.eps);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv1 = tg_red[0];
+    const float inv0 = tg_red0[0];
+    const float inv1 = tg_red1[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint h = tid; h < H; h += 256u) {
         n0_out[base + h] = bfloat(float(s0[base + h]) * inv0);
@@ -1250,10 +1251,10 @@ template [[host_name("ink2_gemm_smallm_bf16_mma_bf16")]] kernel void ink2_gemm_s
             dot = fma(diff, queries[q_base + h], dot);
         }
         float sgd = simd_sum(dot);
-        if (lane == 0u) tg_red[simd_id] = sgd;
+        if (lane == 0u) tg_red0[simd_id] = sgd;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (simd_id == 0u) {
-            float tot = simd_sum((lane < 8u) ? tg_red[lane] : 0.0f);
+            float tot = simd_sum((lane < 8u) ? tg_red0[lane] : 0.0f);
             if (lane == 0u) {
                 probs_out[grain_offset_2d(m, p.num_streams, s)] = 1.0f / (1.0f + exp(-tot));
             }
@@ -1281,7 +1282,8 @@ template [[host_name("ink2_gemm_smallm_bf16_mma_bf16")]] kernel void ink2_gemm_s
     const uint H = p.H;
     const ulong base = grain_offset_2d(m, H, 0u);
     const float p1 = probs[grain_offset_2d(m, p.num_streams, p.stream_idx)];
-    threadgroup float tg_red[8];
+    threadgroup float tg_red_h[8];
+    threadgroup float tg_red_m[8];
 
     float sq_h = 0.0f, sq_m = 0.0f;
     for (uint h = tid; h < H; h += 256u) {
@@ -1290,25 +1292,24 @@ template [[host_name("ink2_gemm_smallm_bf16_mma_bf16")]] kernel void ink2_gemm_s
         sq_h = fma(hv, hv, sq_h);
         sq_m = fma(mv, mv, sq_m);
     }
-    float sg_h = simd_sum(sq_h);
-    if (lane == 0u) tg_red[simd_id] = sg_h;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_id == 0u) {
-        float th = simd_sum((lane < 8u) ? tg_red[lane] : 0.0f);
-        if (lane == 0u) tg_red[0] = rsqrt(th / float(H) + p.eps);
+    const float sg_h = simd_sum(sq_h);
+    const float sg_m = simd_sum(sq_m);
+    if (lane == 0u) {
+        tg_red_h[simd_id] = sg_h;
+        tg_red_m[simd_id] = sg_m;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_h = tg_red[0];
-
-    float sg_m = simd_sum(sq_m);
-    if (lane == 0u) tg_red[simd_id] = sg_m;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd_id == 0u) {
-        float tm = simd_sum((lane < 8u) ? tg_red[lane] : 0.0f);
-        if (lane == 0u) tg_red[0] = rsqrt(tm / float(H) + p.eps);
+        const float th = simd_sum((lane < 8u) ? tg_red_h[lane] : 0.0f);
+        const float tm = simd_sum((lane < 8u) ? tg_red_m[lane] : 0.0f);
+        if (lane == 0u) {
+            tg_red_h[0] = rsqrt(th / float(H) + p.eps);
+            tg_red_m[0] = rsqrt(tm / float(H) + p.eps);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_m = tg_red[0];
+    const float inv_h = tg_red_h[0];
+    const float inv_m = tg_red_m[0];
 
     const ulong cbase = grain_offset_2d(m, 2u * H, 0u);
     for (uint h = tid; h < H; h += 256u) {
@@ -1396,7 +1397,8 @@ GRAIN_INLINE float ink2_clamp_tanh(float z) {
         ? ((ulong(g) * ulong(p.M) + ulong(m)) * ulong(H))
         : n_base;
     const float p1 = probs[grain_offset_2d(m, p.num_streams, p.base_stream_idx + g)];
-    threadgroup float tg_red[8];
+    threadgroup float tg_red_h[8];
+    threadgroup float tg_red_m[8];
 
     float sq_h = 0.0f, sq_m = 0.0f;
     for (uint h = tid; h < H; h += 256u) {
@@ -1406,24 +1408,23 @@ GRAIN_INLINE float ink2_clamp_tanh(float z) {
         sq_m = fma(mv, mv, sq_m);
     }
     const float sg_h = simd_sum(sq_h);
-    if (lane == 0u) tg_red[simd_id] = sg_h;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_id == 0u) {
-        const float th = simd_sum((lane < 8u) ? tg_red[lane] : 0.0f);
-        if (lane == 0u) tg_red[0] = rsqrt(th / float(H) + p.eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_h = tg_red[0];
-
     const float sg_m = simd_sum(sq_m);
-    if (lane == 0u) tg_red[simd_id] = sg_m;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_id == 0u) {
-        const float tm = simd_sum((lane < 8u) ? tg_red[lane] : 0.0f);
-        if (lane == 0u) tg_red[0] = rsqrt(tm / float(H) + p.eps);
+    if (lane == 0u) {
+        tg_red_h[simd_id] = sg_h;
+        tg_red_m[simd_id] = sg_m;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float inv_m = tg_red[0];
+    if (simd_id == 0u) {
+        const float th = simd_sum((lane < 8u) ? tg_red_h[lane] : 0.0f);
+        const float tm = simd_sum((lane < 8u) ? tg_red_m[lane] : 0.0f);
+        if (lane == 0u) {
+            tg_red_h[0] = rsqrt(th / float(H) + p.eps);
+            tg_red_m[0] = rsqrt(tm / float(H) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_h = tg_red_h[0];
+    const float inv_m = tg_red_m[0];
 
     const ulong cbase = (ulong(g) * ulong(p.M) + ulong(m)) * ulong(2u * H);
     for (uint h = tid; h < H; h += 256u) {
@@ -1761,6 +1762,362 @@ GRAIN_INLINE float ink2_clamp_tanh(float z) {
     }
 }
 
+// Parallel time-tiled prefill sconv (M >= 32, read-only on ContinuationPool history!).
+// Matches grain's sconv_prefill_bf16 (div_ceil(C, 256), div_ceil(M, 16), 1) parallelism while
+// preserving exact Inkling-2-Mini (+ x_cur) * norm_scale, dynamic head-broadcast weights,
+// prior ContinuationPool history for chunked prefill (positions[0] > 0), and positions[m] < 0 mask.
+// Dispatch: grid = (div_ceil(C, 256), div_ceil(M, 16), 1), tg = (256, 1, 1)
+[[kernel]] void ink2_sconv_prefill_bf16(
+    device const bfloat* x           [[buffer(0)]], // [M, C]
+    device const bfloat* static_w    [[buffer(1)]], // static: [C, W]; dynamic: [W, C]
+    device const bfloat* dyn_w       [[buffer(2)]], // dynamic: [M, kv_heads, W]
+    device const int* positions      [[buffer(3)]], // [M]
+    device const int* state_slots    [[buffer(4)]], // [1]
+    device const uchar* cont_pool    [[buffer(5)]], // ContinuationPool (READ-ONLY)
+    device bfloat* out               [[buffer(6)]], // [M, C]
+    constant Ink2SconvParams& p      [[buffer(7)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]])
+{
+    const uint c = tgid.x * 256u + tid;
+    const uint t_start = tgid.y * 16u;
+    if (c >= p.C || t_start >= p.M || p.W < 2u) return;
+
+    const uint W = p.W;
+    const uint hist_len = W - 1u;
+    const uint t_end = min(t_start + 16u, p.M);
+    const int slot_i = state_slots[0];
+    const bool valid_slot = (slot_i > 0) && (uint(slot_i) < p.num_state_rows);
+    device const bfloat* hist = valid_slot
+        ? reinterpret_cast<device const bfloat*>(cont_pool + ulong(uint(slot_i)) * ulong(p.state_row_bytes) + ulong(p.hist_region_off))
+        : nullptr;
+
+    float sw[8];
+    for (uint lag = 0u; lag < W && lag < 8u; ++lag) {
+        if (p.is_dynamic != 0u) {
+            sw[lag] = float(static_w[grain_offset_2d(lag, p.C, c)]);
+        } else {
+            sw[lag] = float(static_w[grain_offset_2d(c, W, W - 1u - lag)]);
+        }
+    }
+
+    float hbuf[8];
+    for (uint r = 0u; r < hist_len && r < 8u; ++r) {
+        const int prev_m = int(t_start) - int(hist_len) + int(r);
+        if (prev_m >= 0) {
+            hbuf[r] = (positions[uint(prev_m)] >= 0) ? float(x[grain_offset_2d(uint(prev_m), p.C, c)]) : 0.0f;
+        } else {
+            const int hi = int(hist_len) + prev_m;
+            hbuf[r] = (hist != nullptr && hi >= 0 && uint(hi) < hist_len)
+                ? float(hist[grain_offset_2d(uint(hi), p.C, c)])
+                : 0.0f;
+        }
+    }
+
+    const float norm_scale = (p.is_dynamic != 0u) ? rsqrt(float(2u * W + 1u)) : rsqrt(float(W + 1u));
+    const uint head_dim = (p.kv_heads > 0u) ? (p.C / p.kv_heads) : p.C;
+    const uint h_idx = (head_dim > 0u) ? (c / head_dim) : 0u;
+
+    for (uint m = t_start; m < t_end; ++m) {
+        const int pos = positions[m];
+        if (pos < 0) {
+            out[grain_offset_2d(m, p.C, c)] = bfloat(0.0f);
+            continue;
+        }
+        const float x_cur = float(x[grain_offset_2d(m, p.C, c)]);
+        float acc = x_cur;
+        for (uint lag = 0u; lag < W && lag < 8u; ++lag) {
+            float xv = 0.0f;
+            if (int(lag) <= pos) {
+                xv = (lag == 0u) ? x_cur : hbuf[hist_len - lag];
+            }
+            float wv = sw[lag];
+            if (p.is_dynamic != 0u) {
+                wv += float(dyn_w[ulong(m) * ulong(p.kv_heads * W) + ulong(h_idx * W + lag)]);
+            }
+            acc = fma(wv, xv, acc);
+        }
+        out[grain_offset_2d(m, p.C, c)] = bfloat(acc * norm_scale);
+        for (uint k = 0u; k + 1u < hist_len && k + 1u < 8u; ++k) {
+            hbuf[k] = hbuf[k + 1u];
+        }
+        if (hist_len > 0u) {
+            hbuf[hist_len - 1u] = x_cur;
+        }
+    }
+}
+
+// Parallel time-tiled fused static mlp_sconv + residual add (M >= 32, read-only on ContinuationPool!).
+// Safe for add0 == dst in-place because each tgid.y owns disjoint time rows and x != dst.
+// Dispatch: grid = (div_ceil(C, 256), div_ceil(M, 16), 1), tg = (256, 1, 1)
+[[kernel]] void ink2_sconv_add_prefill_bf16(
+    device const bfloat* x           [[buffer(0)]], // [M, C]
+    device const bfloat* static_w    [[buffer(1)]], // [C, W]
+    device const bfloat* add0        [[buffer(2)]], // [M, C]
+    device const bfloat* add1        [[buffer(3)]], // [M, C] (used when p.kv_heads >= 2)
+    device const int* positions      [[buffer(4)]], // [M]
+    device const int* state_slots    [[buffer(5)]], // [1]
+    device const uchar* cont_pool    [[buffer(6)]], // ContinuationPool (READ-ONLY)
+    device bfloat* dst               [[buffer(7)]], // [M, C]
+    constant Ink2SconvParams& p      [[buffer(8)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]])
+{
+    const uint c = tgid.x * 256u + tid;
+    const uint t_start = tgid.y * 16u;
+    if (c >= p.C || t_start >= p.M || p.W < 2u) return;
+
+    const uint W = p.W;
+    const uint hist_len = W - 1u;
+    const uint t_end = min(t_start + 16u, p.M);
+    const int slot_i = state_slots[0];
+    const bool valid_slot = (slot_i > 0) && (uint(slot_i) < p.num_state_rows);
+    device const bfloat* hist = valid_slot
+        ? reinterpret_cast<device const bfloat*>(cont_pool + ulong(uint(slot_i)) * ulong(p.state_row_bytes) + ulong(p.hist_region_off))
+        : nullptr;
+
+    float sw[8];
+    for (uint lag = 0u; lag < W && lag < 8u; ++lag) {
+        sw[lag] = float(static_w[grain_offset_2d(c, W, W - 1u - lag)]);
+    }
+
+    float hbuf[8];
+    for (uint r = 0u; r < hist_len && r < 8u; ++r) {
+        const int prev_m = int(t_start) - int(hist_len) + int(r);
+        if (prev_m >= 0) {
+            hbuf[r] = (positions[uint(prev_m)] >= 0) ? float(x[grain_offset_2d(uint(prev_m), p.C, c)]) : 0.0f;
+        } else {
+            const int hi = int(hist_len) + prev_m;
+            hbuf[r] = (hist != nullptr && hi >= 0 && uint(hi) < hist_len)
+                ? float(hist[grain_offset_2d(uint(hi), p.C, c)])
+                : 0.0f;
+        }
+    }
+
+    const float norm_scale = rsqrt(float(W + 1u));
+    for (uint m = t_start; m < t_end; ++m) {
+        const int pos = positions[m];
+        const ulong off = grain_offset_2d(m, p.C, c);
+        float sc_val = 0.0f;
+        if (pos >= 0) {
+            const float x_cur = float(x[off]);
+            float acc = x_cur;
+            for (uint lag = 0u; lag < W && lag < 8u; ++lag) {
+                float xv = 0.0f;
+                if (int(lag) <= pos) {
+                    xv = (lag == 0u) ? x_cur : hbuf[hist_len - lag];
+                }
+                acc = fma(sw[lag], xv, acc);
+            }
+            sc_val = float(bfloat(acc * norm_scale));
+            for (uint k = 0u; k + 1u < hist_len && k + 1u < 8u; ++k) {
+                hbuf[k] = hbuf[k + 1u];
+            }
+            if (hist_len > 0u) {
+                hbuf[hist_len - 1u] = x_cur;
+            }
+        }
+        float res = float(add0[off]) + sc_val;
+        if (p.kv_heads >= 2u) {
+            res = float(add0[off]) + float(add1[off]) + sc_val;
+        }
+        dst[off] = bfloat(res);
+    }
+}
+
+// Race-free tail-history commit for parallel time-tiled sconv (O(log M) binary search over positions,
+// strict null-row-0 immutability, handles valid_len < hist_len & padded tail identically to ink2_sconv_bf16!).
+// Dispatch: grid = (div_ceil(C, 256), 1, 1), tg = (256, 1, 1)
+[[kernel]] void ink2_sconv_commit_hist_bf16(
+    device const bfloat* x           [[buffer(0)]], // [M, C]
+    device const int* positions      [[buffer(1)]], // [M]
+    device const int* state_slots    [[buffer(2)]], // [1]
+    device uchar* cont_pool          [[buffer(3)]], // ContinuationPool
+    constant Ink2SconvParams& p      [[buffer(4)]],
+    uint c                           [[thread_position_in_grid]])
+{
+    if (c >= p.C || p.M == 0u || p.W < 2u) return;
+    const int slot_i = state_slots[0];
+    if (slot_i <= 0 || uint(slot_i) >= p.num_state_rows) return;
+
+    uint lo = 0u, hi = p.M;
+    while (lo < hi) {
+        const uint mid = (lo + hi) >> 1u;
+        if (positions[mid] >= 0) lo = mid + 1u;
+        else hi = mid;
+    }
+    const uint valid_len = lo;
+    if (valid_len == 0u) return;
+
+    const uint hist_len = p.W - 1u;
+    device bfloat* hist = reinterpret_cast<device bfloat*>(
+        cont_pool + ulong(uint(slot_i)) * ulong(p.state_row_bytes) + ulong(p.hist_region_off));
+
+    bfloat new_h[8];
+    if (valid_len >= hist_len) {
+        for (uint k = 0u; k < hist_len && k < 8u; ++k) {
+            new_h[k] = x[grain_offset_2d(valid_len - hist_len + k, p.C, c)];
+        }
+    } else {
+        const uint keep = hist_len - valid_len;
+        for (uint k = 0u; k < keep && k < 8u; ++k) {
+            new_h[k] = hist[grain_offset_2d(k + valid_len, p.C, c)];
+        }
+        for (uint k = 0u; k < valid_len && (keep + k) < 8u; ++k) {
+            new_h[keep + k] = x[grain_offset_2d(k, p.C, c)];
+        }
+    }
+    for (uint k = 0u; k < hist_len && k < 8u; ++k) {
+        hist[grain_offset_2d(k, p.C, c)] = new_h[k];
+    }
+}
+
+// Parallel time-tiled fused K+V prefill sconv (M >= 32, read-only on ContinuationPool!).
+// Dispatch: grid = (div_ceil(Hkv * D, 256), div_ceil(M, 16), 2), tg = (256, 1, 1)
+[[kernel]] void ink2_sconv_prefill_kv_bf16(
+    device const bfloat* K_raw           [[buffer(0)]],
+    device const bfloat* V_raw           [[buffer(1)]],
+    device const bfloat* k_static_w      [[buffer(2)]],
+    device const bfloat* v_static_w      [[buffer(3)]],
+    device const bfloat* k_dyn_w         [[buffer(4)]],
+    device const bfloat* v_dyn_w         [[buffer(5)]],
+    device const int* positions          [[buffer(6)]],
+    device const int* state_slots        [[buffer(7)]],
+    device const uchar* cont_pool        [[buffer(8)]],
+    device bfloat* K_conv                [[buffer(9)]],
+    device bfloat* V_conv                [[buffer(10)]],
+    constant Ink2FusedKvClipParams& p    [[buffer(11)]],
+    uint3 tgid                           [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]])
+{
+    const uint kv_dim = p.Hkv * p.D;
+    const uint c = tgid.x * 256u + tid;
+    const uint t_start = tgid.y * 16u;
+    const uint is_v = tgid.z;
+    if (c >= kv_dim || t_start >= p.M || is_v >= 2u || p.W < 2u) return;
+
+    device const bfloat* x = (is_v == 0u) ? K_raw : V_raw;
+    device const bfloat* static_w = (is_v == 0u) ? k_static_w : v_static_w;
+    device const bfloat* dyn_w = (is_v == 0u) ? k_dyn_w : v_dyn_w;
+    device bfloat* out = (is_v == 0u) ? K_conv : V_conv;
+    const uint hist_off = (is_v == 0u) ? p.k_hist_off : p.v_hist_off;
+
+    const uint W = p.W;
+    const uint hist_len = W - 1u;
+    const uint t_end = min(t_start + 16u, p.M);
+    const int slot_i = state_slots[0];
+    const bool valid_slot = (slot_i > 0) && (uint(slot_i) < p.num_state_rows);
+    device const bfloat* hist = valid_slot
+        ? reinterpret_cast<device const bfloat*>(cont_pool + ulong(uint(slot_i)) * ulong(p.state_row_bytes) + ulong(hist_off))
+        : nullptr;
+
+    float sw[8];
+    for (uint lag = 0u; lag < W && lag < 8u; ++lag) {
+        if (p.is_dynamic != 0u) {
+            sw[lag] = float(static_w[grain_offset_2d(lag, kv_dim, c)]);
+        } else {
+            sw[lag] = float(static_w[grain_offset_2d(c, W, W - 1u - lag)]);
+        }
+    }
+
+    float hbuf[8];
+    for (uint r = 0u; r < hist_len && r < 8u; ++r) {
+        const int prev_m = int(t_start) - int(hist_len) + int(r);
+        if (prev_m >= 0) {
+            hbuf[r] = (positions[uint(prev_m)] >= 0) ? float(x[grain_offset_2d(uint(prev_m), kv_dim, c)]) : 0.0f;
+        } else {
+            const int hi = int(hist_len) + prev_m;
+            hbuf[r] = (hist != nullptr && hi >= 0 && uint(hi) < hist_len)
+                ? float(hist[grain_offset_2d(uint(hi), kv_dim, c)])
+                : 0.0f;
+        }
+    }
+
+    const float norm_scale = (p.is_dynamic != 0u) ? rsqrt(float(2u * W + 1u)) : rsqrt(float(W + 1u));
+    const uint h_idx = (p.D > 0u) ? (c / p.D) : 0u;
+
+    for (uint m = t_start; m < t_end; ++m) {
+        const int pos = positions[m];
+        if (pos < 0) {
+            out[grain_offset_2d(m, kv_dim, c)] = bfloat(0.0f);
+            continue;
+        }
+        const float x_cur = float(x[grain_offset_2d(m, kv_dim, c)]);
+        float acc = x_cur;
+        for (uint lag = 0u; lag < W && lag < 8u; ++lag) {
+            float xv = 0.0f;
+            if (int(lag) <= pos) {
+                xv = (lag == 0u) ? x_cur : hbuf[hist_len - lag];
+            }
+            float wv = sw[lag];
+            if (p.is_dynamic != 0u) {
+                wv += float(dyn_w[ulong(m) * ulong(p.Hkv * W) + ulong(h_idx * W + lag)]);
+            }
+            acc = fma(wv, xv, acc);
+        }
+        out[grain_offset_2d(m, kv_dim, c)] = bfloat(acc * norm_scale);
+        for (uint k = 0u; k + 1u < hist_len && k + 1u < 8u; ++k) {
+            hbuf[k] = hbuf[k + 1u];
+        }
+        if (hist_len > 0u) {
+            hbuf[hist_len - 1u] = x_cur;
+        }
+    }
+}
+
+// Race-free K+V tail-history commit for parallel prefill sconv (strict null-row-0 immutability).
+// Dispatch: grid = (div_ceil(Hkv * D, 256), 2, 1), tg = (256, 1, 1)
+[[kernel]] void ink2_sconv_commit_hist_kv_bf16(
+    device const bfloat* K_raw           [[buffer(0)]],
+    device const bfloat* V_raw           [[buffer(1)]],
+    device const int* positions          [[buffer(2)]],
+    device const int* state_slots        [[buffer(3)]],
+    device uchar* cont_pool              [[buffer(4)]],
+    constant Ink2FusedKvClipParams& p    [[buffer(5)]],
+    uint2 tgid                           [[threadgroup_position_in_grid]],
+    uint tid                             [[thread_index_in_threadgroup]])
+{
+    const uint kv_dim = p.Hkv * p.D;
+    const uint c = tgid.x * 256u + tid;
+    const uint is_v = tgid.y;
+    if (c >= kv_dim || is_v >= 2u || p.M == 0u || p.W < 2u) return;
+    const int slot_i = state_slots[0];
+    if (slot_i <= 0 || uint(slot_i) >= p.num_state_rows) return;
+
+    uint lo = 0u, hi = p.M;
+    while (lo < hi) {
+        const uint mid = (lo + hi) >> 1u;
+        if (positions[mid] >= 0) lo = mid + 1u;
+        else hi = mid;
+    }
+    const uint valid_len = lo;
+    if (valid_len == 0u) return;
+
+    device const bfloat* x = (is_v == 0u) ? K_raw : V_raw;
+    const uint hist_off = (is_v == 0u) ? p.k_hist_off : p.v_hist_off;
+    const uint hist_len = p.W - 1u;
+    device bfloat* hist = reinterpret_cast<device bfloat*>(
+        cont_pool + ulong(uint(slot_i)) * ulong(p.state_row_bytes) + ulong(hist_off));
+
+    bfloat new_h[8];
+    if (valid_len >= hist_len) {
+        for (uint k = 0u; k < hist_len && k < 8u; ++k) {
+            new_h[k] = x[grain_offset_2d(valid_len - hist_len + k, kv_dim, c)];
+        }
+    } else {
+        const uint keep = hist_len - valid_len;
+        for (uint k = 0u; k < keep && k < 8u; ++k) {
+            new_h[k] = hist[grain_offset_2d(k + valid_len, kv_dim, c)];
+        }
+        for (uint k = 0u; k < valid_len && (keep + k) < 8u; ++k) {
+            new_h[keep + k] = x[grain_offset_2d(k, kv_dim, c)];
+        }
+    }
+    for (uint k = 0u; k < hist_len && k < 8u; ++k) {
+        hist[grain_offset_2d(k, kv_dim, c)] = new_h[k];
+    }
+}
+
 // Fused K/V sconv (regular or non-mutating spec) + Q/K/Rel L2 clip + V RMSNorm + KV cache write!
 // Eliminates 96 sconv dispatches + 48 barriers + k_conv/v_conv DRAM roundtrips across 48 visits.
 // Dispatch: grid = (Hq, 1, 1), tg = (64, 1, 1)
@@ -1999,73 +2356,76 @@ template [[host_name("ink2_sconv_spec_qk_clip_vnorm_kvwrite")]] kernel void ink2
     constant Ink2FusedKvClipParams&, device const int*, uint, uint, uint, uint);
 
 // Q/K/Rel L2 clip + gainless Value RMSNorm + KV cache write (local ring or paged global KV).
+// Uses 2-simdgroup simd_sum (6x fewer barriers!) and fast padded-row exit (pos < 0).
 // Dispatch: grid = (Hq, M, 1), tg = (64, 1, 1)
 [[kernel]] void ink2_qk_clip_vnorm_kvwrite(
     device bfloat* Q                 [[buffer(0)]], // [M, Hq * D] (in-place clipped)
     device const bfloat* K_in        [[buffer(1)]], // [M, Hkv * D]
     device const bfloat* V_in        [[buffer(2)]], // [M, Hkv * D]
     device bfloat* Rel               [[buffer(3)]], // [M, Hq * d_rel] (in-place clipped)
-    device const float* q_scale      [[buffer(4)]], // [Hq]
-    device const float* rel_scale    [[buffer(5)]], // [Hq]
+    device const float* q_scale      [[buffer(4)]], // [Hq, D]
+    device const float* rel_scale    [[buffer(5)]], // [Hq, d_rel]
     device const int* positions      [[buffer(6)]], // [M]
     device bfloat* K_cache           [[buffer(7)]], // local: [kv_cap, Hkv*D]; global: paged [num_pages, pt, Hkv*D]
     device bfloat* V_cache           [[buffer(8)]], // local: [kv_cap, Hkv*D]; global: paged [num_pages, pt, Hkv*D]
     constant Ink2ClipAttnParams& p   [[buffer(9)]],
     device const int* page_block_table [[buffer(10)]],
     uint2 tgid                       [[threadgroup_position_in_grid]],
-    uint tid                         [[thread_index_in_threadgroup]])
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
 {
     const uint h = tgid.x;
     const uint m = tgid.y;
     if (m >= p.M || h >= p.Hq) return;
     const int pos = positions[m];
+    const ulong q_base = ulong(m) * ulong(p.Hq * p.D) + ulong(h * p.D);
+    const ulong r_base = ulong(m) * ulong(p.Hq * p.d_rel) + ulong(h * p.d_rel);
+    if (pos < 0) {
+        for (uint d = tid; d < p.D; d += 64u) Q[q_base + d] = bfloat(0.0f);
+        for (uint d = tid; d < p.d_rel; d += 64u) Rel[r_base + d] = bfloat(0.0f);
+        return;
+    }
+
     float tau = 1.0f;
-    if (p.is_local == 0u && pos >= 0) {
+    if (p.is_local == 0u) {
         float ratio = max(float(pos + 1) / float(p.log_floor), 1.0f);
         tau = 1.0f + p.log_alpha * log(ratio);
     }
 
     // 1. Q L2 clip + learned per-element [Hq, D] scale + tau
-    threadgroup float tg_sq[64];
-    const ulong q_base = ulong(m) * ulong(p.Hq * p.D) + ulong(h * p.D);
+    threadgroup float tg_sg[4];
     const ulong qs_base = ulong(h) * ulong(p.D);
     float sq = 0.0f;
     for (uint d = tid; d < p.D; d += 64u) {
         float v = float(Q[q_base + d]) * q_scale[qs_base + d];
         sq = fma(v, v, sq);
     }
-    tg_sq[tid] = sq;
+    const float sg_q = simd_sum(sq);
+    if (lane == 0u) tg_sg[simd_id] = sg_q;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint st = 32u; st > 0u; st >>= 1u) {
-        if (tid < st) tg_sq[tid] += tg_sq[tid + st];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    const float q_clip_mul = min(1.0f, p.qk_clip / (sqrt(tg_sq[0]) + p.eps)) * tau;
+    const float q_clip_mul = min(1.0f, p.qk_clip / (sqrt(tg_sg[0] + tg_sg[1]) + p.eps)) * tau;
     for (uint d = tid; d < p.D; d += 64u) {
         Q[q_base + d] = bfloat(float(Q[q_base + d]) * q_scale[qs_base + d] * q_clip_mul);
     }
 
     // 2. Rel L2 clip + learned per-element [Hq, d_rel] scale + tau
-    const ulong r_base = ulong(m) * ulong(p.Hq * p.d_rel) + ulong(h * p.d_rel);
     const ulong rs_base = ulong(h) * ulong(p.d_rel);
     float rsq = 0.0f;
     for (uint d = tid; d < p.d_rel; d += 64u) {
         float v = float(Rel[r_base + d]) * rel_scale[rs_base + d];
         rsq = fma(v, v, rsq);
     }
-    tg_sq[tid] = rsq;
+    const float sg_r = simd_sum(rsq);
+    if (lane == 0u) tg_sg[simd_id] = sg_r;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint st = 32u; st > 0u; st >>= 1u) {
-        if (tid < st) tg_sq[tid] += tg_sq[tid + st];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    const float r_clip_mul = min(1.0f, p.rel_clip / (sqrt(tg_sq[0]) + p.eps)) * tau;
+    const float r_clip_mul = min(1.0f, p.rel_clip / (sqrt(tg_sg[0] + tg_sg[1]) + p.eps)) * tau;
     for (uint d = tid; d < p.d_rel; d += 64u) {
         Rel[r_base + d] = bfloat(float(Rel[r_base + d]) * rel_scale[rs_base + d] * r_clip_mul);
     }
 
     // 3. K L2 clip & V gainless RMSNorm -> write to local ring or paged global KV cache
-    if (h < p.Hkv && pos >= 0) {
+    if (h < p.Hkv) {
         const ulong kv_dim_u = ulong(p.Hkv) * ulong(p.D);
         bool write_ok = false;
         ulong kv_out_base = 0ull;
@@ -2094,21 +2454,15 @@ template [[host_name("ink2_sconv_spec_qk_clip_vnorm_kvwrite")]] kernel void ink2
                 ksq = fma(kv, kv, ksq);
                 vsq = fma(vv, vv, vsq);
             }
-            tg_sq[tid] = ksq;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint st = 32u; st > 0u; st >>= 1u) {
-                if (tid < st) tg_sq[tid] += tg_sq[tid + st];
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float sg_k = simd_sum(ksq);
+            const float sg_v = simd_sum(vsq);
+            if (lane == 0u) {
+                tg_sg[simd_id] = sg_k;
+                tg_sg[2u + simd_id] = sg_v;
             }
-            const float k_mul = min(1.0f, p.qk_clip / (sqrt(tg_sq[0]) + p.eps));
-
-            tg_sq[tid] = vsq;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint st = 32u; st > 0u; st >>= 1u) {
-                if (tid < st) tg_sq[tid] += tg_sq[tid + st];
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-            const float v_inv = rsqrt(tg_sq[0] / float(p.D) + p.eps);
+            const float k_mul = min(1.0f, p.qk_clip / (sqrt(tg_sg[0] + tg_sg[1]) + p.eps));
+            const float v_inv = rsqrt((tg_sg[2] + tg_sg[3]) / float(p.D) + p.eps);
 
             for (uint d = tid; d < p.D; d += 64u) {
                 K_cache[kv_out_base + d] = bfloat(float(K_in[kv_in_base + d]) * k_mul);
@@ -2275,7 +2629,9 @@ GRAIN_INLINE void ink2_rel_sink_accum_tok(
     }
 }
 
-// Inkling-2-Mini sigmoid + gate.bias top-k router with route_scale.
+// Inkling-2-Mini sigmoid + gate.bias top-k router with route_scale & padded-row masking.
+// Masks padded rows (positions[m] < 0 -> expert_ids = -1, weights = 0) so moe_sort_tokens_by_expert
+// skips padded tail tokens cleanly! Parallel 128-thread sigmoid + simdgroup top-k reduction.
 // Dispatch: grid = (M, 1, 1), tg = (128, 1, 1)
 [[kernel]] void ink2_router_situ_topk_f32(
     device const float* logits       [[buffer(0)]], // [M, E]
@@ -2283,48 +2639,90 @@ GRAIN_INLINE void ink2_rel_sink_accum_tok(
     device int* out_ids              [[buffer(2)]], // [M, top_k]
     device float* out_weights        [[buffer(3)]], // [M, top_k]
     constant Ink2SituParams& p       [[buffer(4)]],
+    device const int* positions      [[buffer(5)]], // [M] (< 0 => padded)
     uint m                           [[threadgroup_position_in_grid]],
-    uint tid                         [[thread_index_in_threadgroup]])
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
 {
-    if (m >= p.M || tid != 0u) return;
+    if (m >= p.M) return;
     const uint E = p.E;
     const uint K = p.top_k;
-    const ulong l_base = grain_offset_2d(m, E, 0u);
     const ulong o_base = grain_offset_2d(m, K, 0u);
-
-    int sel_ids[16];
-    float sel_scores[16];
-    float sel_biased[16];
-    for (uint k = 0u; k < K && k < 16u; ++k) {
-        sel_ids[k] = -1;
-        sel_scores[k] = 0.0f;
-        sel_biased[k] = -INFINITY;
+    if (positions[m] < 0) {
+        if (tid < K) {
+            out_ids[o_base + tid] = -1;
+            out_weights[o_base + tid] = 0.0f;
+        }
+        return;
     }
 
-    for (uint e = 0u; e < E; ++e) {
+    const ulong l_base = grain_offset_2d(m, E, 0u);
+    const uint E_cap = min(E, 512u);
+
+    threadgroup float tg_s[512];
+    threadgroup float tg_b[512];
+    threadgroup float tg_sg_max[4];
+    threadgroup uint  tg_sg_eid[4];
+    threadgroup float tg_sel_s[16];
+    threadgroup int   tg_sel_e[16];
+
+    for (uint e = tid; e < E_cap; e += 128u) {
         const float s = 1.0f / (1.0f + exp(-logits[l_base + e]));
-        const float b = s + bias[e];
-        // Find worst among current top-K
-        uint worst = 0u;
-        for (uint k = 1u; k < K; ++k) {
-            if (sel_biased[k] < sel_biased[worst] ||
-                (sel_biased[k] == sel_biased[worst] && sel_ids[k] > sel_ids[worst])) {
-                worst = k;
+        tg_s[e] = s;
+        tg_b[e] = s + bias[e];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k = 0u; k < K && k < 16u; ++k) {
+        float loc_b = -INFINITY;
+        uint  loc_e = 0xFFFFFFFFu;
+        for (uint e = tid; e < E_cap; e += 128u) {
+            const float bv = tg_b[e];
+            if (bv > loc_b || (bv == loc_b && e < loc_e)) {
+                loc_b = bv;
+                loc_e = e;
             }
         }
-        if (b > sel_biased[worst] || (b == sel_biased[worst] && int(e) < sel_ids[worst])) {
-            sel_ids[worst] = int(e);
-            sel_scores[worst] = s;
-            sel_biased[worst] = b;
+        const float sg_b = simd_max(loc_b);
+        const uint  sg_e = simd_min((loc_b == sg_b) ? loc_e : 0xFFFFFFFFu);
+        if (lane == 0u) {
+            tg_sg_max[simd_id] = sg_b;
+            tg_sg_eid[simd_id] = sg_e;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            float best_b = -INFINITY;
+            uint  best_e = 0xFFFFFFFFu;
+            for (uint sg = 0u; sg < 4u; ++sg) {
+                const float bv = tg_sg_max[sg];
+                const uint  ev = tg_sg_eid[sg];
+                if (ev < E_cap && (bv > best_b || (bv == best_b && ev < best_e))) {
+                    best_b = bv;
+                    best_e = ev;
+                }
+            }
+            if (best_e < E_cap) {
+                tg_sel_e[k] = int(best_e);
+                tg_sel_s[k] = tg_s[best_e];
+                tg_b[best_e] = -INFINITY;
+            } else {
+                tg_sel_e[k] = -1;
+                tg_sel_s[k] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    float denom = 0.0f;
-    for (uint k = 0u; k < K; ++k) denom += sel_scores[k];
-    const float scale = (denom > 0.0f) ? (p.route_scale / denom) : (p.route_scale / float(K));
-    for (uint k = 0u; k < K; ++k) {
-        out_ids[o_base + k] = sel_ids[k];
-        out_weights[o_base + k] = sel_scores[k] * scale;
+    if (tid == 0u) {
+        float denom = 0.0f;
+        for (uint k = 0u; k < K && k < 16u; ++k) denom += tg_sel_s[k];
+        const float scale = (denom > 0.0f) ? (p.route_scale / denom) : (p.route_scale / float(K));
+        for (uint k = 0u; k < K && k < 16u; ++k) {
+            out_ids[o_base + k] = tg_sel_e[k];
+            out_weights[o_base + k] = tg_sel_s[k] * scale;
+        }
     }
 }
 
@@ -5789,7 +6187,15 @@ def _pack_ink2_gemm_params(
 def _select_ink2_bf16_gemm_dispatch(
     rows: int, n_out: int, k_in: int, *, out_bf16: bool
 ) -> tuple[str, tuple[int, int, int], int]:
-    """Select fastest BF16 GEMV / small-M MMA / small-M uint4 dispatch for ``[rows, K] @ [N, K]^T``."""
+    """Select fastest BF16 GEMV / small-M MMA / Apple10 NAX GEMM dispatch for ``[rows, K] @ [N, K]^T``."""
+    if rows >= 32:
+        if out_bf16:
+            if rows >= 128:
+                return "gemm_bf16_out_128x64", ((n_out + 63) // 64, (rows + 127) // 128, 1), 0
+            return "gemm_bf16_out_64x64", ((n_out + 63) // 64, (rows + 63) // 64, 1), 0
+        if rows >= 128:
+            return "gemm_bf16_128x64", ((n_out + 63) // 64, (rows + 127) // 128, 1), 0
+        return "gemm_bf16_64x64", ((n_out + 63) // 64, (rows + 63) // 64, 1), 0
     if rows <= 1:
         pso_name = "ink2_gemv_bf16_bf16" if out_bf16 else "ink2_gemv_bf16_f32"
         return pso_name, ((n_out + 3) // 4, rows, 1), 0
@@ -6277,6 +6683,16 @@ def _pad_nvfp4_packed_u8(raw_u8: np.ndarray, raw_scales_u8: np.ndarray, k_in: in
     return out_w.tobytes(), out_s.tobytes(), k_pad, s_stride
 
 
+def _pack_mxfp8_experts_3d(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
+    """Pack 3D ``[E, N, K]`` weights into Metal 4 OCP MXFP8 (FP8 E4M3 + UE8M0, 128-B row stride)."""
+    w = np.asarray(arr, dtype=np.float64)
+    e_cnt, n_out, k_in = w.shape
+    mx = quantize_mxfp8(w.reshape(e_cnt * n_out, k_in))
+    packed = np.ascontiguousarray(mx.packed.reshape(e_cnt, n_out, mx.s_elems), dtype=np.uint8)
+    scales = np.ascontiguousarray(mx.scales.reshape(e_cnt, n_out, mx.s_elems // 32), dtype=np.uint8)
+    return packed, scales, int(mx.s_elems)
+
+
 def _build_inkling2_kernel_specs(*, include_m3_grain: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Return ``(compile_specs, pipeline_specs)`` compiling ``grain`` core + M3 + Inkling-2-Mini glue."""
     glue_src = _preprocess_msl_source(INKLING2_GLUE_MSL)
@@ -6291,6 +6707,31 @@ def _build_inkling2_kernel_specs(*, include_m3_grain: bool = True) -> tuple[list
     _add_grain("gather_rows", ["gather_rows_bf16"], 256)
     _add_grain("philox_sample", ["philox_sample_f32"], 256)
     _add_grain("completion_finalize", ["completion_finalize_abi6"], 0)
+    _add_grain(
+        "gemm_bf16",
+        ["gemm_bf16_64x64", "gemm_bf16_128x64", "gemm_bf16_out_64x64", "gemm_bf16_out_128x64"],
+        128,
+    )
+    _add_grain(
+        "moe_grouped_nax",
+        ["moe_sort_tokens_by_expert", "moe_gather_sorted_a_bf16", "moe_weighted_scatter_reduce_bf16"],
+        256,
+    )
+    _add_grain(
+        "moe_grouped_nax",
+        [
+            "moe_nvfp4_w4a16_grouped_nax_bf16",
+            "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_bf16",
+            "moe_nvfp4_w4a16_grouped_nax_tm32_bf16",
+            "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm32_bf16",
+            "moe_nvfp4_w4a16_grouped_nax_tm16_bf16",
+            "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm16_bf16",
+            "moe_mxfp8_w8a16_grouped_nax_bf16",
+            "moe_mxfp8_w8a16_grouped_nax_w13_swiglu_bf16",
+        ],
+        128,
+    )
+    _add_grain("flash_prefill_nax", ["flash_prefill_nax_rel_sink_bf16"], 128)
 
     if include_m3_grain and has_inkling2_m3_grain_kernels():
         _add_grain("attn_res", ["attn_res_mix_bf16"], 256)
@@ -6322,6 +6763,11 @@ def _build_inkling2_kernel_specs(*, include_m3_grain: bool = True) -> tuple[list
         ("ink2_cross_pass_fg_mix_norm_multi", 256),
         ("ink2_sconv_bf16", 0),
         ("ink2_sconv_add_bf16", 0),
+        ("ink2_sconv_prefill_bf16", 256),
+        ("ink2_sconv_add_prefill_bf16", 256),
+        ("ink2_sconv_commit_hist_bf16", 256),
+        ("ink2_sconv_prefill_kv_bf16", 256),
+        ("ink2_sconv_commit_hist_kv_bf16", 256),
         ("ink2_sconv_qk_clip_vnorm_kvwrite", 64),
         ("ink2_sconv_spec_qk_clip_vnorm_kvwrite", 64),
         ("ink2_qk_clip_vnorm_kvwrite", 64),
@@ -6403,8 +6849,14 @@ def _compute_inkling2_scratch_layout(
     max_m: int,
     *,
     speculative_method: str = "none",
+    expert_mode: str = "nvfp4",
 ) -> tuple[dict[str, int], int]:
-    """Compute non-overlapping 256-byte-aligned scratch offsets for up to ``max_m`` tokens."""
+    """Compute strip-packed, lifetime-disjoint 256-byte-aligned scratch offsets for up to ``max_m`` tokens.
+
+    Keeps canonical ``Inkling-2-Mini`` at ``M = 2048`` strictly ``<= 320 MiB`` (well under the
+    450 MiB Wave 2B ceiling on Apple M5 Pro 64 GB) while preserving 0.0-diff poisoned-scratch
+    determinism across every forward, draft-ctx, and speculative verify phase.
+    """
     h = cfg.hidden_size
     hq = cfg.num_attention_heads
     hkv = cfg.num_key_value_heads
@@ -6416,7 +6868,9 @@ def _compute_inkling2_scratch_layout(
     kv_dim = hkv * hd
     rel_dim = hq * cfg.d_rel
     max_blocks = (cfg.num_hidden_layers + cfg.n_layers_per_attn_res_block - 1) // cfg.n_layers_per_attn_res_block + 2
+    prelude_slots = (cfg.loop_config.core_start // cfg.n_layers_per_attn_res_block) + 2
     num_cp_streams = 4 * cfg.loop_config.core_physical_layers
+    max_tiles_cap = ((max_m * top_k + 15) // 16) + e_cnt
 
     cur = 0
 
@@ -6426,53 +6880,14 @@ def _compute_inkling2_scratch_layout(
         cur = off + align_up(max(nbytes, 256), 256)
         return off
 
-    layout = {
-        # Residual block bank: [max_blocks + 2, max_m, H] BF16 + prelude backup
+    # 1. Persistent across the full 48-visit forward pass (never aliased with phase-transient buffers)
+    layout: dict[str, int] = {
         "block_bank": _alloc((max_blocks + 2) * max_m * h * 2),
-        "prelude_bank": _alloc((max_blocks + 2) * max_m * h * 2),
-        "partial": _alloc(max_m * h * 2),
-        "prelude_partial": _alloc(max_m * h * 2),
-        # Cross-pass router scratch (3-gate batched for attn+k+v!)
+        "prelude_bank": _alloc(prelude_slots * max_m * h * 2),
         "cp_n0": _alloc(max_m * h * 2),
         "cp_n1": _alloc(max_m * h * 2),
         "cp_probs": _alloc(max_m * max(1, num_cp_streams) * 4),
-        "cp_src_akv": _alloc(3 * max_m * h * 2),
-        "cp_cat": _alloc(3 * max_m * 2 * h * 2),
-        "cp_z": _alloc(3 * max_m * cfg.loop_config.gate_rank * 2),
-        "cp_forget": _alloc(max_m * h * 4),
-        "cp_gain": _alloc(max_m * h * 4),
-        # Attention streams (contiguous [3, max_m, H] for multi-gate writes!)
-        "streams_akv": _alloc(3 * max_m * h * 2),
-        "stream_q": _alloc(max_m * h * 2),
-        "stream_k": _alloc(max_m * h * 2),
-        "stream_v": _alloc(max_m * h * 2),
-        "q_bf16": _alloc(max_m * q_dim * 2),
-        "gate_bf16": _alloc(max_m * q_dim * 2),
-        "k_raw": _alloc(max_m * kv_dim * 2),
-        "v_raw": _alloc(max_m * kv_dim * 2),
-        "k_conv": _alloc(max_m * kv_dim * 2),
-        "v_conv": _alloc(max_m * kv_dim * 2),
-        "k_dyn_w": _alloc(max_m * hkv * cfg.sconv_kernel_size * 2),
-        "v_dyn_w": _alloc(max_m * hkv * cfg.sconv_kernel_size * 2),
-        "rel_bf16": _alloc(max_m * rel_dim * 2),
-        "sink_f32": _alloc(max_m * hq * 4),
-        "attn_gated": _alloc(max_m * q_dim * 2),
-        "attn_raw": _alloc(max_m * h * 2),
         "attn_out": _alloc(max_m * h * 2),
-        # MLP / SiTU MoE (+ expert-grouped small-M buffers)
-        "mlp_in": _alloc(max_m * h * 2),
-        "router_logits": _alloc(max_m * e_cnt * 4),
-        "moe_ids": _alloc(max_m * top_k * 4),
-        "moe_weights": _alloc(max_m * top_k * 4),
-        "moe_act": _alloc(max_m * top_k * i_dim * 2),
-        "moe_grp_eids": _alloc(max_m * top_k * 4),
-        "moe_grp_cnts": _alloc(max_m * top_k * 4),
-        "moe_grp_pairs": _alloc(max_m * top_k * 8 * 4),
-        "moe_grp_num": _alloc(256),
-        "moe_w2_partial": _alloc(max_m * top_k * h * 4),
-        "mlp_raw": _alloc(max_m * h * 2),
-        "mlp_out": _alloc(max_m * h * 2),
-        # Final norm + last-row gather
         "final_normed": _alloc(max_m * h * 2),
         "h_last": _alloc(h * 2),
     }
@@ -6488,6 +6903,92 @@ def _compute_inkling2_scratch_layout(
             2 * cfg.num_logical_layers * log_rows * kv_dim
             + 2 * cfg.num_logical_layers * log_rows * h
         )
+        ctx_m = max(max_m, blk)
+        layout["spec_cand_taps"] = _alloc(num_taps * ctx_m * h * 2)
+        layout["spec_sconv_log"] = _alloc(sconv_log_elems * 2)
+
+    # 2. Disjoint-lifetime transient union:
+    #    - Phase A/B base (streams_akv for Attention vs mlp_in + mlp_raw for MLP)
+    #    - Phase A/B sub-union (Cross-pass temp vs Attention QGRKV/Flash vs MoE Grouped NAX)
+    #    - Phase C (Post-forward / pre-verify Draft context write & draft execution)
+    union_base = align_up(cur, 256)
+
+    # Branch 1 (Attention input streams) vs Branch 2 (MLP input + output accum)
+    cur = union_base
+    layout["streams_akv"] = _alloc(3 * max_m * h * 2)
+    streams_end = cur
+
+    cur = union_base
+    layout["mlp_in"] = _alloc(max_m * h * 2)
+    layout["mlp_raw"] = _alloc(max_m * h * 2)
+    mlp_io_end = cur
+
+    sub_base = align_up(max(streams_end, mlp_io_end), 256)
+
+    # Sub-branch 1: Cross-pass controller temporaries (never live with Attention QGRKV or MoE)
+    cur = sub_base
+    layout["cp_src_akv"] = _alloc(3 * max_m * h * 2)
+    layout["cp_cat"] = _alloc(3 * max_m * 2 * h * 2)
+    layout["cp_z"] = _alloc(3 * max_m * cfg.loop_config.gate_rank * 2)
+    cp_sub_end = cur
+
+    # Sub-branch 2: Attention projections, K/V sconv, and FlashAttention output
+    cur = sub_base
+    layout["q_bf16"] = _alloc(max_m * q_dim * 2)
+    layout["gate_bf16"] = _alloc(max_m * q_dim * 2)
+    layout["k_raw"] = _alloc(max_m * kv_dim * 2)
+    layout["v_raw"] = _alloc(max_m * kv_dim * 2)
+    layout["k_conv"] = _alloc(max_m * kv_dim * 2)
+    layout["v_conv"] = _alloc(max_m * kv_dim * 2)
+    layout["k_dyn_w"] = _alloc(max_m * hkv * cfg.sconv_kernel_size * 2)
+    layout["v_dyn_w"] = _alloc(max_m * hkv * cfg.sconv_kernel_size * 2)
+    layout["rel_bf16"] = _alloc(max_m * rel_dim * 2)
+    layout["sink_f32"] = _alloc(max_m * hq * 4)
+    layout["attn_gated"] = _alloc(max_m * q_dim * 2)
+    layout["attn_raw"] = _alloc(max_m * h * 2)
+    attn_sub_end = cur
+
+    # Sub-branch 3: SiTU MoE (router + Wave 2A sorted grouped NAX for M >= 32, or small-M for M < 32)
+    cur = sub_base
+    layout["router_logits"] = _alloc(max_m * e_cnt * 4)
+    layout["moe_ids"] = _alloc(max_m * top_k * 4)
+    layout["moe_weights"] = _alloc(max_m * top_k * 4)
+    layout["moe_act"] = _alloc(max_m * top_k * i_dim * 2)
+    moe_dyn_base = cur
+
+    # Wave 2A grouped NAX MoE (w2 output aliases moe_a_sorted since w13 already consumed moe_a_sorted!)
+    cur = moe_dyn_base
+    layout["moe_sort_counts"] = _alloc(e_cnt * 4)
+    layout["moe_sort_offsets"] = _alloc((e_cnt + 1) * 4)
+    layout["moe_sorted_slots"] = _alloc(max_m * top_k * 4)
+    layout["moe_tile_eid"] = _alloc(max_tiles_cap * 4)
+    layout["moe_tile_start"] = _alloc(max_tiles_cap * 4)
+    layout["moe_tile_cnt"] = _alloc(max_tiles_cap * 4)
+    layout["moe_num_active_tiles"] = _alloc(256)
+    layout["moe_a_sorted"] = _alloc(max_m * top_k * h * 2)
+    layout["moe_w2_out"] = layout["moe_a_sorted"]
+    moe_nax_end = cur
+
+    # Legacy small-M grouped MoE (used only for M < 32, or BF16 synthetic experts):
+    # aliases moe_dyn_base cleanly since small-M & Wave 2A NAX MoE never execute in the same program!
+    small_m_cap = max_m if expert_mode == "bf16" else min(max_m, 31)
+    cur = moe_dyn_base
+    layout["moe_grp_eids"] = _alloc(small_m_cap * top_k * 4)
+    layout["moe_grp_cnts"] = _alloc(small_m_cap * top_k * 4)
+    layout["moe_grp_pairs"] = _alloc(small_m_cap * top_k * 8 * 4)
+    layout["moe_grp_num"] = _alloc(256)
+    layout["moe_w2_partial"] = _alloc(small_m_cap * top_k * h * 4)
+    moe_smallm_end = cur
+
+    phase_ab_end = max(cp_sub_end, attn_sub_end, moe_nax_end, moe_smallm_end)
+
+    # Phase C: Draft context write & draft execution (completely disjoint from target forward Phase A/B)
+    phase_c_end = union_base
+    if speculative_method in ("mtp", "dflash2"):
+        df_cfg = cfg.dflash2_config
+        mtp_cfg = cfg.mtp_config
+        blk = RUNG3_VERIFY_WIDTH
+        num_taps = max(len(df_cfg.target_layer_ids), len(mtp_cfg.target_layer_ids))
         max_dq = max(df_cfg.num_attention_heads * df_cfg.head_dim, mtp_cfg.num_attention_heads * mtp_cfg.head_dim)
         max_dkv = max(df_cfg.num_key_value_heads * df_cfg.head_dim, mtp_cfg.num_key_value_heads * mtp_cfg.head_dim)
         max_di = max(df_cfg.intermediate_size, mtp_cfg.intermediate_size)
@@ -6496,10 +6997,9 @@ def _compute_inkling2_scratch_layout(
         s_rank = max(df_cfg.selector_rank, 32)
         ctx_m = max(max_m, blk)
 
+        cur = union_base
         layout.update(
             {
-                "spec_cand_taps": _alloc(num_taps * ctx_m * h * 2),
-                "spec_sconv_log": _alloc(sconv_log_elems * 2),
                 "draft_ctx_taps": _alloc(num_taps * h * 2),
                 "draft_ctx_taps_flat": _alloc(ctx_m * num_taps * h * 2),
                 "draft_ctx_raw": _alloc(ctx_m * h * 2),
@@ -6533,8 +7033,10 @@ def _compute_inkling2_scratch_layout(
                 "draft_delta_h_bf16": _alloc(h * 2),
             }
         )
+        phase_c_end = cur
 
-    return layout, align_up(cur, INGOT_PAGE_ALIGN_BYTES)
+    total_bytes = align_up(max(phase_ab_end, phase_c_end), INGOT_PAGE_ALIGN_BYTES)
+    return layout, total_bytes
 
 
 def _build_inkling2_forward_ops(
@@ -6592,6 +7094,7 @@ def _build_inkling2_forward_ops(
         n_out: int,
         k_in: int,
         *,
+        w_off: int = 0,
         rows: int = m,
         out_bf16: bool = True,
         barrier: int = 2,
@@ -6608,7 +7111,7 @@ def _build_inkling2_forward_ops(
                 (128, 1, 1),
                 [
                     (0, a_aid, a_off),
-                    (1, alloc_ids[w_key], 0),
+                    (1, alloc_ids[w_key], w_off),
                     (2, c_aid, c_off),
                     (3, gp_aid, gp_off),
                 ],
@@ -6810,6 +7313,46 @@ def _build_inkling2_forward_ops(
                     barrier_before=barrier,
                 )
             )
+        elif m >= 32:
+            sc_aid, sc_off = _p(
+                f"sc_{tag}_{m}_{channels}_{is_dyn}_{hist_off}",
+                _pack_ink2_sconv_params(
+                    m, channels, cfg.sconv_kernel_size, is_dyn, kv_heads, cont_row_bytes, hist_off, num_state_rows
+                ),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["ink2_sconv_prefill_bf16"],
+                    ((channels + 255) // 256, (m + 15) // 16, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, x_off),
+                        (1, alloc_ids[static_w_key], 0),
+                        (2, dyn_w_aid, dyn_w_off),
+                        (3, alloc_ids["abi.input_positions"], 0),
+                        (4, alloc_ids["abi.state_slot_ids"], 0),
+                        (5, cont_aid, 0),
+                        (6, scratch_aid, out_off),
+                        (7, sc_aid, sc_off),
+                    ],
+                    barrier_before=barrier,
+                )
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["ink2_sconv_commit_hist_bf16"],
+                    ((channels + 255) // 256, 1, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, x_off),
+                        (1, alloc_ids["abi.input_positions"], 0),
+                        (2, alloc_ids["abi.state_slot_ids"], 0),
+                        (3, cont_aid, 0),
+                        (4, sc_aid, sc_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
         else:
             sc_aid, sc_off = _p(
                 f"sc_{tag}_{m}_{channels}_{is_dyn}_{hist_off}",
@@ -6881,6 +7424,45 @@ def _build_inkling2_forward_ops(
                         (9, sc_aid, sc_off),
                     ],
                     barrier_before=barrier,
+                )
+            )
+        elif m >= 32:
+            sc_aid, sc_off = _p(
+                f"sca_m_{m}_{h}_{n_add}_{hist_off}",
+                _pack_ink2_sconv_params(m, h, cfg.sconv_kernel_size, 0, n_add, cont_row_bytes, hist_off, num_state_rows),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["ink2_sconv_add_prefill_bf16"],
+                    ((h + 255) // 256, (m + 15) // 16, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, x_off),
+                        (1, alloc_ids[static_w_key], 0),
+                        (2, scratch_aid, add0_off),
+                        (3, scratch_aid, add1_off),
+                        (4, alloc_ids["abi.input_positions"], 0),
+                        (5, alloc_ids["abi.state_slot_ids"], 0),
+                        (6, cont_aid, 0),
+                        (7, scratch_aid, dst_off),
+                        (8, sc_aid, sc_off),
+                    ],
+                    barrier_before=barrier,
+                )
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["ink2_sconv_commit_hist_bf16"],
+                    ((h + 255) // 256, 1, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, x_off),
+                        (1, alloc_ids["abi.input_positions"], 0),
+                        (2, alloc_ids["abi.state_slot_ids"], 0),
+                        (3, cont_aid, 0),
+                        (4, sc_aid, sc_off),
+                    ],
+                    barrier_before=2,
                 )
             )
         else:
@@ -6957,20 +7539,35 @@ def _build_inkling2_forward_ops(
                 barrier_before=2,
             )
         )
-        ops.append(
-            _dispatch_op(
-                pso_map["ink2_cross_pass_down_multi"],
-                ((lc.gate_rank + 3) // 4, (m + 7) // 8, num_gates),
-                (128, 1, 1),
-                [
-                    (0, scratch_aid, scratch_layout["cp_cat"]),
-                    (1, alloc_ids[down_key], 0),
-                    (2, scratch_aid, scratch_layout["cp_z"]),
-                    (3, cm_aid, cm_off),
-                ],
-                barrier_before=2,
+        if m >= 32:
+            for g in range(num_gates):
+                _gemv(
+                    down_key,
+                    scratch_aid,
+                    scratch_layout["cp_cat"] + g * m * (2 * h) * 2,
+                    scratch_aid,
+                    scratch_layout["cp_z"] + g * m * lc.gate_rank * 2,
+                    lc.gate_rank,
+                    2 * h,
+                    w_off=g * lc.gate_rank * (2 * h) * 2,
+                    out_bf16=True,
+                    barrier=2 if g == 0 else 0,
+                )
+        else:
+            ops.append(
+                _dispatch_op(
+                    pso_map["ink2_cross_pass_down_multi"],
+                    ((lc.gate_rank + 3) // 4, (m + 7) // 8, num_gates),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["cp_cat"]),
+                        (1, alloc_ids[down_key], 0),
+                        (2, scratch_aid, scratch_layout["cp_z"]),
+                        (3, cm_aid, cm_off),
+                    ],
+                    barrier_before=2,
+                )
             )
-        )
         ops.append(
             _dispatch_op(
                 pso_map["ink2_cross_pass_fg_mix_norm_multi"],
@@ -7152,33 +7749,49 @@ def _build_inkling2_forward_ops(
                 )
             q_in_off, k_in_off, v_in_off = streams_base, streams_base + slot_bytes, streams_base + 2 * slot_bytes
 
-        # 3. Fused 6-projection BF16 attention GEMV (Q, gate, rel, K, V, sink -> 1 dispatch!)
-        fq_n_tot = 2 * q_dim + rel_dim + 2 * kv_dim + hq
-        fq_aid, fq_off = _p(
-            f"fqgrkv_{m}_{h}_{q_dim}_{rel_dim}_{kv_dim}_{hq}",
-            _pack_ink2_fused_qgrkv_params(m, h, q_dim, q_dim, rel_dim, kv_dim, kv_dim, hq),
-        )
-        ops.append(
-            _dispatch_op(
-                pso_map["ink2_fused_qgrkv_smallm_bf16" if m >= 2 else "ink2_fused_qgrkv_bf16"],
-                ((fq_n_tot + 3) // 4, (m + 7) // 8 if m >= 2 else m, 1),
-                (128, 1, 1),
-                [
-                    (0, scratch_aid, q_in_off),
-                    (1, scratch_aid, k_in_off),
-                    (2, scratch_aid, v_in_off),
-                    (3, alloc_ids[f"{lp}.attn_qgrkv"], 0),
-                    (4, scratch_aid, scratch_layout["q_bf16"]),
-                    (5, scratch_aid, scratch_layout["gate_bf16"]),
-                    (6, scratch_aid, scratch_layout["rel_bf16"]),
-                    (7, scratch_aid, scratch_layout["k_raw"]),
-                    (8, scratch_aid, scratch_layout["v_raw"]),
-                    (9, scratch_aid, scratch_layout["sink_f32"]),
-                    (10, fq_aid, fq_off),
-                ],
-                barrier_before=2,
+        # 3. Attention Q, gate, rel, K, V, sink projections:
+        #    - M >= 32: 6 concurrent Apple10 NAX BF16 GEMMs reading from {lp}.attn_qgrkv slices!
+        #    - M < 32: fused 6-projection GEMV / small-M kernel (zero decode/spec change!)
+        if m >= 32:
+            w_qgrkv_key = f"{lp}.attn_qgrkv"
+            off_gate_w = q_dim * h * 2
+            off_rel_w = (2 * q_dim) * h * 2
+            off_k_w = (2 * q_dim + rel_dim) * h * 2
+            off_v_w = (2 * q_dim + rel_dim + kv_dim) * h * 2
+            off_sink_w = (2 * q_dim + rel_dim + 2 * kv_dim) * h * 2
+            _gemv(w_qgrkv_key, scratch_aid, q_in_off, scratch_aid, scratch_layout["q_bf16"], q_dim, h, w_off=0, out_bf16=True, barrier=2)
+            _gemv(w_qgrkv_key, scratch_aid, q_in_off, scratch_aid, scratch_layout["gate_bf16"], q_dim, h, w_off=off_gate_w, out_bf16=True, barrier=0)
+            _gemv(w_qgrkv_key, scratch_aid, q_in_off, scratch_aid, scratch_layout["rel_bf16"], rel_dim, h, w_off=off_rel_w, out_bf16=True, barrier=0)
+            _gemv(w_qgrkv_key, scratch_aid, k_in_off, scratch_aid, scratch_layout["k_raw"], kv_dim, h, w_off=off_k_w, out_bf16=True, barrier=0)
+            _gemv(w_qgrkv_key, scratch_aid, v_in_off, scratch_aid, scratch_layout["v_raw"], kv_dim, h, w_off=off_v_w, out_bf16=True, barrier=0)
+            _gemv(w_qgrkv_key, scratch_aid, q_in_off, scratch_aid, scratch_layout["sink_f32"], hq, h, w_off=off_sink_w, out_bf16=False, barrier=0)
+        else:
+            fq_n_tot = 2 * q_dim + rel_dim + 2 * kv_dim + hq
+            fq_aid, fq_off = _p(
+                f"fqgrkv_{m}_{h}_{q_dim}_{rel_dim}_{kv_dim}_{hq}",
+                _pack_ink2_fused_qgrkv_params(m, h, q_dim, q_dim, rel_dim, kv_dim, kv_dim, hq),
             )
-        )
+            ops.append(
+                _dispatch_op(
+                    pso_map["ink2_fused_qgrkv_smallm_bf16" if m >= 2 else "ink2_fused_qgrkv_bf16"],
+                    ((fq_n_tot + 3) // 4, (m + 7) // 8 if m >= 2 else m, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, q_in_off),
+                        (1, scratch_aid, k_in_off),
+                        (2, scratch_aid, v_in_off),
+                        (3, alloc_ids[f"{lp}.attn_qgrkv"], 0),
+                        (4, scratch_aid, scratch_layout["q_bf16"]),
+                        (5, scratch_aid, scratch_layout["gate_bf16"]),
+                        (6, scratch_aid, scratch_layout["rel_bf16"]),
+                        (7, scratch_aid, scratch_layout["k_raw"]),
+                        (8, scratch_aid, scratch_layout["v_raw"]),
+                        (9, scratch_aid, scratch_layout["sink_f32"]),
+                        (10, fq_aid, fq_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
 
         if not is_local:
             _gemv(f"{lp}.k_sconv_dyn", scratch_aid, k_in_off, scratch_aid, scratch_layout["k_dyn_w"], hkv * cfg.sconv_kernel_size, h, barrier=0)
@@ -7226,55 +7839,166 @@ def _build_inkling2_forward_ops(
         kv_prefix = f"kv.V{visit}" if is_local else f"kv.global.V{visit}"
         kv_k_aid = alloc_ids[f"{kv_prefix}.k"]
         kv_v_aid = alloc_ids[f"{kv_prefix}.v"]
-        ops.append(
-            _dispatch_op(
-                pso_map["ink2_sconv_spec_qk_clip_vnorm_kvwrite" if spec_sconv_mode else "ink2_sconv_qk_clip_vnorm_kvwrite"],
-                (hq, 1, 1),
-                (64, 1, 1),
-                [
-                    (0, scratch_aid, scratch_layout["q_bf16"]),
-                    (1, scratch_aid, scratch_layout["k_raw"]),
-                    (2, scratch_aid, scratch_layout["v_raw"]),
-                    (3, scratch_aid, scratch_layout["rel_bf16"]),
-                    (4, alloc_ids[f"{lp}.q_clip_scale"], 0),
-                    (5, alloc_ids[f"{lp}.rel_clip_scale"], 0),
-                    (6, alloc_ids[f"{lp}.k_sconv_st"], 0),
-                    (7, alloc_ids[f"{lp}.v_sconv_st"], 0),
-                    (8, scratch_aid, scratch_layout["k_dyn_w"]),
-                    (9, scratch_aid, scratch_layout["v_dyn_w"]),
-                    (10, alloc_ids["abi.input_positions"], 0),
-                    (11, alloc_ids["abi.state_slot_ids"], 0),
-                    (12, cont_aid, 0),
-                    (13, scratch_aid if spec_sconv_mode else zero_bf16_aid, scratch_layout["spec_sconv_log"] if spec_sconv_mode else 0),
-                    (14, kv_k_aid, 0),
-                    (15, kv_v_aid, 0),
-                    (16, fkv_aid, fkv_off),
-                    (17, alloc_ids["abi.page_block_table"], 0),
-                ],
-                barrier_before=2,
+        if m >= 32 and not spec_sconv_mode:
+            # Wave 2B parallel prefill path:
+            # 1) Parallel time-tiled K+V sconv (read-only on ContinuationPool)
+            # 2) Parallel (Hq, M) Q/K/Rel L2 clip + gainless V norm + KV write
+            #    concurrently with race-free K+V ContinuationPool tail-history commit
+            # 3) Apple10 NAX FlashAttention (flash_prefill_nax_rel_sink_bf16)
+            ops.append(
+                _dispatch_op(
+                    pso_map["ink2_sconv_prefill_kv_bf16"],
+                    ((kv_dim + 255) // 256, (m + 15) // 16, 2),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["k_raw"]),
+                        (1, scratch_aid, scratch_layout["v_raw"]),
+                        (2, alloc_ids[f"{lp}.k_sconv_st"], 0),
+                        (3, alloc_ids[f"{lp}.v_sconv_st"], 0),
+                        (4, scratch_aid, scratch_layout["k_dyn_w"]),
+                        (5, scratch_aid, scratch_layout["v_dyn_w"]),
+                        (6, alloc_ids["abi.input_positions"], 0),
+                        (7, alloc_ids["abi.state_slot_ids"], 0),
+                        (8, cont_aid, 0),
+                        (9, scratch_aid, scratch_layout["k_conv"]),
+                        (10, scratch_aid, scratch_layout["v_conv"]),
+                        (11, fkv_aid, fkv_off),
+                    ],
+                    barrier_before=2,
+                )
             )
-        )
-        ops.append(
-            _dispatch_op(
-                pso_map["ink2_rel_sink_attn_bf16"],
-                (hq, m, 1),
-                (64, 1, 1),
-                [
-                    (0, scratch_aid, scratch_layout["q_bf16"]),
-                    (1, kv_k_aid, 0),
-                    (2, kv_v_aid, 0),
-                    (3, scratch_aid, scratch_layout["rel_bf16"]),
-                    (4, alloc_ids[f"{lp}.rel_proj"], 0),
-                    (5, scratch_aid, scratch_layout["sink_f32"]),
-                    (6, scratch_aid, scratch_layout["gate_bf16"]),
-                    (7, alloc_ids["abi.input_positions"], 0),
-                    (8, scratch_aid, scratch_layout["attn_gated"]),
-                    (9, ca_aid, ca_off),
-                    (10, alloc_ids["abi.page_block_table"], 0),
-                ],
-                barrier_before=2,
+            ops.append(
+                _dispatch_op(
+                    pso_map["ink2_qk_clip_vnorm_kvwrite"],
+                    (hq, m, 1),
+                    (64, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["q_bf16"]),
+                        (1, scratch_aid, scratch_layout["k_conv"]),
+                        (2, scratch_aid, scratch_layout["v_conv"]),
+                        (3, scratch_aid, scratch_layout["rel_bf16"]),
+                        (4, alloc_ids[f"{lp}.q_clip_scale"], 0),
+                        (5, alloc_ids[f"{lp}.rel_clip_scale"], 0),
+                        (6, alloc_ids["abi.input_positions"], 0),
+                        (7, kv_k_aid, 0),
+                        (8, kv_v_aid, 0),
+                        (9, ca_aid, ca_off),
+                        (10, alloc_ids["abi.page_block_table"], 0),
+                    ],
+                    barrier_before=2,
+                )
             )
-        )
+            ops.append(
+                _dispatch_op(
+                    pso_map["ink2_sconv_commit_hist_kv_bf16"],
+                    ((kv_dim + 255) // 256, 2, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["k_raw"]),
+                        (1, scratch_aid, scratch_layout["v_raw"]),
+                        (2, alloc_ids["abi.input_positions"], 0),
+                        (3, alloc_ids["abi.state_slot_ids"], 0),
+                        (4, cont_aid, 0),
+                        (5, fkv_aid, fkv_off),
+                    ],
+                    barrier_before=0,
+                )
+            )
+            # NOTE: tau log_scaling is ALREADY folded into Q and Rel by ink2_qk_clip_vnorm_kvwrite,
+            # so flags = 5 (has_output_gate=1, apply_log_scaling=0, sink_per_token=1) avoids double-tau!
+            # num_pages = 0x7FFF_FFFF keeps bounds guard compatible with DynamicSizing.maximum == 0.
+            rs_aid, rs_off = _p(
+                f"rsnax_{m}_{hq}_{hkv}_{hd}_{cfg.d_rel}_{cfg.rel_extent}_{is_local}_{kv_cap}_{resolved_max_pgs}",
+                grain.pack_flash_prefill_rel_sink_params(
+                    m=m,
+                    num_q_heads=hq,
+                    num_kv_heads=hkv,
+                    head_dim=hd,
+                    d_rel=cfg.d_rel,
+                    rel_extent=cfg.rel_extent,
+                    is_local=1 if is_local else 0,
+                    window_size=cfg.sliding_window_size,
+                    kv_cap=kv_cap,
+                    page_tokens=cfg.page_tokens,
+                    max_pages_per_seq=resolved_max_pgs,
+                    num_pages=0x7FFF_FFFF,
+                    sm_scale=hd**-0.5,
+                    log_alpha=0.0,
+                    log_floor=cfg.log_scaling_n_floor,
+                    flags=5,
+                ),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["flash_prefill_nax_rel_sink_bf16"],
+                    ((m + 31) // 32, hq, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["q_bf16"]),
+                        (1, kv_k_aid, 0),
+                        (2, kv_v_aid, 0),
+                        (3, scratch_aid, scratch_layout["rel_bf16"]),
+                        (4, alloc_ids[f"{lp}.rel_proj"], 0),
+                        (5, scratch_aid, scratch_layout["sink_f32"]),
+                        (6, scratch_aid, scratch_layout["gate_bf16"]),
+                        (7, alloc_ids["abi.input_positions"], 0),
+                        (8, alloc_ids["abi.page_block_table"], 0),
+                        (9, scratch_aid, scratch_layout["attn_gated"]),
+                        (10, rs_aid, rs_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+        else:
+            ops.append(
+                _dispatch_op(
+                    pso_map["ink2_sconv_spec_qk_clip_vnorm_kvwrite" if spec_sconv_mode else "ink2_sconv_qk_clip_vnorm_kvwrite"],
+                    (hq, 1, 1),
+                    (64, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["q_bf16"]),
+                        (1, scratch_aid, scratch_layout["k_raw"]),
+                        (2, scratch_aid, scratch_layout["v_raw"]),
+                        (3, scratch_aid, scratch_layout["rel_bf16"]),
+                        (4, alloc_ids[f"{lp}.q_clip_scale"], 0),
+                        (5, alloc_ids[f"{lp}.rel_clip_scale"], 0),
+                        (6, alloc_ids[f"{lp}.k_sconv_st"], 0),
+                        (7, alloc_ids[f"{lp}.v_sconv_st"], 0),
+                        (8, scratch_aid, scratch_layout["k_dyn_w"]),
+                        (9, scratch_aid, scratch_layout["v_dyn_w"]),
+                        (10, alloc_ids["abi.input_positions"], 0),
+                        (11, alloc_ids["abi.state_slot_ids"], 0),
+                        (12, cont_aid, 0),
+                        (13, scratch_aid if spec_sconv_mode else zero_bf16_aid, scratch_layout["spec_sconv_log"] if spec_sconv_mode else 0),
+                        (14, kv_k_aid, 0),
+                        (15, kv_v_aid, 0),
+                        (16, fkv_aid, fkv_off),
+                        (17, alloc_ids["abi.page_block_table"], 0),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["ink2_rel_sink_attn_bf16"],
+                    (hq, m, 1),
+                    (64, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["q_bf16"]),
+                        (1, kv_k_aid, 0),
+                        (2, kv_v_aid, 0),
+                        (3, scratch_aid, scratch_layout["rel_bf16"]),
+                        (4, alloc_ids[f"{lp}.rel_proj"], 0),
+                        (5, scratch_aid, scratch_layout["sink_f32"]),
+                        (6, scratch_aid, scratch_layout["gate_bf16"]),
+                        (7, alloc_ids["abi.input_positions"], 0),
+                        (8, scratch_aid, scratch_layout["attn_gated"]),
+                        (9, ca_aid, ca_off),
+                        (10, alloc_ids["abi.page_block_table"], 0),
+                    ],
+                    barrier_before=2,
+                )
+            )
         _gemv(f"{lp}.wo_ud", scratch_aid, scratch_layout["attn_gated"], scratch_aid, scratch_layout["attn_raw"], h, q_dim, barrier=2)
 
         # On boundary visits, write attn_sconv DIRECTLY to block_bank[num_blocks + 1] (zero copy!)
@@ -7379,11 +8103,264 @@ def _build_inkling2_forward_ops(
                     (2, scratch_aid, scratch_layout["moe_ids"]),
                     (3, scratch_aid, scratch_layout["moe_weights"]),
                     (4, st_w13_aid, st_w13_off),
+                    (5, alloc_ids["abi.input_positions"], 0),
                 ],
                 barrier_before=2,
             )
         )
-        use_grouped_moe = m >= 2
+        is_nvfp4_layer = expert_mode == "nvfp4" and f"{lp}.w13.p" in alloc_ids
+        is_mxfp8_layer = (not is_nvfp4_layer) and (f"{lp}.w13.fp8" in alloc_ids)
+        use_w2a_grouped_nax = (m >= 32) and (is_nvfp4_layer or is_mxfp8_layer)
+        use_grouped_moe = (m >= 2) and (not use_w2a_grouped_nax)
+        if use_w2a_grouped_nax:
+            avg_tok = (m * top_k) // max(1, e_cnt)
+            if is_mxfp8_layer:
+                tile_m = 64
+                bits_w = 8
+                sc13 = k_pad_w13 // 32
+                sc2 = k_pad_w2 // 32
+                ep_w13 = "moe_mxfp8_w8a16_grouped_nax_w13_swiglu_bf16"
+                ep_w2 = "moe_mxfp8_w8a16_grouped_nax_bf16"
+            else:
+                tile_m = 16 if avg_tok <= 8 else (32 if avg_tok <= 24 else 64)
+                bits_w = 4
+                sc13 = k_pad_w13 // 16
+                sc2 = k_pad_w2 // 16
+                if tile_m <= 16:
+                    ep_w13 = "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm16_bf16"
+                    ep_w2 = "moe_nvfp4_w4a16_grouped_nax_tm16_bf16"
+                elif tile_m <= 32:
+                    ep_w13 = "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm32_bf16"
+                    ep_w2 = "moe_nvfp4_w4a16_grouped_nax_tm32_bf16"
+                else:
+                    ep_w13 = "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_bf16"
+                    ep_w2 = "moe_nvfp4_w4a16_grouped_nax_bf16"
+            max_tiles = ((m * top_k + tile_m - 1) // tile_m) + e_cnt
+            psort_aid, psort_off = _p(
+                f"mg_sort_{m}_{i_dim}_{h}_{e_cnt}_{top_k}_{tile_m}_{k_pad_w13}_{bits_w}",
+                grain.pack_moe_grouped_nax_params(
+                    m=m,
+                    n=2 * i_dim,
+                    k=h,
+                    num_experts=e_cnt,
+                    top_k=top_k,
+                    tile_m=tile_m,
+                    max_tiles=max_tiles,
+                    a_stride=h,
+                    b_stride=k_pad_w13,
+                    b_scale_stride=sc13,
+                    c_stride=i_dim,
+                    a_indexed_by_token=1,
+                    s2_per_half=0,
+                    act_mode=2,
+                    gate_softcap=cfg.mlp_gate_softcap,
+                    up_softcap=cfg.mlp_up_softcap,
+                    bits=bits_w,
+                ),
+            )
+            pw13_aid, pw13_off = _p(
+                f"mg_w13_{m}_{i_dim}_{h}_{e_cnt}_{top_k}_{tile_m}_{k_pad_w13}_{bits_w}",
+                grain.pack_moe_grouped_nax_params(
+                    m=m,
+                    n=2 * i_dim,
+                    k=h,
+                    num_experts=e_cnt,
+                    top_k=top_k,
+                    tile_m=tile_m,
+                    max_tiles=max_tiles,
+                    a_stride=h,
+                    b_stride=k_pad_w13,
+                    b_scale_stride=sc13,
+                    c_stride=i_dim,
+                    a_indexed_by_token=3,  # write-sorted contiguous Mid (zero gather for w2!)
+                    s2_per_half=0,
+                    act_mode=2,  # Inkling-2 SiTU with gate/up softcaps!
+                    gate_softcap=cfg.mlp_gate_softcap,
+                    up_softcap=cfg.mlp_up_softcap,
+                    bits=bits_w,
+                ),
+            )
+            pw2_aid, pw2_off = _p(
+                f"mg_w2_{m}_{h}_{i_dim}_{e_cnt}_{top_k}_{tile_m}_{k_pad_w2}_{bits_w}",
+                grain.pack_moe_grouped_nax_params(
+                    m=m,
+                    n=h,
+                    k=i_dim,
+                    num_experts=e_cnt,
+                    top_k=top_k,
+                    tile_m=tile_m,
+                    max_tiles=max_tiles,
+                    a_stride=i_dim,
+                    b_stride=k_pad_w2,
+                    b_scale_stride=sc2,
+                    c_stride=h,
+                    a_indexed_by_token=2,  # read presorted Mid -> scatter C_out[slot]
+                    s2_per_half=0,
+                    act_mode=0,
+                    gate_softcap=0.0,
+                    up_softcap=0.0,
+                    bits=bits_w,
+                ),
+            )
+            pred_aid, pred_off = _p(
+                f"mg_red_{m}_{h}_{i_dim}_{e_cnt}_{top_k}_{tile_m}_{k_pad_w2}_{bits_w}",
+                grain.pack_moe_grouped_nax_params(
+                    m=m,
+                    n=h,
+                    k=i_dim,
+                    num_experts=e_cnt,
+                    top_k=top_k,
+                    tile_m=tile_m,
+                    max_tiles=max_tiles,
+                    a_stride=h,
+                    b_stride=k_pad_w2,
+                    b_scale_stride=sc2,
+                    c_stride=h,
+                    a_indexed_by_token=0,
+                    s2_per_half=0,
+                    act_mode=0,  # weighted by topk_weights[slot]
+                    gate_softcap=0.0,
+                    up_softcap=0.0,
+                    bits=bits_w,
+                ),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["moe_sort_tokens_by_expert"],
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["moe_ids"]),
+                        (1, scratch_aid, scratch_layout["moe_sort_counts"]),
+                        (2, scratch_aid, scratch_layout["moe_sort_offsets"]),
+                        (3, scratch_aid, scratch_layout["moe_sorted_slots"]),
+                        (4, scratch_aid, scratch_layout["moe_tile_eid"]),
+                        (5, scratch_aid, scratch_layout["moe_tile_start"]),
+                        (6, scratch_aid, scratch_layout["moe_tile_cnt"]),
+                        (7, scratch_aid, scratch_layout["moe_num_active_tiles"]),
+                        (8, psort_aid, psort_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["moe_gather_sorted_a_bf16"],
+                    ((h + 1023) // 1024, m * top_k, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["mlp_in"]),
+                        (1, scratch_aid, scratch_layout["moe_sorted_slots"]),
+                        (2, scratch_aid, scratch_layout["moe_sort_offsets"]),
+                        (3, scratch_aid, scratch_layout["moe_a_sorted"]),
+                        (4, psort_aid, psort_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            if is_mxfp8_layer:
+                ops.append(
+                    _dispatch_op(
+                        pso_map[ep_w13],
+                        ((2 * i_dim + 63) // 64, max_tiles, 1),
+                        (128, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["moe_a_sorted"]),
+                            (1, alloc_ids[f"{lp}.w13.fp8"], 0),
+                            (2, alloc_ids[f"{lp}.w13.ue8m0"], 0),
+                            (3, scratch_aid, scratch_layout["moe_sorted_slots"]),
+                            (4, scratch_aid, scratch_layout["moe_sort_offsets"]),
+                            (5, scratch_aid, scratch_layout["moe_tile_eid"]),
+                            (6, scratch_aid, scratch_layout["moe_tile_start"]),
+                            (7, scratch_aid, scratch_layout["moe_tile_cnt"]),
+                            (8, scratch_aid, scratch_layout["moe_num_active_tiles"]),
+                            (9, scratch_aid, scratch_layout["moe_act"]),
+                            (10, pw13_aid, pw13_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map[ep_w2],
+                        ((h + 63) // 64, max_tiles, 1),
+                        (128, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["moe_act"]),
+                            (1, alloc_ids[f"{lp}.w2.fp8"], 0),
+                            (2, alloc_ids[f"{lp}.w2.ue8m0"], 0),
+                            (3, scratch_aid, scratch_layout["moe_sorted_slots"]),
+                            (4, scratch_aid, scratch_layout["moe_sort_offsets"]),
+                            (5, scratch_aid, scratch_layout["moe_tile_eid"]),
+                            (6, scratch_aid, scratch_layout["moe_tile_start"]),
+                            (7, scratch_aid, scratch_layout["moe_tile_cnt"]),
+                            (8, scratch_aid, scratch_layout["moe_num_active_tiles"]),
+                            (9, scratch_aid, scratch_layout["moe_w2_out"]),
+                            (10, pw2_aid, pw2_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
+            else:
+                ops.append(
+                    _dispatch_op(
+                        pso_map[ep_w13],
+                        ((2 * i_dim + 63) // 64, max_tiles, 1),
+                        (128, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["moe_a_sorted"]),
+                            (1, alloc_ids[f"{lp}.w13.p"], 0),
+                            (2, alloc_ids[f"{lp}.w13.s"], 0),
+                            (3, alloc_ids[f"{lp}.w13.o"], 0),
+                            (4, scratch_aid, scratch_layout["moe_sorted_slots"]),
+                            (5, scratch_aid, scratch_layout["moe_sort_offsets"]),
+                            (6, scratch_aid, scratch_layout["moe_tile_eid"]),
+                            (7, scratch_aid, scratch_layout["moe_tile_start"]),
+                            (8, scratch_aid, scratch_layout["moe_tile_cnt"]),
+                            (9, scratch_aid, scratch_layout["moe_num_active_tiles"]),
+                            (10, scratch_aid, scratch_layout["moe_act"]),
+                            (11, pw13_aid, pw13_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map[ep_w2],
+                        ((h + 63) // 64, max_tiles, 1),
+                        (128, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["moe_act"]),
+                            (1, alloc_ids[f"{lp}.w2.p"], 0),
+                            (2, alloc_ids[f"{lp}.w2.s"], 0),
+                            (3, alloc_ids[f"{lp}.w2.o"], 0),
+                            (4, scratch_aid, scratch_layout["moe_sorted_slots"]),
+                            (5, scratch_aid, scratch_layout["moe_sort_offsets"]),
+                            (6, scratch_aid, scratch_layout["moe_tile_eid"]),
+                            (7, scratch_aid, scratch_layout["moe_tile_start"]),
+                            (8, scratch_aid, scratch_layout["moe_tile_cnt"]),
+                            (9, scratch_aid, scratch_layout["moe_num_active_tiles"]),
+                            (10, scratch_aid, scratch_layout["moe_w2_out"]),
+                            (11, pw2_aid, pw2_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
+            ops.append(
+                _dispatch_op(
+                    pso_map["moe_weighted_scatter_reduce_bf16"],
+                    ((h + 255) // 256, m, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["moe_w2_out"]),
+                        (1, scratch_aid, scratch_layout["moe_ids"]),
+                        (2, scratch_aid, scratch_layout["moe_weights"]),
+                        (3, scratch_aid, scratch_layout["mlp_raw"]),
+                        (4, pred_aid, pred_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
         if use_grouped_moe:
             ops.append(
                 _dispatch_op(
@@ -7401,7 +8378,9 @@ def _build_inkling2_forward_ops(
                     barrier_before=2,
                 )
             )
-        if expert_mode == "nvfp4" and f"{lp}.w13.p" in alloc_ids:
+        if use_w2a_grouped_nax:
+            pass
+        elif expert_mode == "nvfp4" and f"{lp}.w13.p" in alloc_ids:
             if use_grouped_moe:
                 ops.append(
                     _dispatch_op(
@@ -9510,6 +10489,7 @@ def export_inkling2_mini_ingot(
     kv_cap: int | None = None,
     num_state_rows: int = 16,
     max_scratch_tokens: int | None = None,
+    prefill_buckets: tuple[int, ...] | None = None,
     context_limit: int | None = None,
 ) -> ExportedInkling2MiniBundle:
     """Export a GPU-executable, Ed25519-signed 16 KiB ``ingot`` for Rung 3 ``Inkling-2-Mini``."""
@@ -9569,7 +10549,19 @@ def export_inkling2_mini_ingot(
     else:
         local_kv_cap = max(cfg.sliding_window_size + RUNG3_VERIFY_WIDTH, 128)
         resolved_kv_cap = local_kv_cap
-    resolved_max_scratch = (128 if real_ckpt is not None else 16) if max_scratch_tokens is None else int(max_scratch_tokens)
+    resolved_max_scratch = (2048 if real_ckpt is not None else 16) if max_scratch_tokens is None else int(max_scratch_tokens)
+    if prefill_buckets is not None:
+        resolved_prefill_buckets = tuple(sorted({int(b) for b in prefill_buckets if int(b) > 0}))
+        if not resolved_prefill_buckets:
+            raise ValueError("prefill_buckets must contain at least one positive integer")
+        resolved_max_scratch = max(resolved_max_scratch, max(resolved_prefill_buckets))
+    elif resolved_max_scratch >= 32:
+        ladder = [b for b in (32, 128, 512, 2048) if b <= resolved_max_scratch]
+        if resolved_max_scratch not in ladder:
+            ladder.append(resolved_max_scratch)
+        resolved_prefill_buckets = tuple(ladder)
+    else:
+        resolved_prefill_buckets = (resolved_max_scratch,)
 
     ref_model = reference_model
     model_weights = weights
@@ -9751,16 +10743,26 @@ def export_inkling2_mini_ingot(
                     .cpu()
                     .numpy()
                 )
-                p13, s13, o13 = _pack_nvfp4_experts_3d(w13_cat)
-                p2, s2, o2 = _pack_nvfp4_experts_3d(lw.w2_down.detach().cpu().numpy())
-                _add_persistent(f"{lp}.w13.p", p13.tobytes())
-                _add_persistent(f"{lp}.w13.s", s13.tobytes())
-                _add_persistent(f"{lp}.w13.o", o13.tobytes())
-                _add_persistent(f"{lp}.w2.p", p2.tobytes())
-                _add_persistent(f"{lp}.w2.s", s2.tobytes())
-                _add_persistent(f"{lp}.w2.o", o2.tobytes())
-                expert_meta[lp] = (p13.shape[2] * 2, p2.shape[2] * 2)
-                total_weight_bytes += p13.nbytes + s13.nbytes + o13.nbytes + p2.nbytes + s2.nbytes + o2.nbytes
+                if l_idx in cfg.mxfp8_expert_layers:
+                    p13, s13, k13_pad = _pack_mxfp8_experts_3d(w13_cat)
+                    p2, s2, k2_pad = _pack_mxfp8_experts_3d(lw.w2_down.detach().cpu().numpy())
+                    _add_persistent(f"{lp}.w13.fp8", p13.tobytes())
+                    _add_persistent(f"{lp}.w13.ue8m0", s13.tobytes())
+                    _add_persistent(f"{lp}.w2.fp8", p2.tobytes())
+                    _add_persistent(f"{lp}.w2.ue8m0", s2.tobytes())
+                    expert_meta[lp] = (k13_pad, k2_pad)
+                    total_weight_bytes += p13.nbytes + s13.nbytes + p2.nbytes + s2.nbytes
+                else:
+                    p13, s13, o13 = _pack_nvfp4_experts_3d(w13_cat)
+                    p2, s2, o2 = _pack_nvfp4_experts_3d(lw.w2_down.detach().cpu().numpy())
+                    _add_persistent(f"{lp}.w13.p", p13.tobytes())
+                    _add_persistent(f"{lp}.w13.s", s13.tobytes())
+                    _add_persistent(f"{lp}.w13.o", o13.tobytes())
+                    _add_persistent(f"{lp}.w2.p", p2.tobytes())
+                    _add_persistent(f"{lp}.w2.s", s2.tobytes())
+                    _add_persistent(f"{lp}.w2.o", o2.tobytes())
+                    expert_meta[lp] = (p13.shape[2] * 2, p2.shape[2] * 2)
+                    total_weight_bytes += p13.nbytes + s13.nbytes + o13.nbytes + p2.nbytes + s2.nbytes + o2.nbytes
             else:
                 for dst_n, t in (("w13_gate", lw.w13_gate), ("w13_up", lw.w13_up), ("w2_down", lw.w2_down)):
                     raw = f32_to_bf16_u16(t.detach().cpu().numpy()).tobytes()
@@ -9822,7 +10824,10 @@ def export_inkling2_mini_ingot(
     _add_retained("abi.sampled_tokens", lane_cap * 4)
     _add_retained("abi.sample_errors", lane_cap * 4)
     _add_retained("abi.penalty_hist", lane_cap * cfg.vocab_size * 4)
-    _add_retained("abi.logits_out", max_m_cap * cfg.vocab_size * 4)
+    prefill_cap = min(resolved_max_scratch, max_m_cap)
+    direct_prefill_m = min(prefill_cap, 32) if real_ckpt is not None else prefill_cap
+    logits_rows = max(direct_prefill_m, RUNG3_VERIFY_WIDTH, lane_cap)
+    _add_retained("abi.logits_out", logits_rows * cfg.vocab_size * 4)
     _add_retained("abi.spec_prefix_limit", lane_cap * 4)
 
     # Zero-copy 10-entry rotated ring verify (#120) buffers + persistent speculative target taps
@@ -9844,7 +10849,7 @@ def export_inkling2_mini_ingot(
     _add_retained("ring.valid", num_state_rows * cfg.ring_entries * 4)
 
     scratch_layout, scratch_bytes = _compute_inkling2_scratch_layout(
-        cfg, max_m=max_m_cap, speculative_method=spec_mode
+        cfg, max_m=max_m_cap, speculative_method=spec_mode, expert_mode=expert_mode
     )
     scratch_aid = next_id
     next_id += 1
@@ -9967,21 +10972,10 @@ def export_inkling2_mini_ingot(
             )
         return inputs
 
-    prefill_cap = min(resolved_max_scratch, max_m_cap)
     tap_ids: tuple[int, ...] = (
         cfg.dflash2_config.target_layer_ids
         if spec_mode == "dflash2"
         else (cfg.mtp_config.target_layer_ids if spec_mode == "mtp" else ())
-    )
-    fsp_prefill_off = param_arena.add(
-        f"fsp_pre_{prefill_cap}",
-        _pack_ink2_forge_step_params(
-            b=1, c=lane_cap, t=t_cap, vocab_size=cfg.vocab_size, valid_vocab_size=cfg.unpadded_vocab_size,
-            page_tokens=cfg.page_tokens, max_pages_per_seq=max_pages_per_seq, token_cap=prefill_cap,
-            max_generated=64, eos_token_id=cfg.eos_token_id, draft_tokens=0, ring_entries=cfg.ring_entries,
-            temperature=INKLING2_MINI_DEFAULT_SAMPLING.temperature, top_p=INKLING2_MINI_DEFAULT_SAMPLING.top_p,
-            top_k=min(INKLING2_MINI_DEFAULT_SAMPLING.top_k, cfg.unpadded_vocab_size),
-        ),
     )
     fsp_decode_off = param_arena.add(
         "fsp_dec_b1",
@@ -10078,12 +11072,25 @@ def export_inkling2_mini_ingot(
             )
         )
 
-    # 1. Encoder-only Prefill
-    prefill_only_ops: list[dict[str, Any]] = [
-        _dispatch_op(
+    # 1 & 2. Multi-bucket Encoder-only Prefill & TerminalPrefill (e.g. 32 / 128 / 512 / 2048)
+    programs_serialized: list[dict[str, Any]] = []
+    graphs_contract: list[dict[str, Any]] = []
+
+    for bucket_m in resolved_prefill_buckets:
+        fsp_b_off = param_arena.add(
+            f"fsp_pre_{bucket_m}",
+            _pack_ink2_forge_step_params(
+                b=1, c=lane_cap, t=t_cap, vocab_size=cfg.vocab_size, valid_vocab_size=cfg.unpadded_vocab_size,
+                page_tokens=cfg.page_tokens, max_pages_per_seq=max_pages_per_seq, token_cap=bucket_m,
+                max_generated=64, eos_token_id=cfg.eos_token_id, draft_tokens=0, ring_entries=cfg.ring_entries,
+                temperature=INKLING2_MINI_DEFAULT_SAMPLING.temperature, top_p=INKLING2_MINI_DEFAULT_SAMPLING.top_p,
+                top_k=min(INKLING2_MINI_DEFAULT_SAMPLING.top_k, cfg.unpadded_vocab_size),
+            ),
+        )
+        prep_b_op = _dispatch_op(
             pso_map["ink2_prepare_prefill_step"],
-            ((prefill_cap + 255) // 256, 1, 1),
-            (min(prefill_cap, 256), 1, 1),
+            ((bucket_m + 255) // 256, 1, 1),
+            (min(bucket_m, 256), 1, 1),
             [
                 (0, alloc_ids["abi.request_slots"], 0),
                 (1, alloc_ids["abi.request_gens"], 0),
@@ -10100,80 +11107,106 @@ def export_inkling2_mini_ingot(
                 (12, alloc_ids["abi.sampling_cfgs"], 0),
                 (13, alloc_ids["abi.completion_inputs"], 0),
                 (14, alloc_ids["abi.rng_counters"], 0),
-                (15, param_aid, fsp_prefill_off),
+                (15, param_aid, fsp_b_off),
             ],
             barrier_before=0,
         )
-    ]
-    prefill_only_ops.extend(
-        _build_inkling2_forward_ops(
-            cfg=cfg, m=prefill_cap, alloc_ids=alloc_ids, param_arena=param_arena, pso_map=pso_map,
-            scratch_layout=scratch_layout, cont_row_bytes=cont_spec.row_bytes, num_state_rows=num_state_rows,
-            kv_cap=local_kv_cap, max_pages_per_seq=max_pages_per_seq, expert_mode=expert_mode,
-            expert_meta=expert_meta, include_lm_head=False, first_op_barrier=2,
-            tap_layer_ids=tap_ids, tap_capture_mode="all_rows_and_last" if tap_ids else "none",
-        )
-    )
-    if spec_mode in ("mtp", "dflash2"):
-        prefill_only_ops.extend(
-            _build_inkling2_draft_ctx_write_ops(
-                spec_mode=spec_mode,
-                m=prefill_cap,
-                cfg=cfg,
-                alloc_ids=alloc_ids,
-                param_arena=param_arena,
-                pso_map=pso_map,
-                scratch_layout=scratch_layout,
-                draft_kv_caps=draft_kv_caps,
-                use_accepted_count=False,
+        prefill_b_ops: list[dict[str, Any]] = [prep_b_op]
+        prefill_b_ops.extend(
+            _build_inkling2_forward_ops(
+                cfg=cfg, m=bucket_m, alloc_ids=alloc_ids, param_arena=param_arena, pso_map=pso_map,
+                scratch_layout=scratch_layout, cont_row_bytes=cont_spec.row_bytes, num_state_rows=num_state_rows,
+                kv_cap=local_kv_cap, max_pages_per_seq=max_pages_per_seq, expert_mode=expert_mode,
+                expert_meta=expert_meta, include_lm_head=False, first_op_barrier=2,
+                tap_layer_ids=tap_ids, tap_capture_mode="all_rows_and_last" if tap_ids else "none",
             )
         )
-    prefill_only_ops.append(
-        _dispatch_op(
-            pso_map["ink2_finalize_prefill_only"],
-            (1, 1, 1),
-            (lane_cap, 1, 1),
-            [
-                (0, alloc_ids["abi.request_slots"], 0),
-                (1, alloc_ids["abi.request_gens"], 0),
-                (2, alloc_ids["abi.query_lengths"], 0),
-                (3, alloc_ids["abi.consumed_tokens"], 0),
-                (4, alloc_ids["executor.frame_index"], 0),
-                (5, alloc_ids["executor.submission_sequence"], 0),
-                (6, alloc_ids["executor.completion_records"], 0),
-                (7, param_aid, fsp_prefill_off),
-            ],
-            barrier_before=2,
+        if spec_mode in ("mtp", "dflash2"):
+            prefill_b_ops.extend(
+                _build_inkling2_draft_ctx_write_ops(
+                    spec_mode=spec_mode,
+                    m=bucket_m,
+                    cfg=cfg,
+                    alloc_ids=alloc_ids,
+                    param_arena=param_arena,
+                    pso_map=pso_map,
+                    scratch_layout=scratch_layout,
+                    draft_kv_caps=draft_kv_caps,
+                    use_accepted_count=False,
+                )
+            )
+        prefill_b_ops.append(
+            _dispatch_op(
+                pso_map["ink2_finalize_prefill_only"],
+                (1, 1, 1),
+                (lane_cap, 1, 1),
+                [
+                    (0, alloc_ids["abi.request_slots"], 0),
+                    (1, alloc_ids["abi.request_gens"], 0),
+                    (2, alloc_ids["abi.query_lengths"], 0),
+                    (3, alloc_ids["abi.consumed_tokens"], 0),
+                    (4, alloc_ids["executor.frame_index"], 0),
+                    (5, alloc_ids["executor.submission_sequence"], 0),
+                    (6, alloc_ids["executor.completion_records"], 0),
+                    (7, param_aid, fsp_b_off),
+                ],
+                barrier_before=2,
+            )
         )
-    )
 
-    # 2. TerminalPrefill
-    term_prefill_ops: list[dict[str, Any]] = [prefill_only_ops[0]]
-    term_prefill_ops.extend(
-        _build_inkling2_forward_ops(
-            cfg=cfg, m=prefill_cap, alloc_ids=alloc_ids, param_arena=param_arena, pso_map=pso_map,
-            scratch_layout=scratch_layout, cont_row_bytes=cont_spec.row_bytes, num_state_rows=num_state_rows,
-            kv_cap=local_kv_cap, max_pages_per_seq=max_pages_per_seq, expert_mode=expert_mode,
-            expert_meta=expert_meta, include_lm_head=True,
-            terminal_gather_last_row=True, first_op_barrier=2,
-            tap_layer_ids=tap_ids, tap_capture_mode="all_rows_and_last" if tap_ids else "none",
-        )
-    )
-    if spec_mode in ("mtp", "dflash2"):
-        term_prefill_ops.extend(
-            _build_inkling2_draft_ctx_write_ops(
-                spec_mode=spec_mode,
-                m=prefill_cap,
-                cfg=cfg,
-                alloc_ids=alloc_ids,
-                param_arena=param_arena,
-                pso_map=pso_map,
-                scratch_layout=scratch_layout,
-                draft_kv_caps=draft_kv_caps,
-                use_accepted_count=False,
+        term_b_ops: list[dict[str, Any]] = [prep_b_op]
+        term_b_ops.extend(
+            _build_inkling2_forward_ops(
+                cfg=cfg, m=bucket_m, alloc_ids=alloc_ids, param_arena=param_arena, pso_map=pso_map,
+                scratch_layout=scratch_layout, cont_row_bytes=cont_spec.row_bytes, num_state_rows=num_state_rows,
+                kv_cap=local_kv_cap, max_pages_per_seq=max_pages_per_seq, expert_mode=expert_mode,
+                expert_meta=expert_meta, include_lm_head=True,
+                terminal_gather_last_row=True, first_op_barrier=2,
+                tap_layer_ids=tap_ids, tap_capture_mode="all_rows_and_last" if tap_ids else "none",
             )
         )
-    _emit_sample_and_finalize(term_prefill_ops, fsp_prefill_off)
+        if spec_mode in ("mtp", "dflash2"):
+            term_b_ops.extend(
+                _build_inkling2_draft_ctx_write_ops(
+                    spec_mode=spec_mode,
+                    m=bucket_m,
+                    cfg=cfg,
+                    alloc_ids=alloc_ids,
+                    param_arena=param_arena,
+                    pso_map=pso_map,
+                    scratch_layout=scratch_layout,
+                    draft_kv_caps=draft_kv_caps,
+                    use_accepted_count=False,
+                )
+            )
+        _emit_sample_and_finalize(term_b_ops, fsp_b_off)
+
+        programs_serialized.append({"name": f"prefill_{bucket_m}", "ops": prefill_b_ops})
+        programs_serialized.append({"name": f"terminal_prefill_{bucket_m}", "ops": term_b_ops})
+        graphs_contract.append(
+            {
+                "name": f"prefill_{bucket_m}",
+                "kind": "prefill",
+                "batch_capacity": 1,
+                "token_capacity": bucket_m,
+                "prefill_capacity": bucket_m,
+                "packed_token_capacity": bucket_m,
+                "state_rows_per_request": 1,
+                "inputs": _live_inputs(is_prefill=True),
+            }
+        )
+        graphs_contract.append(
+            {
+                "name": f"terminal_prefill_{bucket_m}",
+                "kind": "terminal_prefill",
+                "batch_capacity": 1,
+                "token_capacity": bucket_m,
+                "prefill_capacity": bucket_m,
+                "packed_token_capacity": bucket_m,
+                "state_rows_per_request": 1,
+                "inputs": _live_inputs(is_prefill=True),
+            }
+        )
 
     # 3. Decode (b=1)
     decode_b1_ops: list[dict[str, Any]] = [
@@ -10227,7 +11260,7 @@ def export_inkling2_mini_ingot(
 
     # Direct replay programs for parity testing (`direct_prefill` & `direct_decode`)
     direct_prefill_ops = _build_inkling2_forward_ops(
-        cfg=cfg, m=prefill_cap, alloc_ids=alloc_ids, param_arena=param_arena, pso_map=pso_map,
+        cfg=cfg, m=direct_prefill_m, alloc_ids=alloc_ids, param_arena=param_arena, pso_map=pso_map,
         scratch_layout=scratch_layout, cont_row_bytes=cont_spec.row_bytes, num_state_rows=num_state_rows,
         kv_cap=local_kv_cap, max_pages_per_seq=max_pages_per_seq, expert_mode=expert_mode,
         expert_meta=expert_meta, include_lm_head=True, first_op_barrier=0,
@@ -10239,35 +11272,14 @@ def export_inkling2_mini_ingot(
         expert_meta=expert_meta, include_lm_head=True, first_op_barrier=0,
     )
 
-    programs_serialized: list[dict[str, Any]] = [
-        {"name": f"prefill_{prefill_cap}", "ops": prefill_only_ops},
-        {"name": f"terminal_prefill_{prefill_cap}", "ops": term_prefill_ops},
-        {"name": "decode_b1", "ops": decode_b1_ops},
-        {"name": "direct_prefill", "ops": direct_prefill_ops},
-        {"name": "direct_decode", "ops": direct_decode_ops},
-    ]
-
-    graphs_contract: list[dict[str, Any]] = [
-        {
-            "name": f"prefill_{prefill_cap}",
-            "kind": "prefill",
-            "batch_capacity": 1,
-            "token_capacity": prefill_cap,
-            "prefill_capacity": prefill_cap,
-            "packed_token_capacity": prefill_cap,
-            "state_rows_per_request": 1,
-            "inputs": _live_inputs(is_prefill=True),
-        },
-        {
-            "name": f"terminal_prefill_{prefill_cap}",
-            "kind": "terminal_prefill",
-            "batch_capacity": 1,
-            "token_capacity": prefill_cap,
-            "prefill_capacity": prefill_cap,
-            "packed_token_capacity": prefill_cap,
-            "state_rows_per_request": 1,
-            "inputs": _live_inputs(is_prefill=True),
-        },
+    programs_serialized.extend(
+        [
+            {"name": "decode_b1", "ops": decode_b1_ops},
+            {"name": "direct_prefill", "ops": direct_prefill_ops},
+            {"name": "direct_decode", "ops": direct_decode_ops},
+        ]
+    )
+    graphs_contract.append(
         {
             "name": "decode_b1",
             "kind": "decode",
@@ -10277,8 +11289,8 @@ def export_inkling2_mini_ingot(
             "packed_token_capacity": 1,
             "state_rows_per_request": 1,
             "inputs": _live_inputs(is_prefill=False),
-        },
-    ]
+        }
+    )
 
     # 4. Speculative (PROGRAM_KIND_SPECULATIVE = 8, draft_tokens = 7, verify_tokens = 8, ring_entries = 10)
     if spec_mode in ("mtp", "dflash2"):
@@ -10462,15 +11474,15 @@ def export_inkling2_mini_ingot(
             "frontend": {
                 "tools": {"kind": 8, "wrapping_newlines": 1, "tag_separator": "\n"},
                 "reasoning": {
-                    "kind": 1,
-                    "open": "<think>",
-                    "close": "</think>",
+                    "kind": 6,
+                    "open": "<|content_thinking|>",
+                    "close": "<|end_message|>",
                     "wrapping_newlines": 0,
                     "terminal_markers": [],
                 },
                 "position_dimensions": 1,
-                "assistant_marker": "assistant",
-                "message_end_markers": ["<|im_end|>"],
+                "assistant_marker": "<|message_model|>",
+                "message_end_markers": ["<|end_message|>"],
             },
             "cache_geometry": {
                 "page_tokens": cfg.page_tokens,
@@ -10488,7 +11500,7 @@ def export_inkling2_mini_ingot(
             },
             "max_active": max_active,
             "max_sequence_tokens": cfg.context_limit,
-            "prefill_chunk_size": RUNG3_PREFILL_CHUNK_SIZE,
+            "prefill_chunk_size": max(resolved_prefill_buckets),
             "page_tokens": cfg.page_tokens,
             "completion_token_capacity": t_cap,
             "speculative": {
@@ -10576,7 +11588,8 @@ def export_inkling2_mini_ingot(
             "program_kind_speculative": PROGRAM_KIND_SPECULATIVE,
             "draft_tokens": RUNG3_MAX_DRAFT_TOKENS if spec_mode != "none" else 0,
             "ring_entries": cfg.ring_entries,
-            "prefill_cap": prefill_cap,
+            "prefill_cap": direct_prefill_m,
+            "prefill_buckets": list(resolved_prefill_buckets),
             "scratch_bytes": scratch_bytes,
             "max_pages_per_seq": max_pages_per_seq,
             "local_kv_cap": local_kv_cap,

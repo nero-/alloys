@@ -4590,16 +4590,28 @@ def test_qwen4_nvfp4_ple_uma_streaming_and_program_wiring(tmp_path: Path) -> Non
     ver = dict(crucible.verify_ingot(str(bundle_uma.ingot_path), bundle_uma.public_key_hex))
     assert ver.get("verified", True) is True
 
-    # Confirm EVERY serialized program (prefill, terminal_prefill, decode_b1, speculative_mtp) dispatches NVFP4 PLE!
+    # Confirm EVERY serialized program (prefill_{32,128,512,2048}, terminal_prefill_{32,128,512,2048},
+    # decode_b1, speculative_mtp) dispatches NVFP4 PLE (parallel gather for M >= 32, sequential for decode/spec)!
+    assert bundle_uma.extra_metadata["prefill_buckets"] == [32, 128, 512, 2048]
     idx_to_label = {idx: spec["archive_label"] for idx, spec in enumerate(bundle_uma.pipelines)}
     progs = {p["name"]: p["ops"] for p in bundle_uma.program_bundle["programs"]}
+    for bcap in (32, 128, 512, 2048):
+        assert f"prefill_{bcap}" in progs
+        assert f"terminal_prefill_{bcap}" in progs
     expected_prefixes = ("prefill_", "terminal_prefill_", "decode_b1", "speculative_mtp_")
     for pref in expected_prefixes:
         matched = [name for name in progs if name.startswith(pref)]
         assert matched, f"Missing program matching {pref!r} in {list(progs)}"
         for name in matched:
             labels = {idx_to_label[int(op["pipeline_idx"])] for op in progs[name]}
-            assert "qwen4_ple_ngram_gather_nvfp4" in labels, f"{name} missing qwen4_ple_ngram_gather_nvfp4"
+            if name.startswith(("prefill_", "terminal_prefill_")):
+                assert "qwen4_ple_ngram_gather_nvfp4_prefill" in labels, f"{name} missing parallel NVFP4 PLE gather"
+                assert "qwen4_ple_hist_update_i64" in labels, f"{name} missing PLE hist update"
+                assert "gdn_prefill_chunk_wy_nax_fp32" in labels, f"{name} missing Chunked WY NAX GDN"
+                assert "flash_prefill_nax_4o6_d256_qsa" in labels, f"{name} missing NAX QSA 4o6kv flash"
+                assert "moe_sort_tokens_by_expert" in labels, f"{name} missing grouped NAX MoE sort"
+            else:
+                assert "qwen4_ple_ngram_gather_nvfp4" in labels, f"{name} missing qwen4_ple_ngram_gather_nvfp4"
             assert "qwen4_ple_gate_bf16" in labels, f"{name} missing qwen4_ple_gate_bf16"
             assert "qwen4_ple_conv1d_d3_add_bf16" in labels, f"{name} missing qwen4_ple_conv1d_d3_add_bf16"
 
@@ -4850,5 +4862,1375 @@ def test_qwen4_1m_context_uncapped_kv_pages_and_gpu_exec(tmp_path: Path) -> None
     )
     assert np.all(np.isfinite(lg_1m_dec))
     assert runner.verify_null_row_zero()
+
+
+def test_qwen4_w2b_real_layer0_gdn_hc_moe_prefill_parity_and_speed(tmp_path: Path) -> None:
+    """Wave 2B real QAD Layer 0 (GDN + 4-stream HC + 256E NVFP4 MoE + MXFP8 shared) parity & speedup.
+
+    Verifies:
+    - M = 128 vs exact FP64 reference (cos > 0.999 on output streams, cos > 0.9999 on FP32 GDN S_t)
+    - M = 512 vs prior M3.5 GPU reference (cos > 0.999 on output streams, cos > 0.9999 on FP32 GDN S_t)
+    - Chunked 64 + 64 vs monolithic 128 parity (proving prefix-cached extend matches fresh prefill!)
+    - Padded q_len = 37 inside M = 128 bucket (exact rows 0..36 + S_t + conv tail + null-row-0 immutability!)
+    - Per-layer GPU speedup benchmark at M = 128, 512, and 2048.
+    """
+    import math
+
+    import grain
+    import superalloy_crucible as crucible
+    from safetensors import safe_open
+
+    from alloys.recipes._types import align_up
+    from alloys.recipes.qwen4_moe.exporter import (
+        QWEN4_GLUE_MSL,
+        _ParamArena,
+        _bundle_op_to_replay_op,
+        _dispatch_op,
+        _pack_qwen4_gemm_params,
+        _pack_qwen4_hc_dynamic_params,
+        _pack_qwen4_moe_fused_params,
+        _pack_qwen4_multi4_params,
+        _pack_qwen4_real_gdn_params,
+        _pack_qwen4_swiglu_params,
+        _pad_nvfp4_rows_u8,
+        _preprocess_msl_source,
+        f32_to_bf16_u16,
+    )
+
+    qad_dir = Path("/Users/jg/.cache/superalloy/models/Qwen4-35B-A3B-LIL-QAD")
+    assert qad_dir.is_dir(), f"Real Qwen4-35B-A3B-LIL-QAD checkpoint missing at {qad_dir}"
+    wmap = json.loads((qad_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
+
+    cms: dict[str, Any] = {}
+    handles: dict[str, Any] = {}
+
+    def _pt(key: str) -> torch.Tensor:
+        sh = wmap[key]
+        if sh not in handles:
+            cm = safe_open(qad_dir / sh, framework="pt", device="cpu")
+            cms[sh] = cm
+            handles[sh] = cm.__enter__()
+        return handles[sh].get_tensor(key)
+
+    def _u8(key: str) -> np.ndarray:
+        return np.ascontiguousarray(_pt(key).contiguous().view(torch.uint8).cpu().numpy(), dtype=np.uint8)
+
+    def _bf16_b(key: str) -> bytes:
+        t = _pt(key)
+        if t.dtype == torch.bfloat16:
+            return t.contiguous().view(torch.uint16).cpu().numpy().tobytes()
+        return f32_to_bf16_u16(t.detach().cpu().float().numpy()).tobytes()
+
+    def _f32(key: str) -> np.ndarray:
+        return np.ascontiguousarray(_pt(key).detach().cpu().float().numpy(), dtype=np.float32)
+
+    def _f64(key: str) -> np.ndarray:
+        return _pt(key).detach().cpu().to(torch.float64).numpy()
+
+    def _deq_lin(prefix: str) -> np.ndarray:
+        if f"{prefix}.weight_scale" in wmap and f"{prefix}.weight_scale_2" not in wmap:
+            return _dequant_mxfp8_f64(_u8(f"{prefix}.weight"), _u8(f"{prefix}.weight_scale"))
+        return _f64(f"{prefix}.weight")
+
+    try:
+        H, S, L_hc = 2048, 4, 256
+        Hk, Hv, dk, dv = 16, 32, 128, 128
+        C_conv = 2 * Hk * dk + Hv * dv  # 8192
+        I, I_sh, E, top_k = 512, 512, 256, 8
+        eps = 1e-6
+        sp = "model.language_model.layers.0"
+
+        # Compile Wave 2A NAX + prior M3.5 kernels into one archive
+        glue_src = _preprocess_msl_source(QWEN4_GLUE_MSL)
+        entries: list[tuple[str, str, int]] = []
+        for kname, fns, tx in (
+            ("gemm_bf16", ["gemm_bf16_64x64", "gemm_bf16_128x64", "gemm_bf16_out_64x64", "gemm_bf16_out_128x64"], 128),
+            (
+                "gemm_mxfp8_w8a16_nax",
+                ["gemm_mxfp8_w8a16_nax_64x64_bf16", "gemm_mxfp8_w8a16_nax_128x64_bf16", "gemm_mxfp8_w8a16_nax_64x64_f32"],
+                128,
+            ),
+            (
+                "gdn_recurrence",
+                ["gdn_conv1d_prefill_bf16", "gdn_wy_intra_chunk_fp32", "gdn_prefill_chunk_wy_nax_fp32", "gdn_gated_rmsnorm_bf16"],
+                128,
+            ),
+            ("router_topk", ["router_topk_f32"], 128),
+            ("swiglu", ["swiglu_bf16"], 0),
+            (
+                "moe_grouped_nax",
+                ["moe_sort_tokens_by_expert", "moe_gather_sorted_a_bf16", "moe_weighted_scatter_reduce_bf16"],
+                0,
+            ),
+            (
+                "moe_grouped_nax",
+                [
+                    "moe_nvfp4_w4a16_grouped_nax_bf16",
+                    "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_bf16",
+                    "moe_nvfp4_w4a16_grouped_nax_tm32_bf16",
+                    "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm32_bf16",
+                    "moe_nvfp4_w4a16_grouped_nax_tm16_bf16",
+                    "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm16_bf16",
+                ],
+                128,
+            ),
+        ):
+            src = grain.preprocess_msl(grain.kernel_path(kname))
+            for fn in fns:
+                entries.append((fn, src, tx))
+        for fn, tx in (
+            ("qwen4_gemv_bf16_f32", 128),
+            ("qwen4_gemm_mxfp8_w8a16_mma_bf16", 128),
+            ("qwen4_multi4_mxfp8_mma", 128),
+            ("qwen4_hc_grouped_rmsnorm_bf16", 256),
+            ("qwen4_hc_scaled_silu_bf16", 0),
+            ("qwen4_hc_gate_mean_bf16", 0),
+            ("qwen4_hc_combine_bf16", 0),
+            ("qwen4_hc_combine_rmsnorm_bf16", 256),
+            ("qwen4_hc_down_silu_inject_mma_bf16", 512),
+            ("qwen4_hc_up_gate_mean_mma_bf16", 128),
+            ("qwen4_gdn_conv1d_prep_bf16", 128),
+            ("qwen4_gdn_real_prep", 32),
+            ("qwen4_gdn_real_recurrence_fp32", 128),
+            ("qwen4_gdn_gated_rmsnorm_bf16", 32),
+            ("qwen4_moe_wave1_mxfp8", 128),
+            ("qwen4_mask_padded_router_topk", 0),
+            ("qwen4_moe_nvfp4_w13_swiglu_bf16", 128),
+            ("qwen4_moe_nvfp4_w2_reduce_bf16", 64),
+            ("qwen4_add_shared_expert_bf16", 0),
+        ):
+            entries.append((fn, glue_src, tx))
+
+        archive_path = tmp_path / "w2b_l0.mtl4archive"
+        crucible.compile_mtl4_archive(
+            [
+                {"name": fn, "label": fn, "source_utf8": src, "include_dir": None, "req_threads_x": tx, "support_icb": False}
+                for fn, src, tx in entries
+            ],
+            str(archive_path),
+        )
+        replay = crucible.QualificationReplay.from_archive(str(archive_path))
+        pso = {fn: int(replay.load_pipeline(fn, fn, tx, False)["pipeline_idx"]) for fn, _, tx in entries}
+
+        next_aid = 1
+        aids: dict[str, int] = {}
+
+        def _buf(name: str, data: bytes | int) -> int:
+            nonlocal next_aid
+            aid = next_aid
+            next_aid += 1
+            nbytes = max(256, data if isinstance(data, int) else len(data))
+            replay.allocate_buffer(aid, nbytes, False)
+            if isinstance(data, int):
+                replay.write_buffer(aid, bytes(nbytes), 0)
+            else:
+                replay.write_buffer(aid, data, 0)
+            aids[name] = aid
+            return aid
+
+        def _put_lin(name: str, prefix: str) -> None:
+            if f"{prefix}.weight_scale" in wmap and f"{prefix}.weight_scale_2" not in wmap:
+                _buf(f"{name}.w", _u8(f"{prefix}.weight").tobytes())
+                _buf(f"{name}.s", _u8(f"{prefix}.weight_scale").tobytes())
+            else:
+                _buf(f"{name}.w", _bf16_b(f"{prefix}.weight"))
+
+        # Load Layer 0 weights
+        for hc_dst, hc_src in (("hc_attn", f"{sp}.attn_hyper_connection"), ("hc_mlp", f"{sp}.mlp_hyper_connection")):
+            _buf(f"{hc_dst}.hc_norm", (1.0 + _f32(f"{hc_src}.hc_norm.weight")).astype(np.float32).tobytes())
+            _put_lin(f"{hc_dst}.down", f"{hc_src}.input_mix_weight_down")
+            _put_lin(f"{hc_dst}.up", f"{hc_src}.input_mix_weight_up")
+            _put_lin(f"{hc_dst}.inject", f"{hc_src}.block_inject_weight")
+
+        for gdst, gsrc in (
+            ("gdn.qkv", f"{sp}.linear_attn.in_proj_qkv"),
+            ("gdn.z", f"{sp}.linear_attn.in_proj_z"),
+            ("gdn.a", f"{sp}.linear_attn.in_proj_a"),
+            ("gdn.b", f"{sp}.linear_attn.in_proj_b"),
+            ("gdn.out", f"{sp}.linear_attn.out_proj"),
+        ):
+            _put_lin(gdst, gsrc)
+
+        conv_t = _pt(f"{sp}.linear_attn.conv1d.weight").squeeze(1)
+        _buf("gdn.conv1d", conv_t.contiguous().view(torch.uint16).cpu().numpy().tobytes())
+        _buf("gdn.a_log", _f32(f"{sp}.linear_attn.A_log").tobytes())
+        _buf("gdn.dt_bias", _f32(f"{sp}.linear_attn.dt_bias").tobytes())
+        _buf("gdn.norm", _f32(f"{sp}.linear_attn.norm.weight").tobytes())
+
+        _put_lin("router", f"{sp}.mlp.gate")
+        _put_lin("sh.gate", f"{sp}.mlp.shared_expert.gate_proj")
+        _put_lin("sh.up", f"{sp}.mlp.shared_expert.up_proj")
+        _put_lin("sh.down", f"{sp}.mlp.shared_expert.down_proj")
+        _put_lin("sh.egate", f"{sp}.mlp.shared_expert_gate")
+
+        s_elems_h = align_up(H, 256)
+        s_elems_i = align_up(I, 256)
+        gu_p = np.zeros((E, 2 * I, s_elems_h // 2), dtype=np.uint8)
+        gu_s = np.zeros((E, 2 * I, s_elems_h // 16), dtype=np.uint8)
+        gu_s2 = np.zeros((E, 2), dtype=np.float32)
+        dn_p = np.zeros((E, H, s_elems_i // 2), dtype=np.uint8)
+        dn_s = np.zeros((E, H, s_elems_i // 16), dtype=np.uint8)
+        dn_s2 = np.zeros((E,), dtype=np.float32)
+        for e in range(E):
+            ep = f"{sp}.mlp.experts.{e}"
+            gp_u8, gs_u8 = _pad_nvfp4_rows_u8(_u8(f"{ep}.gate_proj.weight"), _u8(f"{ep}.gate_proj.weight_scale"), H)
+            up_u8, us_u8 = _pad_nvfp4_rows_u8(_u8(f"{ep}.up_proj.weight"), _u8(f"{ep}.up_proj.weight_scale"), H)
+            gu_p[e, 0::2, :] = gp_u8
+            gu_p[e, 1::2, :] = up_u8
+            gu_s[e, 0::2, :] = gs_u8
+            gu_s[e, 1::2, :] = us_u8
+            gu_s2[e, 0] = float(_f32(f"{ep}.gate_proj.weight_scale_2").reshape(()))
+            gu_s2[e, 1] = float(_f32(f"{ep}.up_proj.weight_scale_2").reshape(()))
+            dp_u8, ds_u8 = _pad_nvfp4_rows_u8(_u8(f"{ep}.down_proj.weight"), _u8(f"{ep}.down_proj.weight_scale"), I)
+            dn_p[e] = dp_u8
+            dn_s[e] = ds_u8
+            dn_s2[e] = float(_f32(f"{ep}.down_proj.weight_scale_2").reshape(()))
+        _buf("moe.gu.w", gu_p.tobytes())
+        _buf("moe.gu.s", gu_s.tobytes())
+        _buf("moe.gu.s2", gu_s2.tobytes())
+        _buf("moe.dn.w", dn_p.tobytes())
+        _buf("moe.dn.s", dn_s.tobytes())
+        _buf("moe.dn.s2", dn_s2.tobytes())
+
+        # Allocate runtime buffers up to M_MAX = 2048
+        M_MAX = 2048
+        MAX_ROWS_MOE = M_MAX * top_k
+        MAX_TILES = (MAX_ROWS_MOE + 15) // 16 + E
+        num_rows = 4
+        s_elems_f32 = Hv * dv * dk  # 524,288 floats = 2 MiB
+        conv_elems_bf16 = C_conv * 3
+        row_stride_f32 = align_up(s_elems_f32 + (conv_elems_bf16 + 1) // 2, 64)
+        conv_off_bf16 = s_elems_f32 * 2
+
+        _buf("zero_f32", 4096)
+        _buf("zero_bf16", 4096)
+        _buf("positions", M_MAX * 4)
+        _buf("slot_ids", M_MAX * 4)
+        _buf("state_pool", num_rows * row_stride_f32 * 4)
+        _buf("streams", M_MAX * S * H * 2)
+        _buf("hc_normed", M_MAX * S * H * 2)
+        _buf("hc_down", M_MAX * L_hc * 2)
+        _buf("hc_bottleneck", M_MAX * L_hc * 2)
+        _buf("hc_gate_logits", M_MAX * S * H * 2)
+        _buf("hc_inj", M_MAX * S * 4)
+        _buf("normed", M_MAX * H * 2)
+        _buf("gdn_qkv", M_MAX * C_conv * 2)
+        _buf("gdn_qkv_conv", M_MAX * C_conv * 2)
+        _buf("gdn_z", M_MAX * Hv * dv * 2)
+        _buf("gdn_a", M_MAX * Hv * 4)
+        _buf("gdn_b", M_MAX * Hv * 4)
+        _buf("gdn_q_f32", M_MAX * Hk * dk * 4)
+        _buf("gdn_k_f32", M_MAX * Hk * dk * 4)
+        _buf("gdn_v", M_MAX * Hv * dv * 2)
+        _buf("gdn_alpha", M_MAX * Hv * 4)
+        _buf("gdn_beta", M_MAX * Hv * 4)
+        _buf("gdn_wy_ws", ((M_MAX + 63) // 64) * Hv * 73792)
+        _buf("gdn_y", M_MAX * Hv * dv * 2)
+        _buf("attn_out", M_MAX * H * 2)
+        _buf("router_logits", M_MAX * E * 4)
+        _buf("expert_ids", MAX_ROWS_MOE * 4)
+        _buf("expert_wts", MAX_ROWS_MOE * 4)
+        _buf("expert_cnt", E * 4)
+        _buf("expert_off", (E + 1) * 4)
+        _buf("sorted_slots", MAX_ROWS_MOE * 4)
+        _buf("tile_e", MAX_TILES * 4)
+        _buf("tile_ms", MAX_TILES * 4)
+        _buf("tile_mc", MAX_TILES * 4)
+        _buf("num_tiles", 256)
+        _buf("a_sorted", MAX_ROWS_MOE * H * 2)
+        _buf("moe_act", MAX_ROWS_MOE * I * 2)
+        _buf("moe_out", M_MAX * H * 2)
+        _buf("sh_gate", M_MAX * I_sh * 2)
+        _buf("sh_up", M_MAX * I_sh * 2)
+        _buf("sh_act", M_MAX * I_sh * 2)
+        _buf("sh_out", M_MAX * H * 2)
+        _buf("sh_egate_out", M_MAX * 4)
+        _buf("moe_grp_meta", 8192)
+        param_aid = _buf("params", 256 * 1024)
+
+        def _build_l0_ops(M: int, *, wave2b: bool) -> tuple[list[dict[str, Any]], bytes]:
+            arena = _ParamArena()
+            ops: list[dict[str, Any]] = []
+
+            def _p(k: str, b: bytes) -> tuple[int, int]:
+                return param_aid, arena.add(k, b)
+
+            def _lin(wname: str, in_k: str, out_k: str, n_out: int, k_in: int, *, out_bf16: bool, barrier: int = 2) -> None:
+                is_mx8 = f"{wname}.s" in aids
+                if wave2b:
+                    if is_mx8:
+                        s_st = (k_in + 31) // 32
+                        tm = 128 if (out_bf16 and M >= 128) else 64
+                        fn = f"gemm_mxfp8_w8a16_nax_{tm}x64_bf16" if out_bf16 else "gemm_mxfp8_w8a16_nax_64x64_f32"
+                        pa, po = _p(f"mx8_{M}_{n_out}_{k_in}", grain.pack_gemm_params(M, n_out, k_in, k_in, k_in, n_out, 0, s_st))
+                        ops.append(_dispatch_op(pso[fn], ((n_out + 63) // 64, (M + tm - 1) // tm, 1), (128, 1, 1),
+                                                [(0, aids[in_k], 0), (1, aids[f"{wname}.w"], 0), (2, aids[f"{wname}.s"], 0), (3, aids[out_k], 0), (4, pa, po)],
+                                                barrier_before=barrier))
+                    elif out_bf16:
+                        tm = 128 if M >= 128 else 64
+                        pa, po = _p(f"bf16_{M}_{n_out}_{k_in}", grain.pack_gemm_params(M, n_out, k_in, k_in, k_in, n_out, 0, 0))
+                        ops.append(_dispatch_op(pso[f"gemm_bf16_out_{tm}x64"], ((n_out + 63) // 64, (M + tm - 1) // tm, 1), (128, 1, 1),
+                                                [(0, aids[in_k], 0), (1, aids[f"{wname}.w"], 0), (2, aids[out_k], 0), (3, pa, po)],
+                                                barrier_before=barrier))
+                    elif n_out >= 4:
+                        tm = 128 if M >= 128 else 64
+                        pa, po = _p(f"bf16_{M}_{n_out}_{k_in}", grain.pack_gemm_params(M, n_out, k_in, k_in, k_in, n_out, 0, 0))
+                        ops.append(_dispatch_op(pso[f"gemm_bf16_{tm}x64"], ((n_out + 63) // 64, (M + tm - 1) // tm, 1), (128, 1, 1),
+                                                [(0, aids[in_k], 0), (1, aids[f"{wname}.w"], 0), (2, aids[out_k], 0), (3, pa, po)],
+                                                barrier_before=barrier))
+                    else:
+                        pa, po = _p(f"gv_{M}_{n_out}_{k_in}", _pack_qwen4_gemm_params(M, n_out, k_in, k_in, k_in, n_out))
+                        ops.append(_dispatch_op(pso["qwen4_gemv_bf16_f32"], ((n_out + 3) // 4, M, 1), (128, 1, 1),
+                                                [(0, aids[in_k], 0), (1, aids[f"{wname}.w"], 0), (2, aids[out_k], 0), (3, pa, po)],
+                                                barrier_before=barrier))
+                else:
+                    s_st = (k_in + 31) // 32
+                    if is_mx8:
+                        n_mode, n_tile = (2, 16) if n_out <= 4096 else (1, 32)
+                        pa, po = _p(f"old_mx8_{M}_{n_out}_{k_in}_{n_mode}", _pack_qwen4_gemm_params(M, n_out, k_in, k_in, k_in, n_out, b_scale_stride=s_st, n_tile_mode=n_mode))
+                        ops.append(_dispatch_op(pso["qwen4_gemm_mxfp8_w8a16_mma_bf16"], ((n_out + n_tile - 1) // n_tile, (M + 7) // 8, 1), (128, 1, 1),
+                                                [(0, aids[in_k], 0), (1, aids[f"{wname}.w"], 0), (2, aids[f"{wname}.s"], 0), (3, aids[out_k], 0), (4, pa, po)],
+                                                barrier_before=barrier))
+                    else:
+                        pa, po = _p(f"old_gv_{M}_{n_out}_{k_in}", _pack_qwen4_gemm_params(M, n_out, k_in, k_in, k_in, n_out))
+                        ops.append(_dispatch_op(pso["qwen4_gemv_bf16_f32"], ((n_out + 3) // 4, M, 1), (128, 1, 1),
+                                                [(0, aids[in_k], 0), (1, aids[f"{wname}.w"], 0), (2, aids[out_k], 0), (3, pa, po)],
+                                                barrier_before=barrier))
+
+            hc_p0 = _p(f"hc0_{M}", _pack_qwen4_hc_dynamic_params(M, S, H, L_hc, eps, has_inject=0, mma_mode=1))
+            hc_p1 = _p(f"hc1_{M}", _pack_qwen4_hc_dynamic_params(M, S, H, L_hc, eps, has_inject=1, mma_mode=1))
+
+            def _hc_mix(prefix: str, *, skip_norm: bool, barrier: int) -> None:
+                if not skip_norm:
+                    ops.append(_dispatch_op(pso["qwen4_hc_grouped_rmsnorm_bf16"], (S, M, 1), (256, 1, 1),
+                                            [(0, aids["streams"], 0), (1, aids[f"{prefix}.hc_norm"], 0), (2, aids["hc_normed"], 0), (3, *hc_p0)],
+                                            barrier_before=barrier))
+                b0 = barrier if skip_norm else 2
+                if wave2b:
+                    _lin(f"{prefix}.down", "hc_normed", "hc_down", L_hc, S * H, out_bf16=True, barrier=b0)
+                    _lin(f"{prefix}.inject", "hc_normed", "hc_inj", S, S * H, out_bf16=False, barrier=0)
+                    ops.append(_dispatch_op(pso["qwen4_hc_scaled_silu_bf16"], ((L_hc + 255) // 256, M, 1), (256, 1, 1),
+                                            [(0, aids["hc_down"], 0), (1, aids["hc_bottleneck"], 0), (2, *hc_p0)], barrier_before=2))
+                    _lin(f"{prefix}.up", "hc_bottleneck", "hc_gate_logits", S * H, L_hc, out_bf16=True, barrier=2)
+                    ops.append(_dispatch_op(pso["qwen4_hc_gate_mean_bf16"], ((H + 255) // 256, M, 1), (256, 1, 1),
+                                            [(0, aids["hc_normed"], 0), (1, aids["hc_gate_logits"], 0), (2, aids["normed"], 0), (3, *hc_p0)],
+                                            barrier_before=2))
+                else:
+                    ops.append(_dispatch_op(pso["qwen4_hc_down_silu_inject_mma_bf16"], ((L_hc + 7) // 8 + (S + 7) // 8, (M + 7) // 8, 1), (512, 1, 1),
+                                            [(0, aids["hc_normed"], 0), (1, aids[f"{prefix}.down.w"], 0), (2, aids[f"{prefix}.inject.w"], 0),
+                                             (3, aids["hc_bottleneck"], 0), (4, aids["hc_inj"], 0), (5, *hc_p1)],
+                                            barrier_before=b0))
+                    ops.append(_dispatch_op(pso["qwen4_hc_up_gate_mean_mma_bf16"], ((H + 31) // 32, (M + 7) // 8, 1), (128, 1, 1),
+                                            [(0, aids["hc_bottleneck"], 0), (1, aids[f"{prefix}.up.w"], 0), (2, aids["hc_normed"], 0),
+                                             (3, aids["normed"], 0), (4, *hc_p0)],
+                                            barrier_before=2))
+
+            # 1. HC attn mix
+            _hc_mix("hc_attn", skip_norm=False, barrier=0)
+
+            # 2. GDN projections + recurrence + gated RMSNorm + out_proj
+            rgdn_p = _p(
+                f"rgdn_{M}",
+                _pack_qwen4_real_gdn_params(
+                    m=M, num_k_heads=Hk, num_v_heads=Hv, d_k=dk, d_v=dv, conv_channels=C_conv, conv_kernel=4,
+                    state_row_stride_f32=row_stride_f32, s_offset_f32=0, conv_offset_bf16=conv_off_bf16,
+                    num_state_rows=num_rows, gate_is_sigmoid=0, rms_eps=eps, q_scale=1.0 / math.sqrt(float(dk)),
+                    is_spec_verify=0, is_batched_decode=0,
+                ),
+            )
+            if wave2b:
+                _lin("gdn.qkv", "normed", "gdn_qkv", C_conv, H, out_bf16=True, barrier=2)
+                _lin("gdn.z", "normed", "gdn_z", Hv * dv, H, out_bf16=True, barrier=0)
+                _lin("gdn.a", "normed", "gdn_a", Hv, H, out_bf16=False, barrier=0)
+                _lin("gdn.b", "normed", "gdn_b", Hv, H, out_bf16=False, barrier=0)
+                wy_p = _p(
+                    f"wy_{M}",
+                    grain.pack_gdn_prefill_params(
+                        m=M, num_k_heads=Hk, num_v_heads=Hv, head_k_dim=dk, head_v_dim=dv, conv_channels=C_conv,
+                        qk_stride=Hk * dk, v_stride=Hv * dv, state_row_stride_f32=row_stride_f32,
+                        s_offset_f32=0, conv_offset_bf16=conv_off_bf16, num_state_rows=num_rows,
+                        decay_is_log=0, has_gated_rmsnorm=1, gate_mode=1, rms_eps=eps,
+                    ),
+                )
+                ops.append(_dispatch_op(pso["gdn_conv1d_prefill_bf16"], ((C_conv + 127) // 128, (M + 15) // 16, 1), (128, 1, 1),
+                                        [(0, aids["gdn_qkv"], 0), (1, aids["gdn.conv1d"], 0), (2, aids["positions"], 0),
+                                         (3, aids["slot_ids"], 0), (4, aids["state_pool"], 0), (5, aids["gdn_qkv_conv"], 0), (6, *wy_p)],
+                                        barrier_before=2))
+                ops.append(_dispatch_op(pso["qwen4_gdn_real_prep"], (Hv, M, 1), (32, 1, 1),
+                                        [(0, aids["gdn_qkv_conv"], 0), (1, aids["gdn_a"], 0), (2, aids["gdn_b"], 0),
+                                         (3, aids["gdn.a_log"], 0), (4, aids["gdn.dt_bias"], 0), (5, aids["gdn_q_f32"], 0),
+                                         (6, aids["gdn_k_f32"], 0), (7, aids["gdn_v"], 0), (8, aids["gdn_alpha"], 0),
+                                         (9, aids["gdn_beta"], 0), (10, aids["positions"], 0), (11, *rgdn_p)],
+                                        barrier_before=2))
+                ops.append(_dispatch_op(pso["gdn_wy_intra_chunk_fp32"], ((M + 63) // 64, Hv, 1), (128, 1, 1),
+                                        [(0, aids["gdn_q_f32"], 0), (1, aids["gdn_k_f32"], 0), (2, aids["gdn_v"], 0),
+                                         (3, aids["gdn_alpha"], 0), (4, aids["gdn_beta"], 0), (5, aids["positions"], 0),
+                                         (6, aids["gdn_wy_ws"], 0), (7, *wy_p)],
+                                        barrier_before=2))
+                ops.append(_dispatch_op(pso["gdn_prefill_chunk_wy_nax_fp32"], ((dv + 31) // 32, Hv, 1), (128, 1, 1),
+                                        [(0, aids["gdn_wy_ws"], 0), (1, aids["positions"], 0), (2, aids["slot_ids"], 0),
+                                         (3, aids["state_pool"], 0), (4, aids["gdn_y"], 0), (5, *wy_p)],
+                                        barrier_before=2))
+                ops.append(_dispatch_op(pso["gdn_gated_rmsnorm_bf16"], (Hv, (M + 3) // 4, 1), (128, 1, 1),
+                                        [(0, aids["gdn_y"], 0), (1, aids["gdn_z"], 0), (2, aids["gdn.norm"], 0),
+                                         (3, aids["positions"], 0), (4, aids["slot_ids"], 0), (5, *wy_p)],
+                                        barrier_before=2))
+            else:
+                g0 = (C_conv + 31) // 32
+                g1 = g0 + (Hv * dv + 31) // 32
+                g2 = g1 + (Hv + 31) // 32
+                g3 = g2 + (Hv + 31) // 32
+                m4_p = _p(f"m4_{M}", _pack_qwen4_multi4_params(m=M, k=H, n0=C_conv, n1=Hv * dv, n2=Hv, n3=Hv, g0=g0, g1=g1, g2=g2, g3=g3, out_bf16_mask=3 | 16, s_stride=H // 32))
+                ops.append(_dispatch_op(pso["qwen4_multi4_mxfp8_mma"], (g3, (M + 7) // 8, 1), (128, 1, 1),
+                                        [(0, aids["normed"], 0), (1, aids["gdn.qkv.w"], 0), (2, aids["gdn.qkv.s"], 0),
+                                         (3, aids["gdn.z.w"], 0), (4, aids["gdn.z.s"], 0), (5, aids["gdn.a.w"], 0), (6, aids["gdn.a.s"], 0),
+                                         (7, aids["gdn.b.w"], 0), (8, aids["gdn.b.s"], 0), (9, aids["gdn_qkv"], 0),
+                                         (10, aids["gdn_z"], 0), (11, aids["gdn_a"], 0), (12, aids["gdn_b"], 0), (13, *m4_p)],
+                                        barrier_before=2))
+                ops.append(_dispatch_op(pso["qwen4_gdn_conv1d_prep_bf16"], (Hv, 1, 1), (128, 1, 1),
+                                        [(0, aids["gdn_qkv"], 0), (1, aids["gdn.conv1d"], 0), (2, aids["gdn_a"], 0), (3, aids["gdn_b"], 0),
+                                         (4, aids["gdn.a_log"], 0), (5, aids["gdn.dt_bias"], 0), (6, aids["positions"], 0),
+                                         (7, aids["slot_ids"], 0), (8, aids["state_pool"], 0), (9, aids["state_pool"], 0),
+                                         (10, aids["gdn_q_f32"], 0), (11, aids["gdn_k_f32"], 0), (12, aids["gdn_v"], 0),
+                                         (13, aids["gdn_alpha"], 0), (14, aids["gdn_beta"], 0), (15, *rgdn_p)],
+                                        barrier_before=2))
+                ops.append(_dispatch_op(pso["qwen4_gdn_real_recurrence_fp32"], ((dv + 3) // 4, Hv, 1), (128, 1, 1),
+                                        [(0, aids["gdn_q_f32"], 0), (1, aids["gdn_k_f32"], 0), (2, aids["gdn_v"], 0),
+                                         (3, aids["gdn_alpha"], 0), (4, aids["gdn_beta"], 0), (5, aids["slot_ids"], 0),
+                                         (6, aids["state_pool"], 0), (7, aids["state_pool"], 0), (8, aids["gdn_y"], 0), (9, *rgdn_p)],
+                                        barrier_before=2))
+                ops.append(_dispatch_op(pso["qwen4_gdn_gated_rmsnorm_bf16"], (Hv, M, 1), (32, 1, 1),
+                                        [(0, aids["gdn_y"], 0), (1, aids["gdn_z"], 0), (2, aids["gdn.norm"], 0), (3, *rgdn_p)],
+                                        barrier_before=2))
+
+            _lin("gdn.out", "gdn_y", "attn_out", H, Hv * dv, out_bf16=True, barrier=2)
+
+            # 3. HC combine + MLP mix
+            ops.append(_dispatch_op(pso["qwen4_hc_combine_rmsnorm_bf16"], (S, M, 1), (256, 1, 1),
+                                    [(0, aids["streams"], 0), (1, aids["attn_out"], 0), (2, aids["hc_inj"], 0),
+                                     (3, aids["hc_mlp.hc_norm"], 0), (4, aids["hc_normed"], 0), (5, *hc_p0)],
+                                    barrier_before=2))
+            _hc_mix("hc_mlp", skip_norm=True, barrier=2)
+
+            # 4. Router + Shared + 256E NVFP4 MoE
+            rtopk_p = _p(f"rtopk_{M}", grain.pack_router_topk_params(M, E, top_k, E, 1, 1, 0))
+            if wave2b:
+                _lin("router", "normed", "router_logits", E, H, out_bf16=False, barrier=2)
+                _lin("sh.gate", "normed", "sh_gate", I_sh, H, out_bf16=True, barrier=0)
+                _lin("sh.up", "normed", "sh_up", I_sh, H, out_bf16=True, barrier=0)
+                _lin("sh.egate", "normed", "sh_egate_out", 1, H, out_bf16=False, barrier=0)
+                ops.append(_dispatch_op(pso["router_topk_f32"], (M, 1, 1), (128, 1, 1),
+                                        [(0, aids["router_logits"], 0), (1, aids["zero_f32"], 0),
+                                         (2, aids["expert_ids"], 0), (3, aids["expert_wts"], 0), (4, *rtopk_p)],
+                                        barrier_before=2))
+                sh_sw_p = _p(f"shsw_{M}", grain.pack_swiglu_params(M, I_sh, I_sh, I_sh, I_sh, 0))
+                ops.append(_dispatch_op(pso["swiglu_bf16"], ((I_sh + 255) // 256, M, 1), (256, 1, 1),
+                                        [(0, aids["sh_gate"], 0), (1, aids["sh_up"], 0), (2, aids["sh_act"], 0), (3, *sh_sw_p)],
+                                        barrier_before=0))
+                _lin("sh.down", "sh_act", "sh_out", H, I_sh, out_bf16=True, barrier=2)
+
+                tile_m = 64 if M >= 1024 else (32 if M >= 256 else 16)
+                w13_fn = (
+                    "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_bf16"
+                    if tile_m == 64
+                    else ("moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm32_bf16" if tile_m == 32 else "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm16_bf16")
+                )
+                w2_fn = (
+                    "moe_nvfp4_w4a16_grouped_nax_bf16"
+                    if tile_m == 64
+                    else ("moe_nvfp4_w4a16_grouped_nax_tm32_bf16" if tile_m == 32 else "moe_nvfp4_w4a16_grouped_nax_tm16_bf16")
+                )
+                total_slots = M * top_k
+                max_tiles = (total_slots + tile_m - 1) // tile_m + E
+                sort_p = _p(f"gsort_{M}_{tile_m}", grain.pack_moe_grouped_nax_params(M, 2 * I, H, E, top_k, tile_m, max_tiles, H, s_elems_h, s_elems_h // 16, I, 1, 1, 1, bits=4))
+                w13_p = _p(f"gw13_{M}_{tile_m}", grain.pack_moe_grouped_nax_params(M, 2 * I, H, E, top_k, tile_m, max_tiles, H, s_elems_h, s_elems_h // 16, I, 3, 1, 1, bits=4))
+                w2_p = _p(f"gw2_{M}_{tile_m}", grain.pack_moe_grouped_nax_params(M, H, I, E, top_k, tile_m, max_tiles, I, s_elems_i, s_elems_i // 16, H, 2, 0, 0, bits=4))
+                red_p = _p(f"gred_{M}_{tile_m}", grain.pack_moe_grouped_nax_params(M, H, I, E, top_k, tile_m, max_tiles, H, s_elems_i, s_elems_i // 16, H, 0, 0, 0, bits=4))
+                ops.append(_dispatch_op(pso["qwen4_mask_padded_router_topk"], ((total_slots + 255) // 256, 1, 1), (256, 1, 1),
+                                        [(0, aids["positions"], 0), (1, aids["expert_ids"], 0), (2, aids["expert_wts"], 0), (3, *sort_p)],
+                                        barrier_before=2))
+                ops.append(_dispatch_op(pso["moe_sort_tokens_by_expert"], (1, 1, 1), (256, 1, 1),
+                                        [(0, aids["expert_ids"], 0), (1, aids["expert_cnt"], 0), (2, aids["expert_off"], 0),
+                                         (3, aids["sorted_slots"], 0), (4, aids["tile_e"], 0), (5, aids["tile_ms"], 0),
+                                         (6, aids["tile_mc"], 0), (7, aids["num_tiles"], 0), (8, *sort_p)],
+                                        barrier_before=2))
+                ops.append(_dispatch_op(pso["moe_gather_sorted_a_bf16"], ((H + 1023) // 1024, total_slots, 1), (256, 1, 1),
+                                        [(0, aids["normed"], 0), (1, aids["sorted_slots"], 0), (2, aids["expert_off"], 0),
+                                         (3, aids["a_sorted"], 0), (4, *sort_p)],
+                                        barrier_before=2))
+                ops.append(_dispatch_op(pso[w13_fn], ((2 * I + 63) // 64, max_tiles, 1), (128, 1, 1),
+                                        [(0, aids["a_sorted"], 0), (1, aids["moe.gu.w"], 0), (2, aids["moe.gu.s"], 0), (3, aids["moe.gu.s2"], 0),
+                                         (4, aids["sorted_slots"], 0), (5, aids["expert_off"], 0), (6, aids["tile_e"], 0),
+                                         (7, aids["tile_ms"], 0), (8, aids["tile_mc"], 0), (9, aids["num_tiles"], 0),
+                                         (10, aids["moe_act"], 0), (11, *w13_p)],
+                                        barrier_before=2))
+                ops.append(_dispatch_op(pso[w2_fn], ((H + 63) // 64, max_tiles, 1), (128, 1, 1),
+                                        [(0, aids["moe_act"], 0), (1, aids["moe.dn.w"], 0), (2, aids["moe.dn.s"], 0), (3, aids["moe.dn.s2"], 0),
+                                         (4, aids["sorted_slots"], 0), (5, aids["expert_off"], 0), (6, aids["tile_e"], 0),
+                                         (7, aids["tile_ms"], 0), (8, aids["tile_mc"], 0), (9, aids["num_tiles"], 0),
+                                         (10, aids["a_sorted"], 0), (11, *w2_p)],
+                                        barrier_before=2))
+                ops.append(_dispatch_op(pso["moe_weighted_scatter_reduce_bf16"], ((H + 255) // 256, M, 1), (256, 1, 1),
+                                        [(0, aids["a_sorted"], 0), (1, aids["expert_ids"], 0), (2, aids["expert_wts"], 0),
+                                         (3, aids["moe_out"], 0), (4, *red_p)],
+                                        barrier_before=2))
+                sh_add_p = _p(f"shadd_{M}", _pack_qwen4_swiglu_params(M, H))
+                ops.append(_dispatch_op(pso["qwen4_add_shared_expert_bf16"], ((H + 255) // 256, M, 1), (256, 1, 1),
+                                        [(0, aids["moe_out"], 0), (1, aids["sh_out"], 0), (2, aids["sh_egate_out"], 0), (3, *sh_add_p)],
+                                        barrier_before=2))
+            else:
+                g0 = (E + 3) // 4
+                g1 = g0 + 1
+                g2 = g1 + (I_sh + 3) // 4
+                w1_p = _p(f"ow1_{M}", _pack_qwen4_multi4_params(m=M, k=H, n0=E, n1=1, n2=I_sh, n3=0, g0=g0, g1=g1, g2=g2, g3=g2, out_bf16_mask=4, s_stride=H // 32))
+                ops.append(_dispatch_op(pso["qwen4_moe_wave1_mxfp8"], (g2, (M + 7) // 8, 1), (128, 1, 1),
+                                        [(0, aids["normed"], 0), (1, aids["router.w"], 0), (2, aids["sh.egate.w"], 0),
+                                         (3, aids["sh.gate.w"], 0), (4, aids["sh.gate.s"], 0), (5, aids["sh.up.w"], 0), (6, aids["sh.up.s"], 0),
+                                         (7, aids["router_logits"], 0), (8, aids["sh_egate_out"], 0), (9, aids["sh_act"], 0), (10, *w1_p)],
+                                        barrier_before=2))
+                ops.append(_dispatch_op(pso["router_topk_f32"], (M, 1, 1), (128, 1, 1),
+                                        [(0, aids["router_logits"], 0), (1, aids["zero_f32"], 0),
+                                         (2, aids["expert_ids"], 0), (3, aids["expert_wts"], 0), (4, *rtopk_p)],
+                                        barrier_before=2))
+                _lin("sh.down", "sh_act", "sh_out", H, I_sh, out_bf16=True, barrier=0)
+                ow13_p = _p(f"ow13_{M}", _pack_qwen4_moe_fused_params(m=M, n=I, k=H, a_stride=H, b_stride=s_elems_h, b_scale_stride=s_elems_h // 16, c_stride=I, num_experts=E, top_k=top_k, global_scale=1.0, has_s2_table=1, flags=0))
+                ow2_p = _p(f"ow2_{M}", _pack_qwen4_moe_fused_params(m=M, n=H, k=I, a_stride=I, b_stride=s_elems_i, b_scale_stride=s_elems_i // 16, c_stride=H, num_experts=E, top_k=top_k, global_scale=1.0, has_s2_table=1, flags=2))
+                ops.append(_dispatch_op(pso["qwen4_moe_nvfp4_w13_swiglu_bf16"], ((I + 3) // 4, M * top_k, 1), (128, 1, 1),
+                                        [(0, aids["normed"], 0), (1, aids["moe.gu.w"], 0), (2, aids["moe.gu.s"], 0), (3, aids["moe.gu.s2"], 0),
+                                         (4, aids["expert_ids"], 0), (5, aids["moe_grp_meta"], 0), (6, aids["moe_act"], 0), (7, *ow13_p)],
+                                        barrier_before=2))
+                ops.append(_dispatch_op(pso["qwen4_moe_nvfp4_w2_reduce_bf16"], ((H + 1) // 2, M, 1), (64, 1, 1),
+                                        [(0, aids["moe_act"], 0), (1, aids["moe.dn.w"], 0), (2, aids["moe.dn.s"], 0), (3, aids["moe.dn.s2"], 0),
+                                         (4, aids["expert_ids"], 0), (5, aids["expert_wts"], 0), (6, aids["moe_grp_meta"], 0),
+                                         (7, aids["sh_out"], 0), (8, aids["sh_egate_out"], 0), (9, aids["moe_out"], 0), (10, *ow2_p)],
+                                        barrier_before=2))
+
+            # 5. Final HC MLP combine
+            ops.append(_dispatch_op(pso["qwen4_hc_combine_bf16"], ((H + 255) // 256, M, 1), (256, 1, 1),
+                                    [(0, aids["streams"], 0), (1, aids["moe_out"], 0), (2, aids["hc_inj"], 0), (3, *hc_p0)],
+                                    barrier_before=2))
+            return [_bundle_op_to_replay_op(op) for op in ops], arena.finish_16k()
+
+        def _run_l0(x_u16: np.ndarray, positions: list[int], *, wave2b: bool, reset_state: bool = True, slot: int = 1) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            M = len(positions)
+            if reset_state:
+                replay.write_buffer(aids["state_pool"], bytes(num_rows * row_stride_f32 * 4), 0)
+            replay.write_buffer(aids["streams"], x_u16.tobytes(), 0)
+            replay.write_buffer(aids["positions"], np.asarray(positions, dtype=np.int32).tobytes(), 0)
+            replay.write_buffer(aids["slot_ids"], np.full((M,), slot, dtype=np.int32).tobytes(), 0)
+            rops, pbytes = _build_l0_ops(M, wave2b=wave2b)
+            replay.write_buffer(param_aid, pbytes, 0)
+            replay.replay_program(rops, False)
+            out_s = _bf16_u16_to_f32(replay.read_buffer(aids["streams"], 0, M * S * H * 2)).reshape(M, S, H)
+            s_off_b = slot * row_stride_f32 * 4
+            s_state = np.frombuffer(replay.read_buffer(aids["state_pool"], s_off_b, s_elems_f32 * 4), dtype=np.float32).copy()
+            c_state = _bf16_u16_to_f32(replay.read_buffer(aids["state_pool"], s_off_b + conv_off_bf16 * 2, conv_elems_bf16 * 2))
+            return out_s, s_state, c_state
+
+        # FP64 exact Layer 0 reference for M = 128
+        rng = np.random.default_rng(20261217)
+        x128_u16 = f32_to_bf16_u16(rng.normal(0.0, 0.2, size=(128, S, H)).astype(np.float32))
+        x128_f64 = _bf16_u16_to_f32(x128_u16.tobytes()).reshape(128, S, H).astype(np.float64)
+
+        def _np_sig(v: np.ndarray) -> np.ndarray:
+            vc = np.clip(v, -80.0, 80.0)
+            return np.where(vc >= 0.0, 1.0 / (1.0 + np.exp(-vc)), np.exp(vc) / (1.0 + np.exp(vc)))
+
+        def _hc_mix_f64(streams: np.ndarray, prefix: str) -> tuple[np.ndarray, np.ndarray]:
+            gain = (1.0 + _f64(f"{prefix}.hc_norm.weight")).reshape(S, H)
+            rms = np.sqrt(np.mean(streams * streams, axis=-1, keepdims=True) + eps)
+            hn = (streams / rms) * gain[None, :, :]
+            flat = hn.reshape(streams.shape[0], S * H)
+            dw = _deq_lin(f"{prefix}.input_mix_weight_down")
+            uw = _deq_lin(f"{prefix}.input_mix_weight_up")
+            iw = _deq_lin(f"{prefix}.block_inject_weight")
+            down = (flat @ dw.T) / float(S)
+            bot = down * _np_sig(down)
+            gl = (bot @ uw.T).reshape(streams.shape[0], S, H)
+            block_in = np.mean(hn * _np_sig(gl), axis=1)
+            inj = flat @ iw.T
+            return block_in, inj
+
+        def _hc_comb_f64(streams: np.ndarray, bout: np.ndarray, inj: np.ndarray) -> np.ndarray:
+            return streams + (2.0 * _np_sig(inj / float(S)))[:, :, None] * bout[:, None, :]
+
+        # Compute FP64 Layer 0 reference (128 tokens)
+        bi_a, inj_a = _hc_mix_f64(x128_f64, f"{sp}.attn_hyper_connection")
+        qkv_r = bi_a @ _deq_lin(f"{sp}.linear_attn.in_proj_qkv").T
+        z_r = bi_a @ _deq_lin(f"{sp}.linear_attn.in_proj_z").T
+        a_r = bi_a @ _deq_lin(f"{sp}.linear_attn.in_proj_a").T
+        b_r = bi_a @ _deq_lin(f"{sp}.linear_attn.in_proj_b").T
+        cw_r = _f64(f"{sp}.linear_attn.conv1d.weight").squeeze(1)
+        qkv_pad = np.concatenate([np.zeros((3, C_conv), dtype=np.float64), qkv_r], axis=0)
+        conv_out = (
+            qkv_pad[0:128] * cw_r[None, :, 0]
+            + qkv_pad[1:129] * cw_r[None, :, 1]
+            + qkv_pad[2:130] * cw_r[None, :, 2]
+            + qkv_pad[3:131] * cw_r[None, :, 3]
+        )
+        conv_out = conv_out * _np_sig(conv_out)
+        q_r = conv_out[:, : Hk * dk].reshape(128, Hk, dk)
+        k_r = conv_out[:, Hk * dk : 2 * Hk * dk].reshape(128, Hk, dk)
+        v_r = conv_out[:, 2 * Hk * dk :].reshape(128, Hv, dv)
+        q_r = q_r / np.sqrt(np.sum(q_r * q_r, axis=-1, keepdims=True) + 1e-6) / math.sqrt(float(dk))
+        k_r = k_r / np.sqrt(np.sum(k_r * k_r, axis=-1, keepdims=True) + 1e-6)
+        a_scale = np.exp(_f64(f"{sp}.linear_attn.A_log"))
+        dt_b = _f64(f"{sp}.linear_attn.dt_bias")
+        sp_a = np.logaddexp(0.0, a_r + dt_b[None, :])
+        dec_r = np.exp(-a_scale[None, :] * sp_a)
+        beta_r = _np_sig(b_r)
+        S_ref = np.zeros((Hv, dv, dk), dtype=np.float64)
+        y_r = np.zeros((128, Hv, dv), dtype=np.float64)
+        ratio = Hv // Hk
+        for t in range(128):
+            k_rep = np.repeat(k_r[t], ratio, axis=0)
+            q_rep = np.repeat(q_r[t], ratio, axis=0)
+            S_ref *= dec_r[t, :, None, None]
+            vp = np.einsum("hvd,hd->hv", S_ref, k_rep)
+            delta = beta_r[t, :, None] * (v_r[t] - vp)
+            S_ref += delta[:, :, None] * k_rep[:, None, :]
+            y_r[t] = np.einsum("hvd,hd->hv", S_ref, q_rep)
+        gnw = _f64(f"{sp}.linear_attn.norm.weight")
+        y_rms = np.sqrt(np.mean(y_r * y_r, axis=-1, keepdims=True) + eps)
+        y_r = (y_r / y_rms) * gnw[None, None, :] * (z_r.reshape(128, Hv, dv) * _np_sig(z_r.reshape(128, Hv, dv)))
+        attn_out_r = y_r.reshape(128, Hv * dv) @ _deq_lin(f"{sp}.linear_attn.out_proj").T
+        s_mid = _hc_comb_f64(x128_f64, attn_out_r, inj_a)
+        bi_m, inj_m = _hc_mix_f64(s_mid, f"{sp}.mlp_hyper_connection")
+        rlog = bi_m @ _deq_lin(f"{sp}.mlp.gate").T
+        rlog_s = rlog - np.max(rlog, axis=-1, keepdims=True)
+        rprobs = np.exp(rlog_s) / np.sum(np.exp(rlog_s), axis=-1, keepdims=True)
+        topk_idx = np.argsort(-rlog, axis=-1, kind="stable")[:, :top_k]
+        topk_w = np.take_along_axis(rprobs, topk_idx, axis=-1)
+        topk_w = topk_w / np.sum(topk_w, axis=-1, keepdims=True)
+        sh_g = bi_m @ _deq_lin(f"{sp}.mlp.shared_expert.gate_proj").T
+        sh_u = bi_m @ _deq_lin(f"{sp}.mlp.shared_expert.up_proj").T
+        sh_o = ((sh_g * _np_sig(sh_g)) * sh_u) @ _deq_lin(f"{sp}.mlp.shared_expert.down_proj").T
+        sh_sc = _np_sig(bi_m @ _deq_lin(f"{sp}.mlp.shared_expert_gate").T)
+        moe_r = sh_o * sh_sc
+        # Dequantize only experts actually hit in this 128-token batch
+        hit_experts = sorted(set(int(e) for e in topk_idx.reshape(-1)))
+        for e in hit_experts:
+            g_w = _dequant_nvfp4_f64(gu_p[e, 0::2], gu_s[e, 0::2], float(gu_s2[e, 0]), H)
+            u_w = _dequant_nvfp4_f64(gu_p[e, 1::2], gu_s[e, 1::2], float(gu_s2[e, 1]), H)
+            d_w = _dequant_nvfp4_f64(dn_p[e], dn_s[e], float(dn_s2[e]), I)
+            rows_e, slots_e = np.where(topk_idx == e)
+            a_e = bi_m[rows_e]
+            gv_e = a_e @ g_w.T
+            uv_e = a_e @ u_w.T
+            act_e = (gv_e * _np_sig(gv_e)) * uv_e
+            out_e = act_e @ d_w.T
+            for idx_r, (mr, kr) in enumerate(zip(rows_e, slots_e)):
+                moe_r[mr] += out_e[idx_r] * topk_w[mr, kr]
+        ref128_out = _hc_comb_f64(s_mid, moe_r, inj_m)
+
+        # (a) M = 128 Wave 2B vs FP64 reference AND vs prior M3.5 GPU
+        w2b_128, w2b_s128, w2b_c128 = _run_l0(x128_u16, list(range(128)), wave2b=True)
+        old_128, old_s128, _ = _run_l0(x128_u16, list(range(128)), wave2b=False)
+        cos_128_f64 = _cosine_sim(w2b_128, ref128_out)
+        cos_128_s_f64 = _cosine_sim(w2b_s128, S_ref.reshape(-1))
+        cos_128_vs_old = _cosine_sim(w2b_128, old_128)
+        assert cos_128_f64 > 0.999, f"L0 M=128 cos vs FP64={cos_128_f64:.6f}"
+        assert cos_128_s_f64 > 0.9999, f"L0 M=128 GDN S_t cos vs FP64={cos_128_s_f64:.6f}"
+        assert cos_128_vs_old > 0.9995, f"L0 M=128 cos vs M3.5={cos_128_vs_old:.6f}"
+
+        # (b) Chunked 64 + 64 vs monolithic 128 (prefix-cached extend matches fresh prefill!)
+        ch1_out, _, _ = _run_l0(x128_u16[:64], list(range(64)), wave2b=True, reset_state=True)
+        ch2_out, ch_s128, ch_c128 = _run_l0(x128_u16[64:], list(range(64, 128)), wave2b=True, reset_state=False)
+        ch_full = np.concatenate([ch1_out, ch2_out], axis=0)
+        cos_chunk = _cosine_sim(ch_full, w2b_128)
+        cos_chunk_s = _cosine_sim(ch_s128, w2b_s128)
+        cos_chunk_c = _cosine_sim(ch_c128, w2b_c128)
+        assert cos_chunk > 0.9999, f"L0 chunked 64+64 vs 128 out cos={cos_chunk:.6f}"
+        assert cos_chunk_s > 0.9999, f"L0 chunked 64+64 vs 128 S_t cos={cos_chunk_s:.6f}"
+        assert cos_chunk_c > 0.9999, f"L0 chunked 64+64 vs 128 conv cos={cos_chunk_c:.6f}"
+
+        # (c) Padded q_len = 37 inside M = 128 bucket + null-row-0 immutability!
+        pos_pad37 = list(range(37)) + [-1] * (128 - 37)
+        pad37_out, pad37_s, pad37_c = _run_l0(x128_u16, pos_pad37, wave2b=True, reset_state=True)
+        ref37_out, ref37_s, ref37_c = _run_l0(x128_u16[:37], list(range(37)), wave2b=False, reset_state=True)
+        cos_pad37 = _cosine_sim(pad37_out[:37], ref37_out)
+        cos_pad37_s = _cosine_sim(pad37_s, ref37_s)
+        cos_pad37_c = _cosine_sim(pad37_c, ref37_c)
+        assert cos_pad37 > 0.999, f"L0 padded 37/128 cos={cos_pad37:.6f}"
+        assert cos_pad37_s > 0.9999, f"L0 padded 37/128 S_t cos={cos_pad37_s:.6f}"
+        assert cos_pad37_c > 0.9999, f"L0 padded 37/128 conv cos={cos_pad37_c:.6f}"
+        null_row0 = replay.read_buffer(aids["state_pool"], 0, row_stride_f32 * 4)
+        assert all(b == 0 for b in null_row0), "Null row 0 mutated!"
+
+        # (d) M = 512 Wave 2B vs prior M3.5 GPU reference
+        x512_u16 = f32_to_bf16_u16(rng.normal(0.0, 0.2, size=(512, S, H)).astype(np.float32))
+        w2b_512, w2b_s512, _ = _run_l0(x512_u16, list(range(512)), wave2b=True)
+        old_512, old_s512, _ = _run_l0(x512_u16, list(range(512)), wave2b=False)
+        cos_512 = _cosine_sim(w2b_512, old_512)
+        cos_512_s = _cosine_sim(w2b_s512, old_s512)
+        assert cos_512 > 0.999, f"L0 M=512 cos vs M3.5={cos_512:.6f}"
+        assert cos_512_s > 0.9999, f"L0 M=512 GDN S_t cos vs M3.5={cos_512_s:.6f}"
+
+        # (e) Per-layer prefill speedup benchmark at M = 128, 512, 2048
+        x2048_u16 = np.concatenate([x512_u16] * 4, axis=0)
+        timings: dict[str, float] = {}
+        for bm, x_arr in ((128, x128_u16), (512, x512_u16), (2048, x2048_u16)):
+            replay.write_buffer(aids["streams"], x_arr.tobytes(), 0)
+            replay.write_buffer(aids["positions"], np.arange(bm, dtype=np.int32).tobytes(), 0)
+            replay.write_buffer(aids["slot_ids"], np.ones((bm,), dtype=np.int32).tobytes(), 0)
+            rops_new, pb_new = _build_l0_ops(bm, wave2b=True)
+            replay.write_buffer(param_aid, pb_new, 0)
+            for _ in range(2):
+                replay.replay_program(rops_new, False)
+            ms_new = sorted(float(replay.replay_program(rops_new, False)["gpu_elapsed_us"]) / 1000.0 for _ in range(5))[2]
+            timings[f"w2b_{bm}"] = ms_new
+            if bm <= 512:
+                rops_old, pb_old = _build_l0_ops(bm, wave2b=False)
+                replay.write_buffer(param_aid, pb_old, 0)
+                for _ in range(1):
+                    replay.replay_program(rops_old, False)
+                ms_old = sorted(float(replay.replay_program(rops_old, False)["gpu_elapsed_us"]) / 1000.0 for _ in range(3))[1]
+                timings[f"old_{bm}"] = ms_old
+
+        assert timings["w2b_128"] < timings["old_128"] * 0.5, f"Expected >2x speedup at M=128: {timings}"
+        assert timings["w2b_512"] < timings["old_512"] * 0.35, f"Expected >2.8x speedup at M=512: {timings}"
+        print(
+            f"\n[W2B L0 GDN+HC+256E-MoE] cos128_f64={cos_128_f64:.6f} cos128_S={cos_128_s_f64:.6f} "
+            f"cos64+64={cos_chunk:.6f} cosPad37={cos_pad37:.6f} cos512={cos_512:.6f} | "
+            f"M=128: {timings['old_128']:.2f}->{timings['w2b_128']:.2f}ms ({timings['old_128']/timings['w2b_128']:.2f}x) | "
+            f"M=512: {timings['old_512']:.2f}->{timings['w2b_512']:.2f}ms ({timings['old_512']/timings['w2b_512']:.2f}x) | "
+            f"M=2048: {timings['w2b_2048']:.2f}ms ({2048.0 / (timings['w2b_2048']/1000.0):.0f} tok/s/layer)"
+        )
+    finally:
+        for cm in cms.values():
+            cm.__exit__(None, None, None)
+
+
+def test_qwen4_w2b_real_layer3_qsa_prefill_parity_and_speed(tmp_path: Path) -> None:
+    """Wave 2B real QAD Layer 3 QSA D=256 4o6kv `flash_prefill_nax_4o6_d256_qsa` parity & speedup."""
+    import math
+
+    import grain
+    import superalloy_crucible as crucible
+    from safetensors import safe_open
+
+    from alloys.recipes.qwen4_moe.exporter import (
+        QWEN4_GLUE_MSL,
+        _ParamArena,
+        _bundle_op_to_replay_op,
+        _dispatch_op,
+        _pack_qwen4_gemm_params,
+        _preprocess_msl_source,
+        _split_head_interleaved_q_proj_mxfp8,
+        f32_to_bf16_u16,
+    )
+
+    qad_dir = Path("/Users/jg/.cache/superalloy/models/Qwen4-35B-A3B-LIL-QAD")
+    assert qad_dir.is_dir(), f"Real Qwen4-35B-A3B-LIL-QAD checkpoint missing at {qad_dir}"
+    wmap = json.loads((qad_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
+
+    def _pt(key: str) -> torch.Tensor:
+        with safe_open(qad_dir / wmap[key], framework="pt", device="cpu") as f:
+            return f.get_tensor(key)
+
+    def _u8(key: str) -> np.ndarray:
+        return np.ascontiguousarray(_pt(key).contiguous().view(torch.uint8).cpu().numpy(), dtype=np.uint8)
+
+    def _f32(key: str) -> np.ndarray:
+        return np.ascontiguousarray(_pt(key).detach().cpu().float().numpy(), dtype=np.float32)
+
+    H, Hq, Hkv, D = 2048, 16, 2, 256
+    Q_dim, KV_dim = Hq * D, Hkv * D
+    rot_dim = 64
+    rope_theta = 10_000_000.0
+    eps = 1e-6
+    page_tokens = 64
+    max_pages = 64
+    num_pages = 64
+    sm_scale = 1.0 / math.sqrt(float(D))
+    sp = "model.language_model.layers.3.self_attn"
+
+    entries: list[tuple[str, str, int]] = []
+    for kname, fns, tx in (
+        ("gemm_mxfp8_w8a16_nax", ["gemm_mxfp8_w8a16_nax_64x64_bf16", "gemm_mxfp8_w8a16_nax_128x64_bf16"], 128),
+        ("qk_rmsnorm_rope", ["qk_rmsnorm_rope_bf16"], 128),
+        ("paged_kv_write", ["paged_kv_write_4o6"], 128),
+        ("qsa_attention", ["qsa_extend_4o6_d256"], 128),
+        ("flash_prefill_nax", ["flash_prefill_nax_4o6_d256_qsa"], 128),
+    ):
+        src = grain.preprocess_msl(grain.kernel_path(kname))
+        for fn in fns:
+            entries.append((fn, src, tx))
+    entries.append(("qwen4_gemm_mxfp8_w8a16_mma_bf16", _preprocess_msl_source(QWEN4_GLUE_MSL), 128))
+
+    archive_path = tmp_path / "w2b_l3_qsa.mtl4archive"
+    crucible.compile_mtl4_archive(
+        [{"name": fn, "label": fn, "source_utf8": src, "include_dir": None, "req_threads_x": tx, "support_icb": False} for fn, src, tx in entries],
+        str(archive_path),
+    )
+    replay = crucible.QualificationReplay.from_archive(str(archive_path))
+    pso = {fn: int(replay.load_pipeline(fn, fn, tx, False)["pipeline_idx"]) for fn, _, tx in entries}
+
+    next_aid = 1
+    aids: dict[str, int] = {}
+
+    def _buf(name: str, data: bytes | int) -> int:
+        nonlocal next_aid
+        aid = next_aid
+        next_aid += 1
+        nb = max(256, data if isinstance(data, int) else len(data))
+        replay.allocate_buffer(aid, nb, False)
+        replay.write_buffer(aid, bytes(nb) if isinstance(data, int) else data, 0)
+        aids[name] = aid
+        return aid
+
+    q_w, q_s, g_w, g_s = _split_head_interleaved_q_proj_mxfp8(
+        _u8(f"{sp}.q_proj.weight"), _u8(f"{sp}.q_proj.weight_scale"), num_q_heads=Hq, head_dim=D, hidden_size=H
+    )
+    _buf("q.w", q_w)
+    _buf("q.s", q_s)
+    _buf("g.w", g_w)
+    _buf("g.s", g_s)
+    for kdst, ksrc in (("k", "k_proj"), ("v", "v_proj"), ("o", "o_proj")):
+        _buf(f"{kdst}.w", _u8(f"{sp}.{ksrc}.weight").tobytes())
+        _buf(f"{kdst}.s", _u8(f"{sp}.{ksrc}.weight_scale").tobytes())
+    _buf("q_norm", (1.0 + _f32(f"{sp}.q_norm.weight")).astype(np.float32).tobytes())
+    _buf("k_norm", (1.0 + _f32(f"{sp}.k_norm.weight")).astype(np.float32).tobytes())
+
+    M_MAX = 2048
+    head_bytes_4o6 = (D // 2) + (D // 16)  # 144 B
+    kv_plane_bytes = num_pages * page_tokens * Hkv * head_bytes_4o6
+    _buf("normed", M_MAX * H * 2)
+    _buf("q_bf16", M_MAX * Q_dim * 2)
+    _buf("g_bf16", M_MAX * Q_dim * 2)
+    _buf("k_bf16", M_MAX * KV_dim * 2)
+    _buf("v_bf16", M_MAX * KV_dim * 2)
+    _buf("attn_flat", M_MAX * Q_dim * 2)
+    _buf("out_bf16", M_MAX * H * 2)
+    _buf("kv_k", kv_plane_bytes)
+    _buf("kv_v", kv_plane_bytes)
+    _buf("bt", max_pages * 4)
+    _buf("sel_pg", 64 * 4)
+    _buf("pos", M_MAX * 4)
+    _buf("kv_slots", M_MAX * 4)
+    _buf("req_idx", M_MAX * 4)
+    _buf("seq_lens", 16)
+    param_aid = _buf("params", 65536)
+
+    def _build_qsa_ops(M: int, *, use_flash: bool) -> tuple[list[dict[str, Any]], bytes]:
+        arena = _ParamArena()
+        ops: list[dict[str, Any]] = []
+
+        def _p(k: str, b: bytes) -> tuple[int, int]:
+            return param_aid, arena.add(k, b)
+
+        tm = 128 if M >= 128 else 64
+        mx_fn = f"gemm_mxfp8_w8a16_nax_{tm}x64_bf16"
+        for idx_p, (wn, ok, no, ki) in enumerate((("q", "q_bf16", Q_dim, H), ("g", "g_bf16", Q_dim, H), ("k", "k_bf16", KV_dim, H), ("v", "v_bf16", KV_dim, H))):
+            if use_flash:
+                pa, po = _p(f"mx_{M}_{no}_{ki}", grain.pack_gemm_params(M, no, ki, ki, ki, no, 0, ki // 32))
+                ops.append(_dispatch_op(pso[mx_fn], ((no + 63) // 64, (M + tm - 1) // tm, 1), (128, 1, 1),
+                                        [(0, aids["normed"], 0), (1, aids[f"{wn}.w"], 0), (2, aids[f"{wn}.s"], 0), (3, aids[ok], 0), (4, pa, po)],
+                                        barrier_before=0))
+            else:
+                n_mode, n_tile = (2, 16) if no <= 4096 else (1, 32)
+                pa, po = _p(f"oldmx_{M}_{no}_{ki}_{n_mode}", _pack_qwen4_gemm_params(M, no, ki, ki, ki, no, b_scale_stride=ki // 32, n_tile_mode=n_mode))
+                ops.append(_dispatch_op(pso["qwen4_gemm_mxfp8_w8a16_mma_bf16"], ((no + n_tile - 1) // n_tile, (M + 7) // 8, 1), (128, 1, 1),
+                                        [(0, aids["normed"], 0), (1, aids[f"{wn}.w"], 0), (2, aids[f"{wn}.s"], 0), (3, aids[ok], 0), (4, pa, po)],
+                                        barrier_before=0))
+        rp = _p(f"rope_{M}", grain.pack_qk_norm_rope_params(M, Hq, Hkv, D, Q_dim, KV_dim, eps, rope_theta, rot_dim))
+        ops.append(_dispatch_op(pso["qk_rmsnorm_rope_bf16"], ((Hq + Hkv + 3) // 4, M, 1), (128, 1, 1),
+                                [(0, aids["q_bf16"], 0), (1, aids["k_bf16"], 0), (2, aids["q_norm"], 0), (3, aids["k_norm"], 0), (4, aids["pos"], 0), (5, *rp)],
+                                barrier_before=2))
+        kwp = _p(f"kvw_{M}", grain.pack_kv_write_params(M, Hkv, D, KV_dim, KV_dim, page_tokens, num_pages, 1.0, 1.0))
+        ops.append(_dispatch_op(pso["paged_kv_write_4o6"], (Hkv, M, 1), (128, 1, 1),
+                                [(0, aids["k_bf16"], 0), (1, aids["v_bf16"], 0), (2, aids["kv_slots"], 0), (3, aids["kv_k"], 0), (4, aids["kv_v"], 0), (5, *kwp)],
+                                barrier_before=2))
+        if use_flash:
+            fp = _p(f"fqsa_{M}", grain.pack_flash_prefill_qsa_params(M, Hq, Hkv, D, Q_dim, Q_dim, Q_dim, page_tokens, max_pages, num_pages, 1, 1, sm_scale, 1.0, 1.0, 0))
+            ops.append(_dispatch_op(pso["flash_prefill_nax_4o6_d256_qsa"], ((M + 31) // 32, Hq, 1), (128, 1, 1),
+                                    [(0, aids["q_bf16"], 0), (1, aids["kv_k"], 0), (2, aids["kv_v"], 0), (3, aids["bt"], 0),
+                                     (4, aids["pos"], 0), (5, aids["seq_lens"], 0), (6, aids["g_bf16"], 0), (7, aids["attn_flat"], 0), (8, *fp)],
+                                    barrier_before=2))
+            op_p = _p(f"mxo_{M}", grain.pack_gemm_params(M, H, Q_dim, Q_dim, Q_dim, H, 0, Q_dim // 32))
+            ops.append(_dispatch_op(pso[mx_fn], ((H + 63) // 64, (M + tm - 1) // tm, 1), (128, 1, 1),
+                                    [(0, aids["attn_flat"], 0), (1, aids["o.w"], 0), (2, aids["o.s"], 0), (3, aids["out_bf16"], 0), (4, *op_p)],
+                                    barrier_before=2))
+        else:
+            qp = _p(f"eqsa_{M}", grain.pack_qsa_attn_params(M, 1, Hq, Hkv, D, Q_dim, Q_dim, page_tokens, max_pages, num_pages, 0, 1, sm_scale, 1.0, 1.0))
+            ops.append(_dispatch_op(pso["qsa_extend_4o6_d256"], (Hq, M, 1), (128, 1, 1),
+                                    [(0, aids["q_bf16"], 0), (1, aids["kv_k"], 0), (2, aids["kv_v"], 0), (3, aids["bt"], 0),
+                                     (4, aids["sel_pg"], 0), (5, aids["seq_lens"], 0), (6, aids["req_idx"], 0), (7, aids["pos"], 0),
+                                     (8, aids["g_bf16"], 0), (9, aids["attn_flat"], 0), (10, *qp)],
+                                    barrier_before=2))
+            op_p = _p(f"oldmxo_{M}", _pack_qwen4_gemm_params(M, H, Q_dim, Q_dim, Q_dim, H, b_scale_stride=Q_dim // 32, n_tile_mode=2))
+            ops.append(_dispatch_op(pso["qwen4_gemm_mxfp8_w8a16_mma_bf16"], ((H + 15) // 16, (M + 7) // 8, 1), (128, 1, 1),
+                                    [(0, aids["attn_flat"], 0), (1, aids["o.w"], 0), (2, aids["o.s"], 0), (3, aids["out_bf16"], 0), (4, *op_p)],
+                                    barrier_before=2))
+        return [_bundle_op_to_replay_op(op) for op in ops], arena.finish_16k()
+
+    def _run_qsa(x_u16: np.ndarray, positions: list[int], kv_len: int, *, use_flash: bool, clear_kv: bool = True) -> np.ndarray:
+        M = len(positions)
+        if clear_kv:
+            replay.write_buffer(aids["kv_k"], bytes(kv_plane_bytes), 0)
+            replay.write_buffer(aids["kv_v"], bytes(kv_plane_bytes), 0)
+        bt = [(pg * 3 + 1) % num_pages for pg in range(max_pages)]
+        slots = [(bt[p // page_tokens] * page_tokens + (p % page_tokens)) if p >= 0 else -1 for p in positions]
+        ridx = [0 if p >= 0 else -1 for p in positions]
+        replay.write_buffer(aids["normed"], x_u16.tobytes(), 0)
+        replay.write_buffer(aids["bt"], np.asarray(bt, dtype=np.int32).tobytes(), 0)
+        replay.write_buffer(aids["pos"], np.asarray(positions, dtype=np.int32).tobytes(), 0)
+        replay.write_buffer(aids["kv_slots"], np.asarray(slots, dtype=np.int32).tobytes(), 0)
+        replay.write_buffer(aids["req_idx"], np.asarray(ridx, dtype=np.int32).tobytes(), 0)
+        replay.write_buffer(aids["seq_lens"], np.asarray([kv_len], dtype=np.int32).tobytes(), 0)
+        rops, pbytes = _build_qsa_ops(M, use_flash=use_flash)
+        replay.write_buffer(param_aid, pbytes, 0)
+        replay.replay_program(rops, False)
+        return _bf16_u16_to_f32(replay.read_buffer(aids["out_bf16"], 0, M * H * 2)).reshape(M, H)
+
+    rng = np.random.default_rng(20261218)
+    x128 = f32_to_bf16_u16(rng.normal(0.0, 0.25, size=(128, H)).astype(np.float32))
+    x512 = f32_to_bf16_u16(rng.normal(0.0, 0.25, size=(512, H)).astype(np.float32))
+    x2048 = np.concatenate([x512] * 4, axis=0)
+
+    # (a) M = 128 & M = 512 parity vs qsa_extend_4o6_d256
+    fl128 = _run_qsa(x128, list(range(128)), 128, use_flash=True)
+    ex128 = _run_qsa(x128, list(range(128)), 128, use_flash=False)
+    cos_128 = _cosine_sim(fl128, ex128)
+    assert cos_128 > 0.9999, f"L3 QSA M=128 cos={cos_128:.6f}"
+
+    fl512 = _run_qsa(x512, list(range(512)), 512, use_flash=True)
+    ex512 = _run_qsa(x512, list(range(512)), 512, use_flash=False)
+    cos_512 = _cosine_sim(fl512, ex512)
+    assert cos_512 > 0.9999, f"L3 QSA M=512 cos={cos_512:.6f}"
+
+    # (b) Chunked 64 + 64 prefix-cached extend vs monolithic 128
+    c1 = _run_qsa(x128[:64], list(range(64)), 64, use_flash=True, clear_kv=True)
+    c2 = _run_qsa(x128[64:], list(range(64, 128)), 128, use_flash=True, clear_kv=False)
+    cos_chunk = _cosine_sim(np.concatenate([c1, c2], axis=0), fl128)
+    assert cos_chunk > 0.9999, f"L3 QSA 64+64 vs 128 cos={cos_chunk:.6f}"
+
+    # (c) Padded q_len = 37 in M = 128 bucket
+    pad_pos = list(range(37)) + [-1] * (128 - 37)
+    fl_pad = _run_qsa(x128, pad_pos, 37, use_flash=True, clear_kv=True)
+    ex_37 = _run_qsa(x128[:37], list(range(37)), 37, use_flash=False, clear_kv=True)
+    cos_pad37 = _cosine_sim(fl_pad[:37], ex_37)
+    assert cos_pad37 > 0.9999, f"L3 QSA padded 37/128 cos={cos_pad37:.6f}"
+    assert float(np.max(np.abs(fl_pad[37:]))) == 0.0, "Padded QSA tail rows must be zero"
+
+    # (d) Speedup benchmark at M = 128, 512, 2048
+    bt = [(pg * 3 + 1) % num_pages for pg in range(max_pages)]
+    replay.write_buffer(aids["bt"], np.asarray(bt, dtype=np.int32).tobytes(), 0)
+    tmap: dict[str, float] = {}
+    for bm, xa in ((128, x128), (512, x512), (2048, x2048)):
+        slots = [bt[p // page_tokens] * page_tokens + (p % page_tokens) for p in range(bm)]
+        replay.write_buffer(aids["normed"], xa.tobytes(), 0)
+        replay.write_buffer(aids["pos"], np.arange(bm, dtype=np.int32).tobytes(), 0)
+        replay.write_buffer(aids["kv_slots"], np.asarray(slots, dtype=np.int32).tobytes(), 0)
+        replay.write_buffer(aids["req_idx"], np.zeros((bm,), dtype=np.int32).tobytes(), 0)
+        replay.write_buffer(aids["seq_lens"], np.asarray([bm], dtype=np.int32).tobytes(), 0)
+        for tag, uf in (("flash", True), ("ext", False)):
+            rops, pb = _build_qsa_ops(bm, use_flash=uf)
+            replay.write_buffer(param_aid, pb, 0)
+            for _ in range(2):
+                replay.replay_program(rops, False)
+            tmap[f"{tag}_{bm}"] = sorted(float(replay.replay_program(rops, False)["gpu_elapsed_us"]) / 1000.0 for _ in range(5))[2]
+    assert tmap["flash_128"] < tmap["ext_128"], f"Expected Wave 2B QSA faster than M3.5 at M=128: {tmap}"
+    assert tmap["flash_512"] < tmap["ext_512"], f"Expected Wave 2B QSA faster than M3.5 at M=512: {tmap}"
+    assert tmap["flash_2048"] < tmap["ext_2048"] * 0.75, f"Expected >1.33x Wave 2B QSA speedup at M=2048: {tmap}"
+    print(
+        f"\n[W2B L3 QSA 4o6 D=256] cos128={cos_128:.6f} cos512={cos_512:.6f} cos64+64={cos_chunk:.6f} cosPad37={cos_pad37:.6f} | "
+        f"M=128: {tmap['ext_128']:.2f}->{tmap['flash_128']:.2f}ms ({tmap['ext_128']/tmap['flash_128']:.2f}x) | "
+        f"M=512: {tmap['ext_512']:.2f}->{tmap['flash_512']:.2f}ms ({tmap['ext_512']/tmap['flash_512']:.2f}x) | "
+        f"M=2048: {tmap['ext_2048']:.2f}->{tmap['flash_2048']:.2f}ms ({tmap['ext_2048']/tmap['flash_2048']:.2f}x)"
+    )
+
+
+def test_qwen4_w2b_real_layer1_parallel_ple_prefill_parity_and_speed(tmp_path: Path) -> None:
+    """Wave 2B real QAD Layer 1 parallel NVFP4 PLE gather + NAX key/value proj at M = 128 & M = 512."""
+    import grain
+    import superalloy_crucible as crucible
+    from safetensors import safe_open
+
+    from alloys.recipes._types import align_up
+    from alloys.recipes.qwen4_moe.exporter import (
+        QWEN4_GLUE_MSL,
+        _ParamArena,
+        _bundle_op_to_replay_op,
+        _dispatch_op,
+        _pack_qwen4_ple_params,
+        _preprocess_msl_source,
+    )
+
+    qad_dir = Path("/Users/jg/.cache/superalloy/models/Qwen4-35B-A3B-LIL-QAD")
+    assert qad_dir.is_dir(), f"Real Qwen4-35B-A3B-LIL-QAD checkpoint missing at {qad_dir}"
+    wmap = json.loads((qad_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
+
+    def _pt(key: str) -> torch.Tensor:
+        with safe_open(qad_dir / wmap[key], framework="pt", device="cpu") as f:
+            return f.get_tensor(key)
+
+    ple_p = "model.language_model.layers.1.ple"
+    S, H, head_dim = 4, 2048, 128
+    eos_id = 248_044
+    rows_per_shard = 4096
+    total_rows = rows_per_shard * 2
+    sh0_w = _pt(f"{ple_p}.ple_embedding.ngram_embedding.shard_0.weight")[:rows_per_shard].contiguous().view(torch.uint8)
+    sh0_s = _pt(f"{ple_p}.ple_embedding.ngram_embedding.shard_0.weight_scale")[:rows_per_shard].contiguous().view(torch.uint8)
+    sh1_w = _pt(f"{ple_p}.ple_embedding.ngram_embedding.shard_1.weight")[:rows_per_shard].contiguous().view(torch.uint8)
+    sh1_s = _pt(f"{ple_p}.ple_embedding.ngram_embedding.shard_1.weight_scale")[:rows_per_shard].contiguous().view(torch.uint8)
+    table_w_u8 = torch.cat([sh0_w, sh1_w], dim=0).numpy()
+    table_s_u8 = torch.cat([sh0_s, sh1_s], dim=0).numpy()
+    ws2 = float(_pt(f"{ple_p}.ple_embedding.ngram_embedding.weight_scale_2").float().reshape(()).item())
+    ple_mult = _pt(f"{ple_p}.ple_embedding.layer_multipliers").to(torch.int64).numpy()
+    ple_vs = np.full((16,), 512, dtype=np.int64)
+    ple_off = np.arange(16, dtype=np.int64) * 512
+
+    # FP64 exact reference table
+    e2m1_lut = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=np.float64)
+    ts_f64 = torch.from_numpy(table_s_u8).view(torch.float8_e4m3fn).to(torch.float64).numpy()
+    vals = np.empty((total_rows, head_dim), dtype=np.float64)
+    vals[:, 0::2] = e2m1_lut[table_w_u8 & 0xF]
+    vals[:, 1::2] = e2m1_lut[(table_w_u8 >> 4) & 0xF]
+    table_f64 = (vals.reshape(total_rows, 8, 16) * ts_f64[:, :, None]).reshape(total_rows, head_dim) * ws2
+
+    glue_src = _preprocess_msl_source(QWEN4_GLUE_MSL)
+    entries = [
+        ("qwen4_ple_ngram_gather_nvfp4", glue_src, 128),
+        ("qwen4_ple_ngram_gather_nvfp4_prefill", glue_src, 128),
+        ("qwen4_ple_hist_update_i64", glue_src, 0),
+        ("gemm_bf16_out_128x64", grain.preprocess_msl(grain.kernel_path("gemm_bf16")), 128),
+    ]
+    archive_path = tmp_path / "w2b_l1_ple.mtl4archive"
+    crucible.compile_mtl4_archive(
+        [{"name": fn, "label": fn, "source_utf8": src, "include_dir": None, "req_threads_x": tx, "support_icb": False} for fn, src, tx in entries],
+        str(archive_path),
+    )
+    replay = crucible.QualificationReplay.from_archive(str(archive_path))
+    pso = {fn: int(replay.load_pipeline(fn, fn, tx, False)["pipeline_idx"]) for fn, _, tx in entries}
+
+    next_aid = 1
+    aids: dict[str, int] = {}
+
+    def _buf(name: str, data: bytes | int) -> int:
+        nonlocal next_aid
+        aid = next_aid
+        next_aid += 1
+        nb = max(256, data if isinstance(data, int) else len(data))
+        replay.allocate_buffer(aid, nb, False)
+        replay.write_buffer(aid, bytes(nb) if isinstance(data, int) else data, 0)
+        aids[name] = aid
+        return aid
+
+    M_MAX = 512
+    num_rows = 4
+    row_stride_bf16 = align_up(64, 64)
+    _buf("toks", M_MAX * 4)
+    _buf("pos", M_MAX * 4)
+    _buf("slots", M_MAX * 4)
+    _buf("mult", ple_mult.tobytes())
+    _buf("vs", ple_vs.tobytes())
+    _buf("off", ple_off.tobytes())
+    _buf("tw", table_w_u8.tobytes())
+    _buf("ts", table_s_u8.tobytes())
+    _buf("state", num_rows * row_stride_bf16 * 2)
+    _buf("emb_par", M_MAX * H * 2)
+    _buf("emb_seq", M_MAX * H * 2)
+    param_aid = _buf("params", 32768)
+
+    rng = np.random.default_rng(20261219)
+    toks128 = [int(x) for x in rng.integers(10, 200_000, size=(128,))]
+    toks128[42] = eos_id  # exercise EOS reset edge case mid-sequence!
+
+    # Compute FP64 reference for M = 128
+    ref_emb = np.zeros((128, H), dtype=np.float64)
+    p0, p1 = eos_id, eos_id
+    for t in range(128):
+        tok = toks128[t]
+        c0 = eos_id if p1 == eos_id else p1
+        c1 = eos_id if (p1 == eos_id or p0 == eos_id) else p0
+        for hd in range(16):
+            mx = (tok * int(ple_mult[0])) ^ (c0 * int(ple_mult[1]))
+            if hd >= 8:
+                mx ^= c1 * int(ple_mult[2])
+            row_id = int(mx % int(ple_vs[hd])) + int(ple_off[hd])
+            ref_emb[t, hd * head_dim : (hd + 1) * head_dim] = table_f64[row_id]
+        p0, p1 = p1, tok
+
+    def _run_ple(toks: list[int], positions: list[int], *, parallel: bool, reset_state: bool = True, slot: int = 1) -> tuple[np.ndarray, tuple[int, int]]:
+        M = len(toks)
+        if reset_state:
+            replay.write_buffer(aids["state"], bytes(num_rows * row_stride_bf16 * 2), 0)
+        replay.write_buffer(aids["toks"], np.asarray(toks, dtype=np.int32).tobytes(), 0)
+        replay.write_buffer(aids["pos"], np.asarray(positions, dtype=np.int32).tobytes(), 0)
+        replay.write_buffer(aids["slots"], np.full((M,), slot, dtype=np.int32).tobytes(), 0)
+        arena = _ParamArena()
+        p_off = arena.add(
+            "ple_p",
+            _pack_qwen4_ple_params(
+                m=M, s=S, h=H, conv_kernel=4, dilation=3, state_len=9,
+                state_row_stride_bf16=row_stride_bf16, ple_conv_offset_bf16=0, ple_hist_offset_i64=0,
+                num_state_rows=num_rows, eos_token_id=eos_id, is_spec_verify=0,
+                rms_eps=1e-6, weight_scale=ws2, table_rows=total_rows, ple_active=1,
+            ),
+        )
+        replay.write_buffer(param_aid, arena.finish_16k(), 0)
+        if parallel:
+            rops = [
+                _bundle_op_to_replay_op(
+                    _dispatch_op(
+                        pso["qwen4_ple_ngram_gather_nvfp4_prefill"], (16, M, 1), (128, 1, 1),
+                        [(0, aids["toks"], 0), (1, aids["pos"], 0), (2, aids["slots"], 0), (3, aids["mult"], 0),
+                         (4, aids["vs"], 0), (5, aids["off"], 0), (6, aids["tw"], 0), (7, aids["ts"], 0),
+                         (8, aids["state"], 0), (9, aids["emb_par"], 0), (10, param_aid, p_off)],
+                        barrier_before=0,
+                    )
+                ),
+                _bundle_op_to_replay_op(
+                    _dispatch_op(
+                        pso["qwen4_ple_hist_update_i64"], (1, 1, 1), (1, 1, 1),
+                        [(0, aids["toks"], 0), (1, aids["pos"], 0), (2, aids["slots"], 0), (3, aids["state"], 0), (4, param_aid, p_off)],
+                        barrier_before=2,
+                    )
+                ),
+            ]
+            out_aid = aids["emb_par"]
+        else:
+            rops = [
+                _bundle_op_to_replay_op(
+                    _dispatch_op(
+                        pso["qwen4_ple_ngram_gather_nvfp4"], (16, 1, 1), (128, 1, 1),
+                        [(0, aids["toks"], 0), (1, aids["pos"], 0), (2, aids["slots"], 0), (3, aids["mult"], 0),
+                         (4, aids["vs"], 0), (5, aids["off"], 0), (6, aids["tw"], 0), (7, aids["ts"], 0),
+                         (8, aids["state"], 0), (9, aids["state"], 0), (10, aids["emb_seq"], 0), (11, param_aid, p_off)],
+                        barrier_before=0,
+                    )
+                )
+            ]
+            out_aid = aids["emb_seq"]
+        replay.replay_program(rops, False)
+        emb = _bf16_u16_to_f32(replay.read_buffer(out_aid, 0, M * H * 2)).reshape(M, H)
+        hist = np.frombuffer(replay.read_buffer(aids["state"], slot * row_stride_bf16 * 2, 16), dtype=np.int64)
+        return emb, (int(hist[0]), int(hist[1]))
+
+    # (a) Fresh M = 128: cos > 0.9999 vs FP64 AND bit-identical vs sequential gather!
+    par128, hist_par = _run_ple(toks128, list(range(128)), parallel=True)
+    seq128, hist_seq = _run_ple(toks128, list(range(128)), parallel=False)
+    cos_f64 = _cosine_sim(par128, ref_emb)
+    assert cos_f64 > 0.9999, f"L1 parallel PLE M=128 cos vs FP64={cos_f64:.6f}"
+    assert np.array_equal(par128, seq128), "Parallel PLE gather must be bit-identical to sequential!"
+    assert hist_par == hist_seq == (toks128[126], toks128[127])
+
+    # (b) Chunked 64 + 64 vs monolithic 128
+    c1, _ = _run_ple(toks128[:64], list(range(64)), parallel=True, reset_state=True)
+    c2, hist_ch = _run_ple(toks128[64:], list(range(64, 128)), parallel=True, reset_state=False)
+    assert np.array_equal(np.concatenate([c1, c2], axis=0), par128)
+    assert hist_ch == (toks128[126], toks128[127])
+
+    # (c) Padded q_len = 37 in M = 128 bucket + null-row-0 immutability
+    pad37, hist_37 = _run_ple(toks128, list(range(37)) + [-1] * (128 - 37), parallel=True, reset_state=True)
+    assert np.array_equal(pad37[:37], par128[:37])
+    assert float(np.max(np.abs(pad37[37:]))) == 0.0
+    assert hist_37 == (toks128[35], toks128[36])
+    assert all(b == 0 for b in replay.read_buffer(aids["state"], 0, row_stride_bf16 * 2))
+
+    # (d) Parallel vs sequential PLE gather timing at M = 128 and M = 512
+    toks512 = [int(x) for x in rng.integers(10, 200_000, size=(512,))]
+    ple_t: dict[str, float] = {}
+    for bm, t_arr in ((128, toks128), (512, toks512)):
+        replay.write_buffer(aids["toks"], np.asarray(t_arr, dtype=np.int32).tobytes(), 0)
+        replay.write_buffer(aids["pos"], np.arange(bm, dtype=np.int32).tobytes(), 0)
+        replay.write_buffer(aids["slots"], np.ones((bm,), dtype=np.int32).tobytes(), 0)
+        arena = _ParamArena()
+        p_off = arena.add(
+            "ple_p",
+            _pack_qwen4_ple_params(
+                m=bm, s=S, h=H, conv_kernel=4, dilation=3, state_len=9,
+                state_row_stride_bf16=row_stride_bf16, ple_conv_offset_bf16=0, ple_hist_offset_i64=0,
+                num_state_rows=num_rows, eos_token_id=eos_id, is_spec_verify=0,
+                rms_eps=1e-6, weight_scale=ws2, table_rows=total_rows, ple_active=1,
+            ),
+        )
+        replay.write_buffer(param_aid, arena.finish_16k(), 0)
+        ops_par = [
+            _bundle_op_to_replay_op(_dispatch_op(
+                pso["qwen4_ple_ngram_gather_nvfp4_prefill"], (16, bm, 1), (128, 1, 1),
+                [(0, aids["toks"], 0), (1, aids["pos"], 0), (2, aids["slots"], 0), (3, aids["mult"], 0),
+                 (4, aids["vs"], 0), (5, aids["off"], 0), (6, aids["tw"], 0), (7, aids["ts"], 0),
+                 (8, aids["state"], 0), (9, aids["emb_par"], 0), (10, param_aid, p_off)],
+                barrier_before=0,
+            )),
+            _bundle_op_to_replay_op(_dispatch_op(
+                pso["qwen4_ple_hist_update_i64"], (1, 1, 1), (1, 1, 1),
+                [(0, aids["toks"], 0), (1, aids["pos"], 0), (2, aids["slots"], 0), (3, aids["state"], 0), (4, param_aid, p_off)],
+                barrier_before=2,
+            )),
+        ]
+        ops_seq = [
+            _bundle_op_to_replay_op(_dispatch_op(
+                pso["qwen4_ple_ngram_gather_nvfp4"], (16, 1, 1), (128, 1, 1),
+                [(0, aids["toks"], 0), (1, aids["pos"], 0), (2, aids["slots"], 0), (3, aids["mult"], 0),
+                 (4, aids["vs"], 0), (5, aids["off"], 0), (6, aids["tw"], 0), (7, aids["ts"], 0),
+                 (8, aids["state"], 0), (9, aids["state"], 0), (10, aids["emb_seq"], 0), (11, param_aid, p_off)],
+                barrier_before=0,
+            ))
+        ]
+        for tag, rops in (("par", ops_par), ("seq", ops_seq)):
+            for _ in range(2):
+                replay.replay_program(rops, False)
+            ple_t[f"{tag}_{bm}"] = sorted(float(replay.replay_program(rops, False)["gpu_elapsed_us"]) for _ in range(5))[2]
+    print(
+        f"\n[W2B L1 PLE NVFP4] cos128_f64={cos_f64:.6f} (bit-identical vs seq) | "
+        f"M=128: {ple_t['seq_128']:.1f}->{ple_t['par_128']:.1f}us ({ple_t['seq_128']/ple_t['par_128']:.2f}x) | "
+        f"M=512: {ple_t['seq_512']:.1f}->{ple_t['par_512']:.1f}us ({ple_t['seq_512']/ple_t['par_512']:.2f}x)"
+    )
+
+
+def test_qwen4_w2b_multi_bucket_export_contract_and_live_e2e(tmp_path: Path) -> None:
+    """Wave 2B multi-bucket (32/128/512/2048) contract validation, ScratchArena <= 350 MiB, & live E2E parity."""
+    from dataclasses import replace
+
+    import superalloy_crucible as crucible
+
+    from alloys.recipes.qwen4_moe.exporter import _compute_qwen4_scratch_layout
+    from alloys.recipes.qwen4_moe.spec import QWEN4_35B_A3B_GEOMETRY, RUNG2_LIVE_PREFILL_BUCKETS
+
+    # 1. Verify canonical 35B-A3B ScratchArena at M = 2048 stays <= 350 MiB across all arms & spec modes
+    canon_real = replace(QWEN4_35B_A3B_GEOMETRY, hc_lowrank=256, num_gdn_key_heads=16, ple_layer_index=1)
+    for arm_n in ("nvfp4", "bf16", "mxfp4", "pqa8"):
+        for inc_spec in (False, True):
+            _, sbytes = _compute_qwen4_scratch_layout(canon_real, max_m=2048, arm_name=arm_n, include_speculative=inc_spec)
+            assert sbytes <= 350 * 1024 * 1024, f"ScratchArena exceeded 350 MiB for {arm_n} spec={inc_spec}: {sbytes / (1024**2):.2f} MiB"
+
+    # 2. Multi-bucket (32/128/512/2048) export on NVFP4 + 4o6kv across none/mtp/dflash2 + live superalloy run E2E!
+    bin_path = _find_superalloy_binary()
+    cfg = _smoke_cfg()
+    prompts = [
+        "Hi",  # <= 32 tokens -> terminal_prefill_32
+        "Testing Wave 2B multi-bucket prefill across the 32 and 128 token buckets for Qwen4 NVFP4 MoE with 4o6kv QSA. " * 2,
+        "Wave 2B NAX prefill verification across the 512 token bucket with padded tail tokens and grouped MoE. " * 6,
+    ]
+    max_tokens = 16
+    outputs: dict[str, dict[str, str]] = {}
+
+    for method in ("none", "mtp", "dflash2"):
+        out_path = tmp_path / f"qwen4_w2b_mb_{method}.safetensors"
+        bundle = export_qwen4_moe_ingot(
+            output_path=out_path,
+            arm_name="nvfp4",
+            kv_precision="4o6",
+            config=cfg,
+            speculative_method=method,
+            seed=42,
+            for_live_serving=True,
+            prefill_buckets=RUNG2_LIVE_PREFILL_BUCKETS,
+        )
+        ver = dict(crucible.verify_ingot(str(bundle.ingot_path), bundle.public_key_hex))
+        assert ver.get("verified", True) is True
+        assert bundle.extra_metadata["prefill_buckets"] == [32, 128, 512, 2048]
+        assert bundle.extra_metadata["prefill_cap"] == 2048
+
+        idx_to_label = {idx: spec["archive_label"] for idx, spec in enumerate(bundle.pipelines)}
+        progs = {p["name"]: p["ops"] for p in bundle.program_bundle["programs"]}
+        for bcap, expected_w13 in (
+            (32, "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm16_bf16"),
+            (128, "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm16_bf16"),
+            (512, "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm32_bf16"),
+            (2048, "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_bf16"),
+        ):
+            for pname in (f"prefill_{bcap}", f"terminal_prefill_{bcap}"):
+                assert pname in progs, f"Missing {pname}"
+                labels = {idx_to_label[int(op["pipeline_idx"])] for op in progs[pname]}
+                assert expected_w13 in labels, f"{pname} missing {expected_w13}"
+                assert "qwen4_mask_padded_router_topk" in labels
+                assert "moe_sort_tokens_by_expert" in labels
+                assert "flash_prefill_nax_4o6_d256_qsa" in labels
+                assert "gemm_bf16_out_64x64" in labels or "gemm_bf16_out_128x64" in labels
+        dec_labels = {idx_to_label[int(op["pipeline_idx"])] for op in progs["decode_b1"]}
+        assert "moe_sort_tokens_by_expert" not in dec_labels, "decode_b1 must stay untouched!"
+
+        trust_path = tmp_path / f"trust_mb_{method}.json"
+        trust_path.write_text(
+            json.dumps(
+                {
+                    "publishers": [
+                        {
+                            "name": "test-dev",
+                            "namespace": "superalloy-rung2",
+                            "public_key": list(bytes.fromhex(bundle.public_key_hex)),
+                            "development": True,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        port = _pick_free_port()
+        proc = subprocess.Popen(
+            [
+                str(bin_path),
+                "run",
+                str(bundle.ingot_path),
+                "--port",
+                str(port),
+                "--trust-file",
+                str(trust_path),
+                "--min-cached-tokens-per-active",
+                "1024",
+                "--kv-cache-limit",
+                "concurrency",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            ready = False
+            for _ in range(120):
+                if proc.poll() is not None:
+                    err_txt = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                    raise AssertionError(f"superalloy run exited early for {method}: {err_txt}")
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=0.5) as resp:
+                        if resp.status == 200:
+                            ready = True
+                            break
+                except Exception:
+                    time.sleep(0.1)
+            assert ready, f"superalloy run did not become healthy for {method}"
+
+            outputs[method] = {}
+            for msg in prompts:
+                payload = json.dumps(
+                    {
+                        "model": "Qwen/Qwen4-35B-A3B",
+                        "messages": [{"role": "user", "content": msg}],
+                        "max_tokens": max_tokens,
+                        "temperature": 0.01,
+                        "top_k": 1,
+                        "top_p": 1.0,
+                        "seed": 42,
+                    }
+                ).encode("utf-8")
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                choice = data["choices"][0]
+                assert data["usage"]["completion_tokens"] == max_tokens
+                outputs[method][msg] = choice["message"]["content"]
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+    for msg in prompts:
+        assert outputs["mtp"][msg] == outputs["none"][msg], f"Multi-bucket MTP diverged from none on {msg[:40]!r}"
+        assert outputs["dflash2"][msg] == outputs["none"][msg], f"Multi-bucket DFlash2 diverged from none on {msg[:40]!r}"
+
 
 

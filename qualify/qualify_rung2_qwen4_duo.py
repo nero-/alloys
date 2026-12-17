@@ -393,6 +393,8 @@ def run_rung2_qualification(
             "ingot_path": str(bundle.ingot_path),
             "total_weight_bytes": int(bundle.total_weight_bytes),
             "weight_bytes_per_decode_step": int(bundle.weight_bytes_per_decode_step),
+            "scratch_bytes": int(bundle.extra_metadata.get("scratch_bytes", 0)),
+            "prefill_buckets": list(bundle.extra_metadata.get("prefill_buckets", [])),
             "export_seconds": round(export_s, 3),
             "draft_validated": v_draft is not None,
             "canonical_35b_a3b_residency": canonical_budgets,

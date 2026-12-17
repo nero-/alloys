@@ -70,6 +70,7 @@ from alloys.recipes.qwen4_moe.spec import (
     QWEN4_MOE_RECIPE,
     QWEN4_STEERING_SCALE_CORE_PARAM,
     RUNG2_COMPLETION_TOKEN_CAPACITY_T,
+    RUNG2_LIVE_PREFILL_BUCKETS,
     RUNG2_LIVE_PREFILL_CAP,
     RUNG2_MAX_ACTIVE,
     RUNG2_MAX_DRAFT_TOKENS,
@@ -5336,6 +5337,161 @@ static_assert(sizeof(Qwen4MoeFusedParams) == 48, "Qwen4MoeFusedParams must be 48
     }
 }
 
+// Wave 2B Parallel Layer-1 PLE NVFP4 Gather for prefill (M >= 32):
+// Parallelizes across ALL (head = 0..15, t = 0..M-1) so all 20 GPU cores hide random
+// DRAM latency across the 10.24 GiB NVFP4 table! Strictly read-only on state_pool_i64
+// (for t <= 1) -> zero RAW/WAR data race; paired with 1-thread qwen4_ple_hist_update_i64.
+// Dispatch: grid = (16, M, 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_ple_ngram_gather_nvfp4_prefill(
+    device const int* token_ids      [[buffer(0)]],
+    device const int* positions      [[buffer(1)]],
+    device const int* slot_ids       [[buffer(2)]],
+    device const long* multipliers   [[buffer(3)]], // [3]
+    device const long* vocab_sizes   [[buffer(4)]], // [16]
+    device const long* offsets       [[buffer(5)]], // [16]
+    device const uchar* table_u8     [[buffer(6)]], // [table_rows, head_dim / 2] packed E2M1
+    device const uchar* scales_u8    [[buffer(7)]], // [table_rows, head_dim / 16] F8_E4M3FN
+    device const long* state_pool_i64[[buffer(8)]],
+    device bfloat* ple_emb_out       [[buffer(9)]], // [M, 2048]
+    constant Qwen4PleParams& p       [[buffer(10)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]])
+{
+    const uint head = tgid.x;
+    const uint t = tgid.y;
+    const uint head_dim = p.H / 16u;
+    if (head >= 16u || t >= p.M || tid >= head_dim || p.M == 0u) return;
+
+    const ulong out_idx = ulong(t) * ulong(p.H) + ulong(head * head_dim + tid);
+    const int pos_t = positions[t];
+    if (pos_t < 0 || p.ple_active == 0u || p.table_rows == 0u) {
+        ple_emb_out[out_idx] = bfloat(0.0f);
+        return;
+    }
+
+    const long eos = long(p.eos_token_id);
+    long prev0 = eos;
+    long prev1 = eos;
+    if (pos_t > 0) {
+        const ulong row_stride_i64 = ulong(p.state_row_stride_bf16) / 4ull;
+        const int slot = slot_ids[0];
+        const bool valid_slot = (slot > 0) && (uint(slot) < p.num_state_rows);
+        const ulong hist_base = valid_slot
+            ? (ulong(uint(slot)) * row_stride_i64 + ulong(p.ple_hist_offset_i64))
+            : 0ull;
+        if (t == 0u) {
+            if (valid_slot) {
+                prev0 = state_pool_i64[hist_base + 0ull];
+                prev1 = state_pool_i64[hist_base + 1ull];
+            }
+        } else if (t == 1u) {
+            const int pos0 = positions[0];
+            if (pos0 >= 0) {
+                prev1 = long(token_ids[0]);
+                prev0 = (pos0 == 0) ? eos : (valid_slot ? state_pool_i64[hist_base + 1ull] : eos);
+            } else if (valid_slot) {
+                prev0 = state_pool_i64[hist_base + 0ull];
+                prev1 = state_pool_i64[hist_base + 1ull];
+            }
+        } else {
+            const int pos_m1 = positions[t - 1u];
+            if (pos_m1 >= 0) {
+                prev1 = long(token_ids[t - 1u]);
+                if (pos_m1 == 0) {
+                    prev0 = eos;
+                } else {
+                    const int pos_m2 = positions[t - 2u];
+                    prev0 = (pos_m2 >= 0) ? long(token_ids[t - 2u]) : eos;
+                }
+            }
+        }
+    }
+
+    const long tok = long(token_ids[t]);
+    const long ctx0 = (prev1 == eos) ? eos : prev1;
+    const long ctx1 = (prev1 == eos || prev0 == eos) ? eos : prev0;
+    long mixed = (tok * multipliers[0]) ^ (ctx0 * multipliers[1]);
+    if (head >= 8u) {
+        mixed ^= (ctx1 * multipliers[2]);
+    }
+    const long vsize = vocab_sizes[head];
+    long rem = mixed % vsize;
+    if (rem < 0l) rem += vsize;
+    const ulong row_id = ulong(rem + offsets[head]);
+    if (row_id < ulong(p.table_rows)) {
+        const ulong row_bytes_w = ulong(head_dim >> 1u);
+        const ulong row_bytes_s = ulong(head_dim >> 4u);
+        const uchar packed = table_u8[row_id * row_bytes_w + ulong(tid >> 1u)];
+        const uchar nib = ((tid & 1u) != 0u) ? (packed >> 4u) : (packed & 0xFu);
+        const float e2m1_val = qwen4_decode_fp4_e2m1_f32(nib);
+        const float sc = qwen4_decode_e4m3fn_f32(scales_u8[row_id * row_bytes_s + ulong(tid >> 4u)]);
+        ple_emb_out[out_idx] = bfloat(e2m1_val * sc * p.weight_scale);
+    } else {
+        ple_emb_out[out_idx] = bfloat(0.0f);
+    }
+}
+
+// Race-free 1-thread n-gram history update after parallel PLE gather (strictly null-row-0 immutable!).
+// Dispatch: grid = (1, 1, 1), tg = (1, 1, 1)
+[[kernel]] void qwen4_ple_hist_update_i64(
+    device const int* token_ids      [[buffer(0)]],
+    device const int* positions      [[buffer(1)]],
+    device const int* slot_ids       [[buffer(2)]],
+    device long* state_pool_i64      [[buffer(3)]],
+    constant Qwen4PleParams& p       [[buffer(4)]],
+    uint tid                         [[thread_position_in_grid]])
+{
+    if (tid != 0u || p.M == 0u || p.ple_active == 0u || p.table_rows == 0u) return;
+    const int slot = slot_ids[0];
+    if (slot <= 0 || uint(slot) >= p.num_state_rows) return;
+
+    // Binary search valid prefix [0..valid_M) where positions[t] >= 0
+    uint lo = 0u;
+    uint hi = p.M;
+    while (lo < hi) {
+        const uint mid = (lo + hi) >> 1u;
+        if (positions[mid] >= 0) lo = mid + 1u;
+        else                     hi = mid;
+    }
+    const uint valid_M = lo;
+    if (valid_M == 0u) return;
+
+    const ulong row_stride_i64 = ulong(p.state_row_stride_bf16) / 4ull;
+    const ulong hist_base = ulong(uint(slot)) * row_stride_i64 + ulong(p.ple_hist_offset_i64);
+    const long eos = long(p.eos_token_id);
+    const uint last = valid_M - 1u;
+    const long end_prev1 = long(token_ids[last]);
+    long end_prev0 = eos;
+    if (positions[last] == 0) {
+        end_prev0 = eos;
+    } else if (last >= 1u) {
+        end_prev0 = long(token_ids[last - 1u]);
+    } else {
+        end_prev0 = state_pool_i64[hist_base + 1ull];
+    }
+    state_pool_i64[hist_base + 0ull] = end_prev0;
+    state_pool_i64[hist_base + 1ull] = end_prev1;
+}
+
+// Wave 2B Padded-Row Router Mask: sets expert_ids[m, :] = -1 and expert_weights[m, :] = 0.0
+// whenever positions[m] < 0 so moe_sort_tokens_by_expert skips padded tail tokens -> ZERO wasted MoE work!
+// Dispatch: grid = (div_ceil(M * top_k, 256), 1, 1), tg = (256, 1, 1)
+[[kernel]] void qwen4_mask_padded_router_topk(
+    device const int* positions          [[buffer(0)]], // [M]
+    device int* expert_ids               [[buffer(1)]], // [M * top_k]
+    device float* expert_weights         [[buffer(2)]], // [M * top_k]
+    constant GrainMoeGroupedNaxParams& p [[buffer(3)]],
+    uint gid                             [[thread_position_in_grid]])
+{
+    const uint total_slots = p.M * p.top_k;
+    if (gid >= total_slots || p.top_k == 0u) return;
+    const uint m = gid / p.top_k;
+    if (positions[m] < 0) {
+        expert_ids[gid] = -1;
+        expert_weights[gid] = 0.0f;
+    }
+}
+
 // Fused PLE norm_key + norm_query + sqrt(|dot|)*sign gate + sigmoid(gate)*value + norm_conv.
 // Dispatch: grid = (S, M, 1), tg = (256, 1, 1)
 [[kernel]] void qwen4_ple_gate_bf16(
@@ -8201,7 +8357,27 @@ def _build_qwen4_kernel_specs(
             entries.append((fn, src, req_tx))
 
     # Core dense, norm, gather, RoPE & KV write kernels
-    _add_grain("gemm_bf16", ["gemm_bf16_32x32", "gemm_bf16_64x64"], 128)
+    _add_grain(
+        "gemm_bf16",
+        [
+            "gemm_bf16_32x32",
+            "gemm_bf16_64x64",
+            "gemm_bf16_128x64",
+            "gemm_bf16_out_64x64",
+            "gemm_bf16_out_128x64",
+        ],
+        128,
+    )
+    if "gemm_mxfp8_w8a16_nax" in grain.KERNEL_CATALOG:
+        _add_grain(
+            "gemm_mxfp8_w8a16_nax",
+            [
+                "gemm_mxfp8_w8a16_nax_64x64_bf16",
+                "gemm_mxfp8_w8a16_nax_128x64_bf16",
+                "gemm_mxfp8_w8a16_nax_64x64_f32",
+            ],
+            128,
+        )
     _add_grain("rmsnorm", ["rmsnorm_bf16"], 256)
     _add_grain("residual_rmsnorm", ["residual_rmsnorm_bf16"], 256)
     _add_grain("gather_rows", ["gather_rows_bf16"], 256)
@@ -8209,11 +8385,23 @@ def _build_qwen4_kernel_specs(
     _add_grain("paged_kv_write", [f"paged_kv_write_{kv_suffix}"], 128)
     _add_grain("swiglu", ["swiglu_bf16"], 0)
 
-    # Week 4 hybrid & DUO sidecar kernels
-    _add_grain("gdn_recurrence", ["gdn_decode_step_fp32", "gdn_prefill_chunk_fp32"], 128)
+    # Week 4 hybrid & DUO sidecar kernels (+ Wave 2A Chunked WY NAX GDN & QSA 4o6kv flash prefill)
+    gdn_fns = ["gdn_decode_step_fp32", "gdn_prefill_chunk_fp32"]
+    if use_real_arch:
+        gdn_fns.extend(
+            [
+                "gdn_conv1d_prefill_bf16",
+                "gdn_wy_intra_chunk_fp32",
+                "gdn_prefill_chunk_wy_nax_fp32",
+                "gdn_gated_rmsnorm_bf16",
+            ]
+        )
+    _add_grain("gdn_recurrence", gdn_fns, 128)
     qsa_ext_suffix = "bf16" if kv_suffix == "bf16" else "4o6"
     qsa_fns = [f"qsa_decode_{kv_suffix}_d256", f"qsa_extend_{qsa_ext_suffix}_d256"]
     _add_grain("qsa_attention", qsa_fns, 128)
+    if qsa_ext_suffix == "4o6" and "flash_prefill_nax" in grain.KERNEL_CATALOG:
+        _add_grain("flash_prefill_nax", ["flash_prefill_nax_4o6_d256_qsa"], 128)
     _add_grain("hc_mixer", ["hc_4stream_pre_bf16", "hc_4stream_post_bf16"], 0)
     ple_fns = ["ple_gather_mxfp4"] if arm_name == "mxfp4" else ["ple_gather_bf16"]
     _add_grain("ple_gather", ple_fns, 0)
@@ -8231,6 +8419,28 @@ def _build_qwen4_kernel_specs(
     elif arm_name == "pqa8":
         _add_grain("act_quant_int8_per_row", ["act_quant_int8_per_row"], 256)
         _add_grain("moe_w4a8_longk", ["moe_w4a8_longk_decode", "moe_w4a8_longk_prefill"], 128)
+    elif arm_name == "nvfp4" and "moe_grouped_nax" in grain.KERNEL_CATALOG:
+        _add_grain(
+            "moe_grouped_nax",
+            [
+                "moe_sort_tokens_by_expert",
+                "moe_gather_sorted_a_bf16",
+                "moe_weighted_scatter_reduce_bf16",
+            ],
+            0,
+        )
+        _add_grain(
+            "moe_grouped_nax",
+            [
+                "moe_nvfp4_w4a16_grouped_nax_bf16",
+                "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_bf16",
+                "moe_nvfp4_w4a16_grouped_nax_tm32_bf16",
+                "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm32_bf16",
+                "moe_nvfp4_w4a16_grouped_nax_tm16_bf16",
+                "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm16_bf16",
+            ],
+            128,
+        )
 
     # Thin Qwen4 glue kernels
     glue_fns = [
@@ -8279,6 +8489,8 @@ def _build_qwen4_kernel_specs(
                 ("qwen4_gdn_real_recurrence_gated_rmsnorm_fp32", 256),
                 ("qwen4_ple_hash_gather_fp8_bf16", 128),
                 ("qwen4_ple_ngram_gather_nvfp4", 128),
+                ("qwen4_ple_ngram_gather_nvfp4_prefill", 128),
+                ("qwen4_ple_hist_update_i64", 0),
                 ("qwen4_ple_gate_bf16", 256),
                 ("qwen4_ple_conv1d_d3_add_bf16", 0),
             ]
@@ -8288,6 +8500,7 @@ def _build_qwen4_kernel_specs(
     elif arm_name == "nvfp4":
         glue_fns.extend(
             [
+                ("qwen4_mask_padded_router_topk", 0),
                 ("qwen4_moe_nvfp4_gemm", 128),
                 ("qwen4_moe_group_smallm", 64),
                 ("qwen4_moe_nvfp4_w13_swiglu_bf16", 128),
@@ -8397,6 +8610,7 @@ def _compute_qwen4_scratch_layout(
     cfg: Qwen4MoeConfig,
     max_m: int,
     *,
+    arm_name: str = "bf16",
     include_speculative: bool = False,
     spec_num_cap_layers: int = 5,
     spec_verify_m: int = RUNG2_VERIFY_WIDTH,
@@ -8404,7 +8618,14 @@ def _compute_qwen4_scratch_layout(
     draft_kv_dim: int = 0,
     draft_intermediate: int = 0,
 ) -> tuple[dict[str, int], int]:
-    """Compute non-overlapping 256-byte-aligned scratch offsets for up to ``max_m`` tokens."""
+    """Compute strip-packed 256-byte-aligned scratch offsets for up to ``max_m`` tokens.
+
+    Keeps cross-layer persistent buffers (``streams``, ``branch_in``, ``normed``,
+    ``attn_out_*``, ``hc_normed``, ``hc_inj_logits``, ``spec_cand_hidden``, and small
+    draft/MTP buffers) strictly disjoint, while overlaying mutually exclusive stage
+    workspaces (PLE / HC-mix / GDN / QSA / MoE / SpecCtx / FusedSteer) so ``M = 2048``
+    for 35B-A3B stays compact (``~292 MiB <= 350 MiB``).
+    """
     H = cfg.hidden_size
     S = cfg.num_hc_streams
     I = cfg.intermediate_size
@@ -8418,8 +8639,10 @@ def _compute_qwen4_scratch_layout(
     gdn_v_tot = cfg.gdn_value_total_dim
     hc_lowrank = cfg.hc_lowrank
     max_rows_moe = max_m * top_k
+    max_tiles_moe = (max_rows_moe + 15) // 16 + E
     max_k_i8 = align_up(max(H, I), 128)
     max_lin_n = max(H, S * H if hc_lowrank > 0 else H, hc_lowrank, Q_dim, KV_dim, gdn_qkv, gdn_v_tot, I_sh, E)
+    gdn_wy_chunk_bytes = 73792  # GRAIN_GDN_WY_CHUNK_BYTES
 
     cur = 0
 
@@ -8429,73 +8652,26 @@ def _compute_qwen4_scratch_layout(
         cur = off + align_up(max(nbytes, 256), 256)
         return off
 
+    def _alloc_at(pos: int, nbytes: int) -> tuple[int, int]:
+        off = align_up(pos, 256)
+        end = off + align_up(max(nbytes, 256), 256)
+        return off, end
+
+    # 1. Persistent across-layer scratch (never overlaid with any stage workspace)
     layout: dict[str, int] = {
         "streams": _alloc(max_m * S * H * 2),
         "branch_in": _alloc(max_m * H * 2),
         "normed": _alloc(max_m * H * 2),
         "last_row_normed": _alloc(H * 2),
-        "ple_vec": _alloc(max_m * H * 2),
-        "lin_f32": _alloc(max_m * max_lin_n * 4),
+        # `lin_f32` is only used by legacy 9 <= M <= 31 BF16 GEMM (M >= 32 uses direct BF16 NAX!)
+        "lin_f32": _alloc(min(max_m, 31) * max_lin_n * 4),
         "attn_out_raw": _alloc(max_m * H * 2),
         "attn_out_steered": _alloc(max_m * H * 2),
-        # GDN scratch
-        "gdn_qkv": _alloc(max_m * gdn_qkv * 2),
-        "gdn_q": _alloc(max_m * gdn_k_tot * 2),
-        "gdn_k": _alloc(max_m * gdn_k_tot * 2),
-        "gdn_v": _alloc(max_m * gdn_v_tot * 2),
-        "gdn_z": _alloc(max_m * gdn_v_tot * 2),
-        "gdn_a_raw": _alloc(max_m * cfg.num_gdn_heads * 4),
-        "gdn_b_raw": _alloc(max_m * cfg.num_gdn_heads * 4),
-        "gdn_alpha": _alloc(max_m * cfg.num_gdn_heads * 4),
-        "gdn_beta": _alloc(max_m * cfg.num_gdn_heads * 4),
-        "gdn_y": _alloc(max_m * gdn_v_tot * 2),
-        # QSA scratch
-        "q_bf16": _alloc(max_m * Q_dim * 2),
-        "q_gate_bf16": _alloc(max_m * Q_dim * 2),
-        "k_bf16": _alloc(max_m * KV_dim * 2),
-        "v_bf16": _alloc(max_m * KV_dim * 2),
-        "qsa_attn_flat": _alloc(max_m * Q_dim * 2),
-        # MoE + Shared expert scratch
-        "router_logits": _alloc(max_m * E * 4),
-        "moe_expert_ids": _alloc(max_rows_moe * 4),
-        "moe_expert_weights": _alloc(max_rows_moe * 4),
-        "moe_group_meta": _alloc(8192),
-        "moe_gate_up_f32": _alloc(max_rows_moe * (2 * I) * 4),
-        "moe_act_bf16": _alloc(max_rows_moe * I * 2),
-        "moe_fc2_f32": _alloc(max_rows_moe * H * 4),
-        "moe_out_bf16": _alloc(max_m * H * 2),
-        "sh_gate_bf16": _alloc(max_m * I_sh * 2),
-        "sh_up_bf16": _alloc(max_m * I_sh * 2),
-        "sh_act_bf16": _alloc(max_m * I_sh * 2),
-        "sh_out_bf16": _alloc(max_m * H * 2),
-        "sh_gate_scalar": _alloc(max_m * 4),
-        "act_i8": _alloc(max_rows_moe * max_k_i8),
-        "act_row_scales": _alloc(max_rows_moe * 4),
-        # Fused subspace_steer_residual_rmsnorm_bf16 verification/benchmark buffers
-        "fused_res": _alloc(max_m * H * 2),
-        "fused_norm_out": _alloc(max_m * H * 2),
     }
     if hc_lowrank > 0:
-        layout.update(
-            {
-                # Exact dynamic 4-stream HC scratch
-                "hc_normed": _alloc(max_m * S * H * 2),
-                "hc_down": _alloc(max_m * hc_lowrank * 2),
-                "hc_bottleneck": _alloc(max_m * hc_lowrank * 2),
-                "hc_gate_logits": _alloc(max_m * S * H * 2),
-                "hc_inj_logits": _alloc(max_m * S * 4),
-                # Exact real GDN scratch (conv1d output + FP32 Q/K)
-                "gdn_qkv_conv": _alloc(max_m * gdn_qkv * 2),
-                "gdn_q_f32": _alloc(max_m * gdn_k_tot * 4),
-                "gdn_k_f32": _alloc(max_m * gdn_k_tot * 4),
-                # Exact Layer-1 PLE scratch
-                "ple_emb": _alloc(max_m * H * 2),
-                "ple_key": _alloc(max_m * S * H * 2),
-                "ple_val": _alloc(max_m * H * 2),
-                "ple_gated": _alloc(max_m * S * H * 2),
-                "ple_norm_conv": _alloc(max_m * S * H * 2),
-            }
-        )
+        layout["hc_normed"] = _alloc(max_m * S * H * 2)
+        layout["hc_inj_logits"] = _alloc(max_m * S * 4)
+
     if include_speculative:
         dq = max(draft_q_dim, Q_dim, H)
         dkv = max(draft_kv_dim, KV_dim, H)
@@ -8506,12 +8682,6 @@ def _compute_qwen4_scratch_layout(
         layout.update(
             {
                 "spec_cand_hidden": _alloc(max(spec_verify_m, max_m) * cand_width * 2),
-                "spec_ctx_src": _alloc(cand_width * 2),
-                "spec_ctx_concat": _alloc(n_cap * H * 2),
-                "spec_ctx_h": _alloc(max_m * H * 2),
-                "spec_ctx_proj": _alloc(max_m * H * 2),
-                "spec_ctx_k": _alloc(max_m * dkv * 2),
-                "spec_ctx_v": _alloc(max_m * dkv * 2),
                 "spec_sel_feats": _alloc(RUNG2_VERIFY_WIDTH * 512 * 2),
                 "spec_sel_top_vals": _alloc(RUNG2_VERIFY_WIDTH * 16 * 4),
                 "spec_sel_top_ids": _alloc(RUNG2_VERIFY_WIDTH * 16 * 4),
@@ -8540,7 +8710,127 @@ def _compute_qwen4_scratch_layout(
                 "spec_mtp_tok_path": _alloc(H * 2),
             }
         )
-    return layout, align_up(cur, INGOT_PAGE_ALIGN_BYTES)
+
+    # 2. Strip-packed overlay region for mutually exclusive per-stage workspaces
+    stage_base = align_up(cur, 256)
+    stage_high_water = stage_base
+
+    # Stage A: Layer-1 PLE
+    p = stage_base
+    layout["ple_vec"], p = _alloc_at(p, max_m * H * 2)
+    if hc_lowrank > 0:
+        layout["ple_emb"], p = _alloc_at(p, max_m * H * 2)
+        layout["ple_key"], p = _alloc_at(p, max_m * S * H * 2)
+        layout["ple_val"], p = _alloc_at(p, max_m * H * 2)
+        layout["ple_gated"], p = _alloc_at(p, max_m * S * H * 2)
+        layout["ple_norm_conv"], p = _alloc_at(p, max_m * S * H * 2)
+    stage_high_water = max(stage_high_water, p)
+
+    # Stage B: Dynamic 4-stream HC mix
+    if hc_lowrank > 0:
+        p = stage_base
+        layout["hc_down"], p = _alloc_at(p, max_m * hc_lowrank * 2)
+        layout["hc_bottleneck"], p = _alloc_at(p, max_m * hc_lowrank * 2)
+        layout["hc_gate_logits"], p = _alloc_at(p, max_m * S * H * 2)
+        stage_high_water = max(stage_high_water, p)
+
+    # Stage C: GDN linear-attention (sub-overlays dead gdn_qkv+gdn_qkv_conv with gdn_wy_ws!)
+    p = stage_base
+    layout["gdn_v"], p = _alloc_at(p, max_m * gdn_v_tot * 2)
+    layout["gdn_z"], p = _alloc_at(p, max_m * gdn_v_tot * 2)
+    layout["gdn_a_raw"], p = _alloc_at(p, max_m * cfg.num_gdn_heads * 4)
+    layout["gdn_b_raw"], p = _alloc_at(p, max_m * cfg.num_gdn_heads * 4)
+    layout["gdn_alpha"], p = _alloc_at(p, max_m * cfg.num_gdn_heads * 4)
+    layout["gdn_beta"], p = _alloc_at(p, max_m * cfg.num_gdn_heads * 4)
+    layout["gdn_y"], p = _alloc_at(p, max_m * gdn_v_tot * 2)
+    if hc_lowrank > 0:
+        layout["gdn_q_f32"], p = _alloc_at(p, max_m * gdn_k_tot * 4)
+        layout["gdn_k_f32"], p = _alloc_at(p, max_m * gdn_k_tot * 4)
+    gdn_sub_base = p
+    # Branch C1: pre-recurrence QKV & conv buffers (dead once q/k/v/alpha/beta are ready)
+    p1 = gdn_sub_base
+    layout["gdn_qkv"], p1 = _alloc_at(p1, max_m * gdn_qkv * 2)
+    layout["gdn_q"], p1 = _alloc_at(p1, max_m * gdn_k_tot * 2)
+    layout["gdn_k"], p1 = _alloc_at(p1, max_m * gdn_k_tot * 2)
+    if hc_lowrank > 0:
+        layout["gdn_qkv_conv"], p1 = _alloc_at(p1, max_m * gdn_qkv * 2)
+    # Branch C2: FLA Chunked WY NAX workspace (only live during gdn_wy_intra_chunk -> gdn_prefill_chunk_wy_nax)
+    p2 = gdn_sub_base
+    if hc_lowrank > 0:
+        wy_chunks = (max_m + 63) // 64
+        layout["gdn_wy_ws"], p2 = _alloc_at(p2, wy_chunks * cfg.num_gdn_heads * gdn_wy_chunk_bytes)
+    stage_high_water = max(stage_high_water, p1, p2)
+
+    # Stage D: QSA sparse-attention
+    p = stage_base
+    layout["q_bf16"], p = _alloc_at(p, max_m * Q_dim * 2)
+    layout["q_gate_bf16"], p = _alloc_at(p, max_m * Q_dim * 2)
+    layout["k_bf16"], p = _alloc_at(p, max_m * KV_dim * 2)
+    layout["v_bf16"], p = _alloc_at(p, max_m * KV_dim * 2)
+    layout["qsa_attn_flat"], p = _alloc_at(p, max_m * Q_dim * 2)
+    stage_high_water = max(stage_high_water, p)
+
+    # Stage E: MoE + Shared expert (sub-overlays moe_a_sorted with moe_w2_bf16 and legacy f32 buffers!)
+    p = stage_base
+    layout["router_logits"], p = _alloc_at(p, max_m * E * 4)
+    layout["moe_expert_ids"], p = _alloc_at(p, max_rows_moe * 4)
+    layout["moe_expert_weights"], p = _alloc_at(p, max_rows_moe * 4)
+    layout["moe_group_meta"], p = _alloc_at(p, 8192)
+    layout["moe_expert_counts"], p = _alloc_at(p, E * 4)
+    layout["moe_expert_offsets"], p = _alloc_at(p, (E + 1) * 4)
+    layout["moe_sorted_slots"], p = _alloc_at(p, max_rows_moe * 4)
+    layout["moe_tile_expert_id"], p = _alloc_at(p, max_tiles_moe * 4)
+    layout["moe_tile_m_start"], p = _alloc_at(p, max_tiles_moe * 4)
+    layout["moe_tile_m_count"], p = _alloc_at(p, max_tiles_moe * 4)
+    layout["moe_num_active_tiles"], p = _alloc_at(p, 256)
+    layout["moe_act_bf16"], p = _alloc_at(p, max_rows_moe * I * 2)
+    layout["moe_out_bf16"], p = _alloc_at(p, max_m * H * 2)
+    layout["sh_gate_bf16"], p = _alloc_at(p, max_m * I_sh * 2)
+    layout["sh_up_bf16"], p = _alloc_at(p, max_m * I_sh * 2)
+    layout["sh_act_bf16"], p = _alloc_at(p, max_m * I_sh * 2)
+    layout["sh_out_bf16"], p = _alloc_at(p, max_m * H * 2)
+    layout["sh_gate_scalar"], p = _alloc_at(p, max_m * 4)
+    moe_sub_base = p
+    # Branch E1: Grouped NAX NVFP4 MoE (`moe_a_sorted` is dead once w13 finishes -> reused by `moe_w2_bf16`!)
+    p_e1 = moe_sub_base
+    layout["moe_a_sorted"], p_e1 = _alloc_at(p_e1, max_rows_moe * H * 2)
+    layout["moe_w2_bf16"] = layout["moe_a_sorted"]
+    # Branch E2: Legacy / small-M MoE buffers (only M <= 31 for nvfp4; full M for bf16/mxfp4/pqa8)
+    p_e2 = moe_sub_base
+    legacy_rows_moe = (min(max_m, 31) * top_k) if arm_name == "nvfp4" else max_rows_moe
+    if arm_name == "pqa8":
+        layout["act_i8"], p_e2 = _alloc_at(p_e2, max_rows_moe * max_k_i8)
+        layout["act_row_scales"], p_e2 = _alloc_at(p_e2, max_rows_moe * 4)
+    else:
+        layout["act_i8"], p_e2 = _alloc_at(p_e2, 256)
+        layout["act_row_scales"], p_e2 = _alloc_at(p_e2, 256)
+    f32_base = p_e2
+    layout["moe_gate_up_f32"], p_gu = _alloc_at(f32_base, legacy_rows_moe * (2 * I) * 4)
+    layout["moe_fc2_f32"], p_fc2 = _alloc_at(f32_base, legacy_rows_moe * H * 4)
+    p_e2 = max(p_gu, p_fc2)
+    stage_high_water = max(stage_high_water, p_e1, p_e2)
+
+    # Stage F: Speculative context absorb (runs strictly after transformer pass)
+    if include_speculative:
+        dkv = max(draft_kv_dim, KV_dim, H)
+        n_cap = max(1, spec_num_cap_layers)
+        cand_width = max(n_cap * H, S * H if hc_lowrank > 0 else H)
+        p = stage_base
+        layout["spec_ctx_src"], p = _alloc_at(p, cand_width * 2)
+        layout["spec_ctx_concat"], p = _alloc_at(p, n_cap * H * 2)
+        layout["spec_ctx_h"], p = _alloc_at(p, max_m * H * 2)
+        layout["spec_ctx_proj"], p = _alloc_at(p, max_m * H * 2)
+        layout["spec_ctx_k"], p = _alloc_at(p, max_m * dkv * 2)
+        layout["spec_ctx_v"], p = _alloc_at(p, max_m * dkv * 2)
+        stage_high_water = max(stage_high_water, p)
+
+    # Stage G: Fused subspace_steer_residual_rmsnorm_bf16 verification/benchmark buffers
+    p = stage_base
+    layout["fused_res"], p = _alloc_at(p, max_m * H * 2)
+    layout["fused_norm_out"], p = _alloc_at(p, max_m * H * 2)
+    stage_high_water = max(stage_high_water, p)
+
+    return layout, align_up(stage_high_water, INGOT_PAGE_ALIGN_BYTES)
 
 
 def _build_qwen4_transformer_ops(
@@ -8624,8 +8914,40 @@ def _build_qwen4_transformer_ops(
         w_aid = alloc_ids[w_key]
         s_key = f"{w_key[:-2]}.s" if w_key.endswith(".w") else ""
         if s_key and s_key in alloc_ids:
-            # Native MXFP8 W8A16: MMA (252 GB/s) for M >= 2, constant-cache LUT GEMV (297 GB/s) for M == 1!
+            # Wave 2A/2B Apple10 NAX MXFP8 W8A16 for M >= 32; MMA for 2 <= M < 32; LUT GEMV for M == 1!
             s_stride = (k_in + 31) // 32
+            if (
+                m >= 32
+                and (k_in % 32 == 0)
+                and "gemm_mxfp8_w8a16_nax_64x64_bf16" in pso_map
+                and "gemm_mxfp8_w8a16_nax_64x64_f32" in pso_map
+            ):
+                if out_bf16:
+                    tm = 128 if (m >= 128 and "gemm_mxfp8_w8a16_nax_128x64_bf16" in pso_map) else 64
+                    fn = f"gemm_mxfp8_w8a16_nax_{tm}x64_bf16"
+                else:
+                    tm = 64
+                    fn = "gemm_mxfp8_w8a16_nax_64x64_f32"
+                p_aid, p_off = _p(
+                    f"q4_nax_mx8_{m}_{n_out}_{k_in}_{s_stride}",
+                    grain.pack_gemm_params(m, n_out, k_in, k_in, k_in, n_out, 0, s_stride),
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map[fn],
+                        ((n_out + 63) // 64, (m + tm - 1) // tm, 1),
+                        (128, 1, 1),
+                        [
+                            (0, in_aid, in_off),
+                            (1, w_aid, 0),
+                            (2, alloc_ids[s_key], 0),
+                            (3, out_aid, out_off),
+                            (4, p_aid, p_off),
+                        ],
+                        barrier_before=barrier,
+                    )
+                )
+                return
             if m >= 2 and (k_in % 32 == 0) and "qwen4_gemm_mxfp8_w8a16_mma_bf16" in pso_map:
                 fn = "qwen4_gemm_mxfp8_w8a16_mma_bf16" if out_bf16 else "qwen4_gemm_mxfp8_w8a16_mma_f32"
                 if n_out <= 1024 and k_in >= 256:
@@ -8695,6 +9017,37 @@ def _build_qwen4_transformer_ops(
                     barrier_before=barrier,
                 )
             )
+        elif m >= 32 and k_in >= 32 and out_bf16 and "gemm_bf16_out_64x64" in pso_map:
+            # Wave 2A/2B direct BF16-output Apple10 NAX GEMM (zero lin_f32, zero cast dispatch!)
+            tm = 128 if (m >= 128 and "gemm_bf16_out_128x64" in pso_map) else 64
+            gp_aid, gp_off = _p(
+                f"gemm_bf16_{m}_{n_out}_{k_in}",
+                grain.pack_gemm_params(m, n_out, k_in, k_in, k_in, n_out, 0, 0),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map[f"gemm_bf16_out_{tm}x64"],
+                    ((n_out + 63) // 64, (m + tm - 1) // tm, 1),
+                    (128, 1, 1),
+                    [(0, in_aid, in_off), (1, w_aid, 0), (2, out_aid, out_off), (3, gp_aid, gp_off)],
+                    barrier_before=barrier,
+                )
+            )
+        elif m >= 32 and k_in >= 32 and n_out >= 4 and (not out_bf16) and "gemm_bf16_64x64" in pso_map:
+            tm = 128 if (m >= 128 and "gemm_bf16_128x64" in pso_map) else 64
+            gp_aid, gp_off = _p(
+                f"gemm_bf16_{m}_{n_out}_{k_in}",
+                grain.pack_gemm_params(m, n_out, k_in, k_in, k_in, n_out, 0, 0),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map[f"gemm_bf16_{tm}x64"],
+                    ((n_out + 63) // 64, (m + tm - 1) // tm, 1),
+                    (128, 1, 1),
+                    [(0, in_aid, in_off), (1, w_aid, 0), (2, out_aid, out_off), (3, gp_aid, gp_off)],
+                    barrier_before=barrier,
+                )
+            )
         elif m <= 8 or n_out < 32 or k_in < 32:
             fn = "qwen4_gemv_bf16_bf16" if out_bf16 else "qwen4_gemv_bf16_f32"
             p_aid, p_off = _p(
@@ -8755,7 +9108,7 @@ def _build_qwen4_transformer_ops(
         n0, n1, n2, n3 = (p[3] for p in projs)
         mask = sum((1 << idx) if p[4] else 0 for idx, p in enumerate(projs))
 
-        if all_mx8 and "qwen4_multi4_mxfp8_m1" in pso_map:
+        if all_mx8 and m <= 16 and "qwen4_multi4_mxfp8_m1" in pso_map:
             s_stride = (k_in + 31) // 32
             if m == 1:
                 g0 = (n0 + 3) // 4
@@ -8836,9 +9189,10 @@ def _build_qwen4_transformer_ops(
             return
 
         for idx, (w_key, out_aid, out_off, n_out, out_bf16) in enumerate(projs):
+            needs_lin_f32_barrier = (8 < m < 32) and (not all_mx8)
             _emit_bf16_linear(
                 w_key, in_aid, in_off, out_aid, out_off, n_out, k_in,
-                out_bf16=out_bf16, barrier=barrier if idx == 0 else (2 if m > 8 and not all_mx8 else 0),
+                out_bf16=out_bf16, barrier=barrier if idx == 0 else (2 if needs_lin_f32_barrier else 0),
             )
 
     def _emit_moe_gemm(
@@ -9156,6 +9510,7 @@ def _build_qwen4_transformer_ops(
         )
         can_fuse_hc = (
             hc_is_bf16
+            and (m <= 16)
             and (L_hc % 8 == 0)
             and ((S * H) % 8 == 0)
             and "qwen4_hc_down_silu_inject_bf16" in pso_map
@@ -9227,7 +9582,7 @@ def _build_qwen4_transformer_ops(
                 f"{hc_prefix}.inject.w",
                 scratch_aid, scratch_layout["hc_normed"],
                 scratch_aid, scratch_layout["hc_inj_logits"],
-                S, S * H, out_bf16=False, barrier=2 if m > 8 else 0,
+                S, S * H, out_bf16=False, barrier=2 if (8 < m < 32) else 0,
             )
         ops.append(
             _dispatch_op(
@@ -9328,7 +9683,37 @@ def _build_qwen4_transformer_ops(
                         ple_active=1,
                     ),
                 )
-                if "ple.table_nvfp4" in alloc_ids and "ple.scales_nvfp4" in alloc_ids:
+                use_parallel_ple = (
+                    m >= 32
+                    and mode == "extend"
+                    and "ple.table_nvfp4" in alloc_ids
+                    and "ple.scales_nvfp4" in alloc_ids
+                    and "qwen4_ple_ngram_gather_nvfp4_prefill" in pso_map
+                    and "qwen4_ple_hist_update_i64" in pso_map
+                )
+                if use_parallel_ple:
+                    ops.append(
+                        _dispatch_op(
+                            pso_map["qwen4_ple_ngram_gather_nvfp4_prefill"],
+                            (16, m, 1),
+                            (128, 1, 1),
+                            [
+                                (0, alloc_ids["abi.input_token_ids"], 0),
+                                (1, alloc_ids["abi.input_positions"], 0),
+                                (2, alloc_ids["abi.state_slot_ids"], 0),
+                                (3, alloc_ids["ple.multipliers"], 0),
+                                (4, alloc_ids["ple.vocab_sizes"], 0),
+                                (5, alloc_ids["ple.offsets"], 0),
+                                (6, alloc_ids["ple.table_nvfp4"], 0),
+                                (7, alloc_ids["ple.scales_nvfp4"], 0),
+                                (8, cont_aid, 0),
+                                (9, scratch_aid, scratch_layout["ple_emb"]),
+                                (10, ple_p_aid, ple_p_off),
+                            ],
+                            barrier_before=2,
+                        )
+                    )
+                elif "ple.table_nvfp4" in alloc_ids and "ple.scales_nvfp4" in alloc_ids:
                     ops.append(
                         _dispatch_op(
                             pso_map["qwen4_ple_ngram_gather_nvfp4"],
@@ -9383,8 +9768,25 @@ def _build_qwen4_transformer_ops(
                     "ple.value_proj.w",
                     scratch_aid, scratch_layout["ple_emb"],
                     scratch_aid, scratch_layout["ple_val"],
-                    H, H, out_bf16=True, barrier=2 if m > 8 else 0,
+                    H, H, out_bf16=True, barrier=2 if (8 < m < 32) else 0,
                 )
+                if use_parallel_ple:
+                    # Runs concurrently with key/value NAX GEMMs after gather barrier -> 100% race-free!
+                    ops.append(
+                        _dispatch_op(
+                            pso_map["qwen4_ple_hist_update_i64"],
+                            (1, 1, 1),
+                            (1, 1, 1),
+                            [
+                                (0, alloc_ids["abi.input_token_ids"], 0),
+                                (1, alloc_ids["abi.input_positions"], 0),
+                                (2, alloc_ids["abi.state_slot_ids"], 0),
+                                (3, cont_aid, 0),
+                                (4, ple_p_aid, ple_p_off),
+                            ],
+                            barrier_before=0,
+                        )
+                    )
                 ops.append(
                     _dispatch_op(
                         pso_map["qwen4_ple_gate_bf16"],
@@ -9617,53 +10019,74 @@ def _build_qwen4_transformer_ops(
                         is_batched_decode=is_batched_dec,
                     ),
                 )
-                can_fuse_gdn_conv = (
-                    cfg.gdn_key_dim <= 128
+                use_wy_nax_gdn = (
+                    m >= 32
+                    and mode == "extend"
+                    and cfg.gdn_key_dim <= 128
                     and cfg.gdn_value_dim <= 128
-                    and "qwen4_gdn_conv1d_prep_bf16" in pso_map
+                    and "gdn_wy_ws" in scratch_layout
+                    and "gdn_conv1d_prefill_bf16" in pso_map
+                    and "gdn_wy_intra_chunk_fp32" in pso_map
+                    and "gdn_prefill_chunk_wy_nax_fp32" in pso_map
+                    and "gdn_gated_rmsnorm_bf16" in pso_map
                 )
-                if can_fuse_gdn_conv:
-                    ops.append(
-                        _dispatch_op(
-                            pso_map["qwen4_gdn_conv1d_prep_bf16"],
-                            (cfg.num_gdn_heads, batch_size if is_batched_dec else 1, 1),
-                            (128, 1, 1),
-                            [
-                                (0, scratch_aid, scratch_layout["gdn_qkv"]),
-                                (1, alloc_ids[f"{lp}.gdn.conv1d.w"], 0),
-                                (2, scratch_aid, scratch_layout["gdn_a_raw"]),
-                                (3, scratch_aid, scratch_layout["gdn_b_raw"]),
-                                (4, alloc_ids[f"{lp}.gdn.a_log"], 0),
-                                (5, alloc_ids[f"{lp}.gdn.dt_bias"], 0),
-                                (6, alloc_ids["abi.input_positions"], 0),
-                                (7, alloc_ids["abi.state_slot_ids"], 0),
-                                (8, cont_aid, 0),
-                                (9, spec_snaps_aid, 0),
-                                (10, scratch_aid, scratch_layout["gdn_q_f32"]),
-                                (11, scratch_aid, scratch_layout["gdn_k_f32"]),
-                                (12, scratch_aid, scratch_layout["gdn_v"]),
-                                (13, scratch_aid, scratch_layout["gdn_alpha"]),
-                                (14, scratch_aid, scratch_layout["gdn_beta"]),
-                                (15, rgdn_p_aid, rgdn_p_off),
-                            ],
-                            barrier_before=2,
-                        )
+                if use_wy_nax_gdn:
+                    gdn_gate_mode = 0 if cfg.gdn_output_gate_type == "sigmoid" else 1
+                    conv_wy_aid, conv_wy_off = _p(
+                        f"q4_gdn_wy_conv_{l}_{m}_{state_off_f32}_{conv_off_bf16}_{num_state_rows}",
+                        grain.pack_gdn_prefill_params(
+                            m=m,
+                            num_k_heads=cfg.effective_gdn_key_heads,
+                            num_v_heads=cfg.num_gdn_heads,
+                            head_k_dim=cfg.gdn_key_dim,
+                            head_v_dim=cfg.gdn_value_dim,
+                            conv_channels=cfg.gdn_qkv_out_features,
+                            qk_stride=cfg.gdn_key_total_dim,
+                            v_stride=cfg.gdn_value_total_dim,
+                            state_row_stride_f32=cont_row_stride_f32,
+                            s_offset_f32=state_off_f32,
+                            conv_offset_bf16=conv_off_bf16,
+                            num_state_rows=num_state_rows,
+                            decay_is_log=0,
+                            has_gated_rmsnorm=1,
+                            gate_mode=1,  # Conv1d: apply SiLU(bfloat(conv))
+                            rms_eps=cfg.rms_norm_eps,
+                        ),
                     )
-                else:
+                    wy_p_aid, wy_p_off = _p(
+                        f"q4_gdn_wy_{l}_{m}_{state_off_f32}_{conv_off_bf16}_{num_state_rows}_{gdn_gate_mode}",
+                        grain.pack_gdn_prefill_params(
+                            m=m,
+                            num_k_heads=cfg.effective_gdn_key_heads,
+                            num_v_heads=cfg.num_gdn_heads,
+                            head_k_dim=cfg.gdn_key_dim,
+                            head_v_dim=cfg.gdn_value_dim,
+                            conv_channels=cfg.gdn_qkv_out_features,
+                            qk_stride=cfg.gdn_key_total_dim,
+                            v_stride=cfg.gdn_value_total_dim,
+                            state_row_stride_f32=cont_row_stride_f32,
+                            s_offset_f32=state_off_f32,
+                            conv_offset_bf16=conv_off_bf16,
+                            num_state_rows=num_state_rows,
+                            decay_is_log=0,
+                            has_gated_rmsnorm=1,
+                            gate_mode=gdn_gate_mode,
+                            rms_eps=cfg.rms_norm_eps,
+                        ),
+                    )
                     ops.append(
                         _dispatch_op(
-                            pso_map["qwen4_gdn_conv1d_silu_bf16"],
-                            ((cfg.gdn_qkv_out_features + 255) // 256, batch_size if is_batched_dec else 1, 1),
-                            (256, 1, 1),
+                            pso_map["gdn_conv1d_prefill_bf16"],
+                            ((cfg.gdn_qkv_out_features + 127) // 128, (m + 15) // 16, 1),
+                            (128, 1, 1),
                             [
                                 (0, scratch_aid, scratch_layout["gdn_qkv"]),
                                 (1, alloc_ids[f"{lp}.gdn.conv1d.w"], 0),
                                 (2, alloc_ids["abi.input_positions"], 0),
                                 (3, alloc_ids["abi.state_slot_ids"], 0),
                                 (4, cont_aid, 0),
-                                (5, spec_snaps_aid, 0),
-                                (6, scratch_aid, scratch_layout["gdn_qkv_conv"]),
-                                (7, rgdn_p_aid, rgdn_p_off),
+                                (5, scratch_aid, scratch_layout["gdn_qkv_conv"]),
+                                (6, conv_wy_aid, conv_wy_off),
                             ],
                             barrier_before=2,
                         )
@@ -9690,39 +10113,10 @@ def _build_qwen4_transformer_ops(
                             barrier_before=2,
                         )
                     )
-                if (
-                    m <= 8
-                    and cfg.gdn_key_dim <= 128
-                    and cfg.gdn_value_dim <= 128
-                    and "qwen4_gdn_real_recurrence_gated_rmsnorm_fp32" in pso_map
-                ):
                     ops.append(
                         _dispatch_op(
-                            pso_map["qwen4_gdn_real_recurrence_gated_rmsnorm_fp32"],
-                            (cfg.num_gdn_heads, batch_size if is_batched_dec else 1, 1),
-                            (256, 1, 1),
-                            [
-                                (0, scratch_aid, scratch_layout["gdn_q_f32"]),
-                                (1, scratch_aid, scratch_layout["gdn_k_f32"]),
-                                (2, scratch_aid, scratch_layout["gdn_v"]),
-                                (3, scratch_aid, scratch_layout["gdn_alpha"]),
-                                (4, scratch_aid, scratch_layout["gdn_beta"]),
-                                (5, scratch_aid, scratch_layout["gdn_z"]),
-                                (6, alloc_ids[f"{lp}.gdn.norm"], 0),
-                                (7, alloc_ids["abi.state_slot_ids"], 0),
-                                (8, cont_aid, 0),
-                                (9, spec_snaps_aid, 0),
-                                (10, scratch_aid, scratch_layout["gdn_y"]),
-                                (11, rgdn_p_aid, rgdn_p_off),
-                            ],
-                            barrier_before=2,
-                        )
-                    )
-                else:
-                    ops.append(
-                        _dispatch_op(
-                            pso_map["qwen4_gdn_real_recurrence_fp32"],
-                            ((cfg.gdn_value_dim + 3) // 4, cfg.num_gdn_heads, batch_size if is_batched_dec else 1),
+                            pso_map["gdn_wy_intra_chunk_fp32"],
+                            ((m + 63) // 64, cfg.num_gdn_heads, 1),
                             (128, 1, 1),
                             [
                                 (0, scratch_aid, scratch_layout["gdn_q_f32"]),
@@ -9730,29 +10124,182 @@ def _build_qwen4_transformer_ops(
                                 (2, scratch_aid, scratch_layout["gdn_v"]),
                                 (3, scratch_aid, scratch_layout["gdn_alpha"]),
                                 (4, scratch_aid, scratch_layout["gdn_beta"]),
-                                (5, alloc_ids["abi.state_slot_ids"], 0),
-                                (6, cont_aid, 0),
-                                (7, spec_snaps_aid, 0),
-                                (8, scratch_aid, scratch_layout["gdn_y"]),
-                                (9, rgdn_p_aid, rgdn_p_off),
+                                (5, alloc_ids["abi.input_positions"], 0),
+                                (6, scratch_aid, scratch_layout["gdn_wy_ws"]),
+                                (7, wy_p_aid, wy_p_off),
                             ],
                             barrier_before=2,
                         )
                     )
                     ops.append(
                         _dispatch_op(
-                            pso_map["qwen4_gdn_gated_rmsnorm_bf16"],
-                            (cfg.num_gdn_heads, m, 1),
-                            (32, 1, 1),
+                            pso_map["gdn_prefill_chunk_wy_nax_fp32"],
+                            ((cfg.gdn_value_dim + 31) // 32, cfg.num_gdn_heads, 1),
+                            (128, 1, 1),
                             [
-                                (0, scratch_aid, scratch_layout["gdn_y"]),
-                                (1, scratch_aid, scratch_layout["gdn_z"]),
-                                (2, alloc_ids[f"{lp}.gdn.norm"], 0),
-                                (3, rgdn_p_aid, rgdn_p_off),
+                                (0, scratch_aid, scratch_layout["gdn_wy_ws"]),
+                                (1, alloc_ids["abi.input_positions"], 0),
+                                (2, alloc_ids["abi.state_slot_ids"], 0),
+                                (3, cont_aid, 0),
+                                (4, scratch_aid, scratch_layout["gdn_y"]),
+                                (5, wy_p_aid, wy_p_off),
                             ],
                             barrier_before=2,
                         )
                     )
+                    ops.append(
+                        _dispatch_op(
+                            pso_map["gdn_gated_rmsnorm_bf16"],
+                            (cfg.num_gdn_heads, (m + 3) // 4, 1),
+                            (128, 1, 1),
+                            [
+                                (0, scratch_aid, scratch_layout["gdn_y"]),
+                                (1, scratch_aid, scratch_layout["gdn_z"]),
+                                (2, alloc_ids[f"{lp}.gdn.norm"], 0),
+                                (3, alloc_ids["abi.input_positions"], 0),
+                                (4, alloc_ids["abi.state_slot_ids"], 0),
+                                (5, wy_p_aid, wy_p_off),
+                            ],
+                            barrier_before=2,
+                        )
+                    )
+                else:
+                    can_fuse_gdn_conv = (
+                        cfg.gdn_key_dim <= 128
+                        and cfg.gdn_value_dim <= 128
+                        and "qwen4_gdn_conv1d_prep_bf16" in pso_map
+                    )
+                    if can_fuse_gdn_conv:
+                        ops.append(
+                            _dispatch_op(
+                                pso_map["qwen4_gdn_conv1d_prep_bf16"],
+                                (cfg.num_gdn_heads, batch_size if is_batched_dec else 1, 1),
+                                (128, 1, 1),
+                                [
+                                    (0, scratch_aid, scratch_layout["gdn_qkv"]),
+                                    (1, alloc_ids[f"{lp}.gdn.conv1d.w"], 0),
+                                    (2, scratch_aid, scratch_layout["gdn_a_raw"]),
+                                    (3, scratch_aid, scratch_layout["gdn_b_raw"]),
+                                    (4, alloc_ids[f"{lp}.gdn.a_log"], 0),
+                                    (5, alloc_ids[f"{lp}.gdn.dt_bias"], 0),
+                                    (6, alloc_ids["abi.input_positions"], 0),
+                                    (7, alloc_ids["abi.state_slot_ids"], 0),
+                                    (8, cont_aid, 0),
+                                    (9, spec_snaps_aid, 0),
+                                    (10, scratch_aid, scratch_layout["gdn_q_f32"]),
+                                    (11, scratch_aid, scratch_layout["gdn_k_f32"]),
+                                    (12, scratch_aid, scratch_layout["gdn_v"]),
+                                    (13, scratch_aid, scratch_layout["gdn_alpha"]),
+                                    (14, scratch_aid, scratch_layout["gdn_beta"]),
+                                    (15, rgdn_p_aid, rgdn_p_off),
+                                ],
+                                barrier_before=2,
+                            )
+                        )
+                    else:
+                        ops.append(
+                            _dispatch_op(
+                                pso_map["qwen4_gdn_conv1d_silu_bf16"],
+                                ((cfg.gdn_qkv_out_features + 255) // 256, batch_size if is_batched_dec else 1, 1),
+                                (256, 1, 1),
+                                [
+                                    (0, scratch_aid, scratch_layout["gdn_qkv"]),
+                                    (1, alloc_ids[f"{lp}.gdn.conv1d.w"], 0),
+                                    (2, alloc_ids["abi.input_positions"], 0),
+                                    (3, alloc_ids["abi.state_slot_ids"], 0),
+                                    (4, cont_aid, 0),
+                                    (5, spec_snaps_aid, 0),
+                                    (6, scratch_aid, scratch_layout["gdn_qkv_conv"]),
+                                    (7, rgdn_p_aid, rgdn_p_off),
+                                ],
+                                barrier_before=2,
+                            )
+                        )
+                        ops.append(
+                            _dispatch_op(
+                                pso_map["qwen4_gdn_real_prep"],
+                                (cfg.num_gdn_heads, m, 1),
+                                (32, 1, 1),
+                                [
+                                    (0, scratch_aid, scratch_layout["gdn_qkv_conv"]),
+                                    (1, scratch_aid, scratch_layout["gdn_a_raw"]),
+                                    (2, scratch_aid, scratch_layout["gdn_b_raw"]),
+                                    (3, alloc_ids[f"{lp}.gdn.a_log"], 0),
+                                    (4, alloc_ids[f"{lp}.gdn.dt_bias"], 0),
+                                    (5, scratch_aid, scratch_layout["gdn_q_f32"]),
+                                    (6, scratch_aid, scratch_layout["gdn_k_f32"]),
+                                    (7, scratch_aid, scratch_layout["gdn_v"]),
+                                    (8, scratch_aid, scratch_layout["gdn_alpha"]),
+                                    (9, scratch_aid, scratch_layout["gdn_beta"]),
+                                    (10, alloc_ids["abi.input_positions"], 0),
+                                    (11, rgdn_p_aid, rgdn_p_off),
+                                ],
+                                barrier_before=2,
+                            )
+                        )
+                    if (
+                        m <= 8
+                        and cfg.gdn_key_dim <= 128
+                        and cfg.gdn_value_dim <= 128
+                        and "qwen4_gdn_real_recurrence_gated_rmsnorm_fp32" in pso_map
+                    ):
+                        ops.append(
+                            _dispatch_op(
+                                pso_map["qwen4_gdn_real_recurrence_gated_rmsnorm_fp32"],
+                                (cfg.num_gdn_heads, batch_size if is_batched_dec else 1, 1),
+                                (256, 1, 1),
+                                [
+                                    (0, scratch_aid, scratch_layout["gdn_q_f32"]),
+                                    (1, scratch_aid, scratch_layout["gdn_k_f32"]),
+                                    (2, scratch_aid, scratch_layout["gdn_v"]),
+                                    (3, scratch_aid, scratch_layout["gdn_alpha"]),
+                                    (4, scratch_aid, scratch_layout["gdn_beta"]),
+                                    (5, scratch_aid, scratch_layout["gdn_z"]),
+                                    (6, alloc_ids[f"{lp}.gdn.norm"], 0),
+                                    (7, alloc_ids["abi.state_slot_ids"], 0),
+                                    (8, cont_aid, 0),
+                                    (9, spec_snaps_aid, 0),
+                                    (10, scratch_aid, scratch_layout["gdn_y"]),
+                                    (11, rgdn_p_aid, rgdn_p_off),
+                                ],
+                                barrier_before=2,
+                            )
+                        )
+                    else:
+                        ops.append(
+                            _dispatch_op(
+                                pso_map["qwen4_gdn_real_recurrence_fp32"],
+                                ((cfg.gdn_value_dim + 3) // 4, cfg.num_gdn_heads, batch_size if is_batched_dec else 1),
+                                (128, 1, 1),
+                                [
+                                    (0, scratch_aid, scratch_layout["gdn_q_f32"]),
+                                    (1, scratch_aid, scratch_layout["gdn_k_f32"]),
+                                    (2, scratch_aid, scratch_layout["gdn_v"]),
+                                    (3, scratch_aid, scratch_layout["gdn_alpha"]),
+                                    (4, scratch_aid, scratch_layout["gdn_beta"]),
+                                    (5, alloc_ids["abi.state_slot_ids"], 0),
+                                    (6, cont_aid, 0),
+                                    (7, spec_snaps_aid, 0),
+                                    (8, scratch_aid, scratch_layout["gdn_y"]),
+                                    (9, rgdn_p_aid, rgdn_p_off),
+                                ],
+                                barrier_before=2,
+                            )
+                        )
+                        ops.append(
+                            _dispatch_op(
+                                pso_map["qwen4_gdn_gated_rmsnorm_bf16"],
+                                (cfg.num_gdn_heads, m, 1),
+                                (32, 1, 1),
+                                [
+                                    (0, scratch_aid, scratch_layout["gdn_y"]),
+                                    (1, scratch_aid, scratch_layout["gdn_z"]),
+                                    (2, alloc_ids[f"{lp}.gdn.norm"], 0),
+                                    (3, rgdn_p_aid, rgdn_p_off),
+                                ],
+                                barrier_before=2,
+                            )
+                        )
             else:
                 ops.append(
                     _dispatch_op(
@@ -9961,6 +10508,55 @@ def _build_qwen4_transformer_ops(
                         barrier_before=2,
                     )
                 )
+            elif (
+                mode == "extend"
+                and m >= 32
+                and qsa_ext_suffix == "4o6"
+                and qsa_top_k_pages_runtime == 0
+                and D <= 256
+                and (D % 16 == 0)
+                and "flash_prefill_nax_4o6_d256_qsa" in pso_map
+            ):
+                qsa_flash_aid, qsa_flash_off = _p(
+                    f"q4_qsa_flash_{m}_{Hq}_{Hkv}_{D}_{cfg.page_tokens}_{max_pages_per_seq}_{num_kv_pages}_{has_gate_flag}",
+                    grain.pack_flash_prefill_qsa_params(
+                        m=m,
+                        num_q_heads=Hq,
+                        num_kv_heads=Hkv,
+                        head_dim=D,
+                        q_stride=Q_dim,
+                        gate_stride=Q_dim,
+                        o_stride=Q_dim,
+                        page_tokens=cfg.page_tokens,
+                        max_pages_per_seq=max_pages_per_seq,
+                        num_pages=num_kv_pages,
+                        is_paged=1,
+                        has_output_gate=has_gate_flag,
+                        sm_scale=sm_scale,
+                        k_scale=1.0,
+                        v_scale=1.0,
+                        k_heads_stride=0,
+                    ),
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map["flash_prefill_nax_4o6_d256_qsa"],
+                        ((m + 31) // 32, Hq, 1),
+                        (128, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["q_bf16"]),
+                            (1, kv_k_aid, 0),
+                            (2, kv_v_aid, 0),
+                            (3, alloc_ids["abi.page_block_table"], 0),
+                            (4, alloc_ids["abi.input_positions"], 0),
+                            (5, alloc_ids["abi.seq_lens"], 0),
+                            (6, scratch_aid, scratch_layout["q_gate_bf16"]),
+                            (7, scratch_aid, scratch_layout["qsa_attn_flat"]),
+                            (8, qsa_flash_aid, qsa_flash_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
             else:
                 ops.append(
                     _dispatch_op(
@@ -10086,7 +10682,7 @@ def _build_qwen4_transformer_ops(
         router_bf16 = (f"{lp}.router.s" not in alloc_ids) and (f"{lp}.shared.expert_gate.s" not in alloc_ids)
         sh_mx8 = (f"{lp}.shared.gate.s" in alloc_ids) and (f"{lp}.shared.up.s" in alloc_ids)
         sh_bf16 = (f"{lp}.shared.gate.s" not in alloc_ids) and (f"{lp}.shared.up.s" not in alloc_ids)
-        use_wave1_mx8 = router_bf16 and sh_mx8 and (H % 32 == 0) and ("qwen4_moe_wave1_mxfp8" in pso_map)
+        use_wave1_mx8 = router_bf16 and sh_mx8 and (m <= 16) and (H % 32 == 0) and ("qwen4_moe_wave1_mxfp8" in pso_map)
         use_wave1_bf16 = router_bf16 and sh_bf16 and (m <= 16) and (H % 8 == 0) and ("qwen4_moe_wave1_bf16" in pso_map)
 
         if use_wave1_mx8 or use_wave1_bf16:
@@ -10177,19 +10773,19 @@ def _build_qwen4_transformer_ops(
                 f"{lp}.shared.gate.w",
                 scratch_aid, scratch_layout["normed"],
                 scratch_aid, scratch_layout["sh_gate_bf16"],
-                I_sh, H, out_bf16=True, barrier=2 if m > 8 else 0,
+                I_sh, H, out_bf16=True, barrier=2 if (8 < m < 32) else 0,
             )
             _emit_bf16_linear(
                 f"{lp}.shared.up.w",
                 scratch_aid, scratch_layout["normed"],
                 scratch_aid, scratch_layout["sh_up_bf16"],
-                I_sh, H, out_bf16=True, barrier=2 if m > 8 else 0,
+                I_sh, H, out_bf16=True, barrier=2 if (8 < m < 32) else 0,
             )
             _emit_bf16_linear(
                 f"{lp}.shared.expert_gate.w",
                 scratch_aid, scratch_layout["normed"],
                 scratch_aid, scratch_layout["sh_gate_scalar"],
-                1, H, out_bf16=False, barrier=2 if m > 8 else 0,
+                1, H, out_bf16=False, barrier=2 if (8 < m < 32) else 0,
             )
             ops.append(
                 _dispatch_op(
@@ -10228,7 +10824,216 @@ def _build_qwen4_transformer_ops(
             )
 
         # Wave 3 & 4: Routed MoE + Shared Expert Add
-        if (
+        use_grouped_nax_nvfp4 = (
+            arm_name == "nvfp4"
+            and m >= 32
+            and (H % 32 == 0)
+            and (I % 32 == 0)
+            and E <= 512
+            and "moe_sort_tokens_by_expert" in pso_map
+            and "moe_gather_sorted_a_bf16" in pso_map
+            and "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm16_bf16" in pso_map
+            and "moe_nvfp4_w4a16_grouped_nax_tm16_bf16" in pso_map
+            and "moe_weighted_scatter_reduce_bf16" in pso_map
+        )
+        if use_grouped_nax_nvfp4:
+            gu_prefix = f"{lp}.moe.gate_up"
+            dn_prefix = f"{lp}.moe.down"
+            s_elems_h = align_up(H, 256)
+            s_elems_i = align_up(I, 256)
+            gu_s2_key = f"{gu_prefix}.s2"
+            dn_s2_key = f"{dn_prefix}.s2"
+            gu_has_s2 = gu_s2_key in alloc_ids
+            dn_has_s2 = dn_s2_key in alloc_ids
+            if gu_has_s2:
+                gu_s2_aid, gu_s2_off = alloc_ids[gu_s2_key], 0
+                gu_s2_per_half = 1
+            else:
+                gu_gsc = float(nvfp4_global_scales.get(gu_prefix, 1.0))
+                gu_s2_aid, gu_s2_off = _p(
+                    f"q4_nv_s2_const_{E}_{gu_gsc:.8g}",
+                    np.full((E,), gu_gsc, dtype=np.float32).tobytes(),
+                )
+                gu_s2_per_half = 0
+            if dn_has_s2:
+                dn_s2_aid, dn_s2_off = alloc_ids[dn_s2_key], 0
+            else:
+                dn_gsc = float(nvfp4_global_scales.get(dn_prefix, 1.0))
+                dn_s2_aid, dn_s2_off = _p(
+                    f"q4_nv_s2_const_{E}_{dn_gsc:.8g}",
+                    np.full((E,), dn_gsc, dtype=np.float32).tobytes(),
+                )
+
+            if m >= 1024 and "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_bf16" in pso_map:
+                tile_m = 64
+                w13_fn = "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_bf16"
+                w2_fn = "moe_nvfp4_w4a16_grouped_nax_bf16"
+            elif m >= 256 and "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm32_bf16" in pso_map:
+                tile_m = 32
+                w13_fn = "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm32_bf16"
+                w2_fn = "moe_nvfp4_w4a16_grouped_nax_tm32_bf16"
+            else:
+                tile_m = 16
+                w13_fn = "moe_nvfp4_w4a16_grouped_nax_w13_swiglu_tm16_bf16"
+                w2_fn = "moe_nvfp4_w4a16_grouped_nax_tm16_bf16"
+
+            total_slots = m * top_k
+            max_tiles = (total_slots + tile_m - 1) // tile_m + E
+            sort_p_aid, sort_p_off = _p(
+                f"q4_gmoe_sort_{m}_{2 * I}_{H}_{E}_{top_k}_{tile_m}_{max_tiles}_{gu_s2_per_half}",
+                grain.pack_moe_grouped_nax_params(
+                    m=m, n=2 * I, k=H, num_experts=E, top_k=top_k, tile_m=tile_m, max_tiles=max_tiles,
+                    a_stride=H, b_stride=s_elems_h, b_scale_stride=s_elems_h // 16, c_stride=I,
+                    a_indexed_by_token=1, s2_per_half=gu_s2_per_half, act_mode=1, bits=4,
+                ),
+            )
+            w13_p_aid, w13_p_off = _p(
+                f"q4_gmoe_w13_{m}_{2 * I}_{H}_{E}_{top_k}_{tile_m}_{max_tiles}_{gu_s2_per_half}",
+                grain.pack_moe_grouped_nax_params(
+                    m=m, n=2 * I, k=H, num_experts=E, top_k=top_k, tile_m=tile_m, max_tiles=max_tiles,
+                    a_stride=H, b_stride=s_elems_h, b_scale_stride=s_elems_h // 16, c_stride=I,
+                    a_indexed_by_token=3, s2_per_half=gu_s2_per_half, act_mode=1, bits=4,
+                ),
+            )
+            w2_p_aid, w2_p_off = _p(
+                f"q4_gmoe_w2_{m}_{H}_{I}_{E}_{top_k}_{tile_m}_{max_tiles}",
+                grain.pack_moe_grouped_nax_params(
+                    m=m, n=H, k=I, num_experts=E, top_k=top_k, tile_m=tile_m, max_tiles=max_tiles,
+                    a_stride=I, b_stride=s_elems_i, b_scale_stride=s_elems_i // 16, c_stride=H,
+                    a_indexed_by_token=2, s2_per_half=0, act_mode=0, bits=4,
+                ),
+            )
+            red_p_aid, red_p_off = _p(
+                f"q4_gmoe_red_{m}_{H}_{I}_{E}_{top_k}_{tile_m}_{max_tiles}",
+                grain.pack_moe_grouped_nax_params(
+                    m=m, n=H, k=I, num_experts=E, top_k=top_k, tile_m=tile_m, max_tiles=max_tiles,
+                    a_stride=H, b_stride=s_elems_i, b_scale_stride=s_elems_i // 16, c_stride=H,
+                    a_indexed_by_token=0, s2_per_half=0, act_mode=0, bits=4,
+                ),
+            )
+            if "qwen4_mask_padded_router_topk" in pso_map:
+                ops.append(
+                    _dispatch_op(
+                        pso_map["qwen4_mask_padded_router_topk"],
+                        ((total_slots + 255) // 256, 1, 1),
+                        (256, 1, 1),
+                        [
+                            (0, alloc_ids["abi.input_positions"], 0),
+                            (1, scratch_aid, scratch_layout["moe_expert_ids"]),
+                            (2, scratch_aid, scratch_layout["moe_expert_weights"]),
+                            (3, sort_p_aid, sort_p_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
+            ops.append(
+                _dispatch_op(
+                    pso_map["moe_sort_tokens_by_expert"],
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["moe_expert_ids"]),
+                        (1, scratch_aid, scratch_layout["moe_expert_counts"]),
+                        (2, scratch_aid, scratch_layout["moe_expert_offsets"]),
+                        (3, scratch_aid, scratch_layout["moe_sorted_slots"]),
+                        (4, scratch_aid, scratch_layout["moe_tile_expert_id"]),
+                        (5, scratch_aid, scratch_layout["moe_tile_m_start"]),
+                        (6, scratch_aid, scratch_layout["moe_tile_m_count"]),
+                        (7, scratch_aid, scratch_layout["moe_num_active_tiles"]),
+                        (8, sort_p_aid, sort_p_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["moe_gather_sorted_a_bf16"],
+                    ((H + 1023) // 1024, total_slots, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["normed"]),
+                        (1, scratch_aid, scratch_layout["moe_sorted_slots"]),
+                        (2, scratch_aid, scratch_layout["moe_expert_offsets"]),
+                        (3, scratch_aid, scratch_layout["moe_a_sorted"]),
+                        (4, sort_p_aid, sort_p_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map[w13_fn],
+                    ((2 * I + 63) // 64, max_tiles, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["moe_a_sorted"]),
+                        (1, alloc_ids[f"{gu_prefix}.w"], 0),
+                        (2, alloc_ids[f"{gu_prefix}.s"], 0),
+                        (3, gu_s2_aid, gu_s2_off),
+                        (4, scratch_aid, scratch_layout["moe_sorted_slots"]),
+                        (5, scratch_aid, scratch_layout["moe_expert_offsets"]),
+                        (6, scratch_aid, scratch_layout["moe_tile_expert_id"]),
+                        (7, scratch_aid, scratch_layout["moe_tile_m_start"]),
+                        (8, scratch_aid, scratch_layout["moe_tile_m_count"]),
+                        (9, scratch_aid, scratch_layout["moe_num_active_tiles"]),
+                        (10, scratch_aid, scratch_layout["moe_act_bf16"]),
+                        (11, w13_p_aid, w13_p_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map[w2_fn],
+                    ((H + 63) // 64, max_tiles, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["moe_act_bf16"]),
+                        (1, alloc_ids[f"{dn_prefix}.w"], 0),
+                        (2, alloc_ids[f"{dn_prefix}.s"], 0),
+                        (3, dn_s2_aid, dn_s2_off),
+                        (4, scratch_aid, scratch_layout["moe_sorted_slots"]),
+                        (5, scratch_aid, scratch_layout["moe_expert_offsets"]),
+                        (6, scratch_aid, scratch_layout["moe_tile_expert_id"]),
+                        (7, scratch_aid, scratch_layout["moe_tile_m_start"]),
+                        (8, scratch_aid, scratch_layout["moe_tile_m_count"]),
+                        (9, scratch_aid, scratch_layout["moe_num_active_tiles"]),
+                        (10, scratch_aid, scratch_layout["moe_w2_bf16"]),
+                        (11, w2_p_aid, w2_p_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["moe_weighted_scatter_reduce_bf16"],
+                    ((H + 255) // 256, m, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["moe_w2_bf16"]),
+                        (1, scratch_aid, scratch_layout["moe_expert_ids"]),
+                        (2, scratch_aid, scratch_layout["moe_expert_weights"]),
+                        (3, scratch_aid, scratch_layout["moe_out_bf16"]),
+                        (4, red_p_aid, red_p_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_add_shared_expert_bf16"],
+                    ((H + 255) // 256, m, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["moe_out_bf16"]),
+                        (1, scratch_aid, scratch_layout["sh_out_bf16"]),
+                        (2, scratch_aid, scratch_layout["sh_gate_scalar"]),
+                        (3, sh_add_aid, sh_add_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+        elif (
             arm_name == "nvfp4"
             and (H % 16 == 0)
             and (I % 16 == 0)
@@ -11080,6 +11885,26 @@ def _build_qwen4_dflash2_context_absorb_ops(
                     barrier_before=barrier,
                 )
             )
+        elif m >= 32 and k_in >= 32 and "gemm_bf16_out_64x64" in pso_map:
+            tm = 128 if (m >= 128 and "gemm_bf16_out_128x64" in pso_map) else 64
+            gp_aid, gp_off = _p(
+                f"dfctx_nax_{m}_{n_out}_{k_in}",
+                grain.pack_gemm_params(m, n_out, k_in, k_in, k_in, n_out, 0, 0),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map[f"gemm_bf16_out_{tm}x64"],
+                    ((n_out + 63) // 64, (m + tm - 1) // tm, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, in_off),
+                        (1, alloc_ids[w_key], 0),
+                        (2, scratch_aid, out_off),
+                        (3, gp_aid, gp_off),
+                    ],
+                    barrier_before=barrier,
+                )
+            )
         elif m == 1 or n_out < 32 or k_in < 32:
             gp_aid, gp_off = _p(
                 f"dfctx_gv_{m}_{n_out}_{k_in}",
@@ -11172,7 +11997,7 @@ def _build_qwen4_dflash2_context_absorb_ops(
             scratch_layout["spec_ctx_v"],
             KV_df,
             H,
-            barrier=0 if m <= 8 else 2,
+            barrier=0 if (m <= 8 or m >= 32) else 2,
         )
         rp_aid, rp_off = _p(
             f"dfctx_ring_{m}_{Hkv_df}_{D_df}_{draft_window}_{dl}_{num_state_rows}_{has_count_buf}_{df_meta.rope_theta}",
@@ -11255,6 +12080,28 @@ def _build_qwen4_dflash2_draft_ops(
         s_key = f"{w_key[:-2]}.s" if w_key.endswith(".w") else ""
         if s_key and s_key in alloc_ids:
             s_stride = (k_in + 31) // 32
+            if m_rows >= 32 and (k_in % 32 == 0) and "gemm_mxfp8_w8a16_nax_64x64_bf16" in pso_map:
+                tm = 128 if (m_rows >= 128 and "gemm_mxfp8_w8a16_nax_128x64_bf16" in pso_map) else 64
+                gp_aid, gp_off = _p(
+                    f"mtpctx_mx8nax_{m_rows}_{n_out}_{k_in}_{s_stride}",
+                    grain.pack_gemm_params(m_rows, n_out, k_in, k_in, k_in, n_out, 0, s_stride),
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map[f"gemm_mxfp8_w8a16_nax_{tm}x64_bf16"],
+                        ((n_out + 63) // 64, (m_rows + tm - 1) // tm, 1),
+                        (128, 1, 1),
+                        [
+                            (0, scratch_aid, in_off),
+                            (1, alloc_ids[w_key], 0),
+                            (2, alloc_ids[s_key], 0),
+                            (3, scratch_aid, out_off),
+                            (4, gp_aid, gp_off),
+                        ],
+                        barrier_before=barrier,
+                    )
+                )
+                return
             if m_rows >= 2 and (k_in % 32 == 0) and "qwen4_gemm_mxfp8_w8a16_mma_bf16" in pso_map:
                 fn = "qwen4_gemm_mxfp8_w8a16_mma_bf16" if out_bf16 else "qwen4_gemm_mxfp8_w8a16_mma_f32"
                 if n_out <= 1024 and k_in >= 256:
@@ -11833,6 +12680,28 @@ def _build_qwen4_mtp_kv_absorb_ops(
         s_key = f"{w_key[:-2]}.s" if w_key.endswith(".w") else ""
         if s_key and s_key in alloc_ids:
             s_stride = (k_in + 31) // 32
+            if m_rows >= 32 and (k_in % 32 == 0) and "gemm_mxfp8_w8a16_nax_64x64_bf16" in pso_map:
+                tm = 128 if (m_rows >= 128 and "gemm_mxfp8_w8a16_nax_128x64_bf16" in pso_map) else 64
+                gp_aid, gp_off = _p(
+                    f"mtpctx_mx8nax_{m_rows}_{n_out}_{k_in}_{s_stride}",
+                    grain.pack_gemm_params(m_rows, n_out, k_in, k_in, k_in, n_out, 0, s_stride),
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map[f"gemm_mxfp8_w8a16_nax_{tm}x64_bf16"],
+                        ((n_out + 63) // 64, (m_rows + tm - 1) // tm, 1),
+                        (128, 1, 1),
+                        [
+                            (0, scratch_aid, in_off),
+                            (1, alloc_ids[w_key], 0),
+                            (2, alloc_ids[s_key], 0),
+                            (3, scratch_aid, out_off),
+                            (4, gp_aid, gp_off),
+                        ],
+                        barrier_before=barrier,
+                    )
+                )
+                return
             if m_rows >= 2 and (k_in % 32 == 0) and "qwen4_gemm_mxfp8_w8a16_mma_bf16" in pso_map:
                 if n_out <= 1024 and k_in >= 256:
                     n_mode, n_tile = 3, 8
@@ -11894,6 +12763,26 @@ def _build_qwen4_mtp_kv_absorb_ops(
                 _dispatch_op(
                     pso_map["qwen4_gemv_bf16_smallm_bf16"],
                     ((n_out + 3) // 4, 1, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, in_off),
+                        (1, alloc_ids[w_key], 0),
+                        (2, scratch_aid, out_off),
+                        (3, gp_aid, gp_off),
+                    ],
+                    barrier_before=barrier,
+                )
+            )
+        elif m_rows >= 32 and k_in >= 32 and "gemm_bf16_out_64x64" in pso_map:
+            tm = 128 if (m_rows >= 128 and "gemm_bf16_out_128x64" in pso_map) else 64
+            gp_aid, gp_off = _p(
+                f"mtpctx_nax_{m_rows}_{n_out}_{k_in}",
+                grain.pack_gemm_params(m_rows, n_out, k_in, k_in, k_in, n_out, 0, 0),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map[f"gemm_bf16_out_{tm}x64"],
+                    ((n_out + 63) // 64, (m_rows + tm - 1) // tm, 1),
                     (128, 1, 1),
                     [
                         (0, scratch_aid, in_off),
@@ -12069,6 +12958,7 @@ def _build_qwen4_mtp_kv_absorb_ops(
         hc_is_bf16 = (f"{hc_prefix}.down.s" not in alloc_ids) and (f"{hc_prefix}.up.s" not in alloc_ids)
         can_fuse_hc = (
             hc_is_bf16
+            and (m <= 16)
             and (L_mtp % 8 == 0)
             and ((S_mtp * H) % 8 == 0)
             and "qwen4_hc_down_silu_inject_bf16" in pso_map
@@ -13952,6 +14842,7 @@ def export_qwen4_moe_ingot(
     num_state_rows: int = 16,
     max_scratch_tokens: int = 64,
     for_live_serving: bool = False,
+    prefill_buckets: tuple[int, ...] | None = None,
     context_limit: int | None = None,
 ) -> ExportedQwen4MoeBundle:
     """Export a real, GPU-executable, Ed25519-signed 16 KiB ``ingot`` for Rung 2 ``qwen4_moe``.
@@ -14083,10 +14974,17 @@ def export_qwen4_moe_ingot(
     _add_persistent("zero_bf16", bytes(max_zero_elems * 2))
 
     include_live_serving = for_live_serving or (spec_mode != "none") or (real_ckpt is not None)
-    if include_live_serving:
-        prefill_cap = RUNG2_LIVE_PREFILL_CAP if real_ckpt is not None else min(max(max_scratch_tokens, 64), RUNG2_LIVE_PREFILL_CAP)
+    if prefill_buckets is not None:
+        resolved_prefill_buckets = tuple(sorted({int(b) for b in prefill_buckets if int(b) > 0}))
+        if not resolved_prefill_buckets:
+            raise ValueError("prefill_buckets must contain at least one positive integer")
+    elif include_live_serving and real_ckpt is not None:
+        resolved_prefill_buckets = RUNG2_LIVE_PREFILL_BUCKETS
+    elif include_live_serving:
+        resolved_prefill_buckets = (min(max(max_scratch_tokens, 64), RUNG2_LIVE_PREFILL_CAP),)
     else:
-        prefill_cap = min(16, max(max_scratch_tokens, 16))
+        resolved_prefill_buckets = (min(16, max(max_scratch_tokens, 16)),)
+    prefill_cap = max(resolved_prefill_buckets)
 
     # Static MoE row maps
     max_m_cap = max(max_scratch_tokens, prefill_cap, max_active, RUNG2_VERIFY_WIDTH)
@@ -14470,6 +15368,7 @@ def export_qwen4_moe_ingot(
     scratch_layout, scratch_bytes = _compute_qwen4_scratch_layout(
         config,
         max_m=max_m_cap,
+        arm_name=arm.name,
         include_speculative=has_spec,
         spec_num_cap_layers=max(1, len(spec_capture_layers)),
         spec_verify_m=max(RUNG2_VERIFY_WIDTH, spec_verify_m),
@@ -14757,44 +15656,6 @@ def export_qwen4_moe_ingot(
         ple_weight_scale=ple_weight_scale_val,
         ple_active=ple_active_val,
     )
-    prefill_ops = _build_qwen4_transformer_ops(
-        cfg=config,
-        arm_name=arm.name,
-        m=prefill_cap,
-        batch_size=1,
-        mode="extend",
-        alloc_ids=alloc_ids,
-        param_arena=param_arena,
-        pso_map=pso_map,
-        scratch_layout=scratch_layout,
-        cont_row_bytes=cont_spec.row_bytes,
-        gdn_state_offsets_f32=gdn_state_offsets_f32,
-        num_state_rows=live_num_state_rows,
-        num_kv_pages=live_num_kv_pages,
-        kv_suffix=kv_suffix,
-        ple_rows=ple_rows,
-        ple_scale=ple_scale_val,
-        nvfp4_global_scales=nvfp4_global_scales,
-        steered_layer_ranks=steered_layer_ranks,
-        steered_layer_has_gain=steered_layer_has_gain,
-        include_lm_head=True,
-        terminal_gather_last_row=include_live_serving,
-        steering_scale_alloc_key=steer_key,
-        spec_capture_layer_ids=spec_capture_layers if has_spec else (),
-        spec_capture_mode="cand_all" if has_spec else "none",
-        spec_capture_full_streams=spec_capture_full_streams,
-        spec_capture_mixed_input=spec_capture_mixed_input,
-        max_pages_per_seq=max_pages_per_seq,
-        first_op_barrier=2 if include_live_serving else 0,
-        gdn_conv_offsets_bf16=gdn_conv_offsets_bf16,
-        ple_conv_offset_bf16=ple_conv_offset_bf16,
-        ple_hist_offset_i64=ple_hist_offset_i64,
-        ple_weight_scale=ple_weight_scale_val,
-        ple_active=ple_active_val,
-    )
-
-    prefill_prog_name = f"prefill_{prefill_cap}"
-    term_prefill_prog_name = f"terminal_prefill_{prefill_cap}"
     spec_prog_name = f"speculative_{spec_mode}_b1_d{spec_draft_k}"
 
     programs_serialized: list[dict[str, Any]] = []
@@ -14813,51 +15674,6 @@ def export_qwen4_moe_ingot(
                 top_p=QWEN4_35B_A3B_DEFAULT_SAMPLING.top_p,
                 top_k=min(QWEN4_35B_A3B_DEFAULT_SAMPLING.top_k, config.vocab_size),
             ),
-        )
-        fs_pre_off = param_arena.add(
-            f"q4_fs_pre_{prefill_cap}_{config.vocab_size}_{eos_tok}",
-            _pack_qwen4_forge_step_params(
-                token_cap=prefill_cap,
-                vocab_size=config.vocab_size,
-                page_tokens=config.page_tokens,
-                max_pages_per_seq=max_pages_per_seq,
-                c_cap=lane_cap,
-                t_cap=T,
-                eos_token_id=eos_tok,
-                temperature=QWEN4_35B_A3B_DEFAULT_SAMPLING.temperature,
-                top_p=QWEN4_35B_A3B_DEFAULT_SAMPLING.top_p,
-                top_k=min(QWEN4_35B_A3B_DEFAULT_SAMPLING.top_k, config.vocab_size),
-            ),
-        )
-        prep_pre_op = _dispatch_op(
-            pso_map["qwen4_prepare_prefill_step"],
-            ((prefill_cap + 255) // 256, 1, 1),
-            (min(max(1, prefill_cap), 256), 1, 1),
-            [
-                (0, alloc_ids["abi.request_slots"], 0),
-                (1, alloc_ids["abi.request_gens"], 0),
-                (2, alloc_ids["abi.query_lengths"], 0),
-                (3, alloc_ids["abi.prompt_tokens"], 0),
-                (4, alloc_ids["abi.prompt_positions"], 0),
-                (5, alloc_ids["abi.consumed_tokens"], 0),
-                (6, alloc_ids["abi.sampling_params"], 0),
-                (7, alloc_ids["abi.page_block_table"], 0),
-                (8, alloc_ids["abi.core_param_steering_scale"], 0),
-                (9, alloc_ids["abi.step_state"], 0),
-                (10, alloc_ids["abi.input_token_ids"], 0),
-                (11, alloc_ids["abi.input_positions"], 0),
-                (12, alloc_ids["abi.state_slot_ids"], 0),
-                (13, alloc_ids["abi.kv_write_slots"], 0),
-                (14, alloc_ids["abi.seq_lens"], 0),
-                (15, alloc_ids["abi.req_idx"], 0),
-                (16, alloc_ids["abi.save_token_rows"], 0),
-                (17, alloc_ids["abi.token_steering_scale"], 0),
-                (18, alloc_ids["abi.lane_sampling_cfg"], 0),
-                (19, alloc_ids["abi.lane_completion_in"], 0),
-                (20, alloc_ids["abi.rng_counters"], 0),
-                (21, param_aid, fs_pre_off),
-            ],
-            barrier_before=0,
         )
         prep_dec_op = _dispatch_op(
             pso_map["qwen4_prepare_decode_step"],
@@ -14910,48 +15726,59 @@ def export_qwen4_moe_ingot(
             ],
             barrier_before=0,
         )
-        prefill_only_ops = [
-            prep_pre_op,
-            zero_gdn_op,
-            *_build_qwen4_transformer_ops(
-                cfg=config,
-                arm_name=arm.name,
-                m=prefill_cap,
-                batch_size=1,
-                mode="extend",
-                alloc_ids=alloc_ids,
-                param_arena=param_arena,
-                pso_map=pso_map,
-                scratch_layout=scratch_layout,
-                cont_row_bytes=cont_spec.row_bytes,
-                gdn_state_offsets_f32=gdn_state_offsets_f32,
-                num_state_rows=live_num_state_rows,
-                num_kv_pages=live_num_kv_pages,
-                kv_suffix=kv_suffix,
-                ple_rows=ple_rows,
-                ple_scale=ple_scale_val,
-                nvfp4_global_scales=nvfp4_global_scales,
-                steered_layer_ranks=steered_layer_ranks,
-                steered_layer_has_gain=steered_layer_has_gain,
-                include_lm_head=False,
-                steering_scale_alloc_key=steer_key,
-                spec_capture_layer_ids=spec_capture_layers if has_spec else (),
-                spec_capture_mode="cand_all" if has_spec else "none",
-                spec_capture_full_streams=spec_capture_full_streams,
-                spec_capture_mixed_input=spec_capture_mixed_input,
-                save_prefill_last_normed=True,
-                max_pages_per_seq=max_pages_per_seq,
-                first_op_barrier=2,
-                gdn_conv_offsets_bf16=gdn_conv_offsets_bf16,
-                ple_conv_offset_bf16=ple_conv_offset_bf16,
-                ple_hist_offset_i64=ple_hist_offset_i64,
-                ple_weight_scale=ple_weight_scale_val,
-                ple_active=ple_active_val,
-            ),
-            *(
+
+        prefill_programs_serialized: list[dict[str, Any]] = []
+        term_prefill_programs_serialized: list[dict[str, Any]] = []
+        for bcap in resolved_prefill_buckets:
+            fs_pre_off = param_arena.add(
+                f"q4_fs_pre_{bcap}_{config.vocab_size}_{eos_tok}",
+                _pack_qwen4_forge_step_params(
+                    token_cap=bcap,
+                    vocab_size=config.vocab_size,
+                    page_tokens=config.page_tokens,
+                    max_pages_per_seq=max_pages_per_seq,
+                    c_cap=lane_cap,
+                    t_cap=T,
+                    eos_token_id=eos_tok,
+                    temperature=QWEN4_35B_A3B_DEFAULT_SAMPLING.temperature,
+                    top_p=QWEN4_35B_A3B_DEFAULT_SAMPLING.top_p,
+                    top_k=min(QWEN4_35B_A3B_DEFAULT_SAMPLING.top_k, config.vocab_size),
+                ),
+            )
+            prep_pre_op = _dispatch_op(
+                pso_map["qwen4_prepare_prefill_step"],
+                ((bcap + 255) // 256, 1, 1),
+                (min(max(1, bcap), 256), 1, 1),
+                [
+                    (0, alloc_ids["abi.request_slots"], 0),
+                    (1, alloc_ids["abi.request_gens"], 0),
+                    (2, alloc_ids["abi.query_lengths"], 0),
+                    (3, alloc_ids["abi.prompt_tokens"], 0),
+                    (4, alloc_ids["abi.prompt_positions"], 0),
+                    (5, alloc_ids["abi.consumed_tokens"], 0),
+                    (6, alloc_ids["abi.sampling_params"], 0),
+                    (7, alloc_ids["abi.page_block_table"], 0),
+                    (8, alloc_ids["abi.core_param_steering_scale"], 0),
+                    (9, alloc_ids["abi.step_state"], 0),
+                    (10, alloc_ids["abi.input_token_ids"], 0),
+                    (11, alloc_ids["abi.input_positions"], 0),
+                    (12, alloc_ids["abi.state_slot_ids"], 0),
+                    (13, alloc_ids["abi.kv_write_slots"], 0),
+                    (14, alloc_ids["abi.seq_lens"], 0),
+                    (15, alloc_ids["abi.req_idx"], 0),
+                    (16, alloc_ids["abi.save_token_rows"], 0),
+                    (17, alloc_ids["abi.token_steering_scale"], 0),
+                    (18, alloc_ids["abi.lane_sampling_cfg"], 0),
+                    (19, alloc_ids["abi.lane_completion_in"], 0),
+                    (20, alloc_ids["abi.rng_counters"], 0),
+                    (21, param_aid, fs_pre_off),
+                ],
+                barrier_before=0,
+            )
+            bucket_absorb_ops = (
                 _build_qwen4_dflash2_context_absorb_ops(
                     df_meta=df_meta,
-                    m=prefill_cap,
+                    m=bcap,
                     alloc_ids=alloc_ids,
                     param_arena=param_arena,
                     pso_map=pso_map,
@@ -14968,7 +15795,7 @@ def export_qwen4_moe_ingot(
                     _build_qwen4_mtp_kv_absorb_ops(
                         cfg=config,
                         mtp_meta=mtp_meta,
-                        m=prefill_cap,
+                        m=bcap,
                         alloc_ids=alloc_ids,
                         param_arena=param_arena,
                         pso_map=pso_map,
@@ -14983,65 +15810,105 @@ def export_qwen4_moe_ingot(
                         barrier_first=2,
                     )
                     if (spec_mode == "mtp" and mtp_meta is not None)
-                    else ()
-                )
-            ),
-            _dispatch_op(
-                pso_map["qwen4_finalize_prefill_only"],
-                (1, 1, 1),
-                (max(1, lane_cap), 1, 1),
-                [
-                    (0, alloc_ids["abi.request_slots"], 0),
-                    (1, alloc_ids["abi.request_gens"], 0),
-                    (2, alloc_ids["abi.query_lengths"], 0),
-                    (3, alloc_ids["abi.consumed_tokens"], 0),
-                    (4, alloc_ids["executor.frame_index"], 0),
-                    (5, alloc_ids["executor.submission_sequence"], 0),
-                    (6, alloc_ids["executor.completion_records"], 0),
-                    (7, param_aid, fs_pre_off),
-                ],
-                barrier_before=2,
-            ),
-        ]
-        term_ops = [prep_pre_op, zero_gdn_op, *prefill_ops]
-        if spec_mode == "dflash2" and df_meta is not None:
-            term_ops.extend(
-                _build_qwen4_dflash2_context_absorb_ops(
-                    df_meta=df_meta,
-                    m=prefill_cap,
-                    alloc_ids=alloc_ids,
-                    param_arena=param_arena,
-                    pso_map=pso_map,
-                    scratch_layout=scratch_layout,
-                    num_state_rows=live_num_state_rows,
-                    draft_window=draft_window,
-                    slot_alloc_key="abi.state_slot_ids",
-                    pos_alloc_key="abi.input_positions",
-                    has_count_buf=0,
-                    barrier_first=2,
+                    else []
                 )
             )
-        elif spec_mode == "mtp" and mtp_meta is not None:
-            term_ops.extend(
-                _build_qwen4_mtp_kv_absorb_ops(
+            prefill_only_ops = [
+                prep_pre_op,
+                zero_gdn_op,
+                *_build_qwen4_transformer_ops(
                     cfg=config,
-                    mtp_meta=mtp_meta,
-                    m=prefill_cap,
+                    arm_name=arm.name,
+                    m=bcap,
+                    batch_size=1,
+                    mode="extend",
                     alloc_ids=alloc_ids,
                     param_arena=param_arena,
                     pso_map=pso_map,
                     scratch_layout=scratch_layout,
+                    cont_row_bytes=cont_spec.row_bytes,
+                    gdn_state_offsets_f32=gdn_state_offsets_f32,
                     num_state_rows=live_num_state_rows,
-                    draft_window=draft_window,
-                    slot_alloc_key="abi.state_slot_ids",
-                    pos_alloc_key="abi.input_positions",
-                    has_count_buf=0,
-                    commit_to_pool=True,
-                    commit_row_alloc_key="abi.save_token_rows",
-                    barrier_first=2,
-                )
+                    num_kv_pages=live_num_kv_pages,
+                    kv_suffix=kv_suffix,
+                    ple_rows=ple_rows,
+                    ple_scale=ple_scale_val,
+                    nvfp4_global_scales=nvfp4_global_scales,
+                    steered_layer_ranks=steered_layer_ranks,
+                    steered_layer_has_gain=steered_layer_has_gain,
+                    include_lm_head=False,
+                    steering_scale_alloc_key=steer_key,
+                    spec_capture_layer_ids=spec_capture_layers if has_spec else (),
+                    spec_capture_mode="cand_all" if has_spec else "none",
+                    spec_capture_full_streams=spec_capture_full_streams,
+                    spec_capture_mixed_input=spec_capture_mixed_input,
+                    save_prefill_last_normed=True,
+                    max_pages_per_seq=max_pages_per_seq,
+                    first_op_barrier=2,
+                    gdn_conv_offsets_bf16=gdn_conv_offsets_bf16,
+                    ple_conv_offset_bf16=ple_conv_offset_bf16,
+                    ple_hist_offset_i64=ple_hist_offset_i64,
+                    ple_weight_scale=ple_weight_scale_val,
+                    ple_active=ple_active_val,
+                ),
+                *bucket_absorb_ops,
+                _dispatch_op(
+                    pso_map["qwen4_finalize_prefill_only"],
+                    (1, 1, 1),
+                    (max(1, lane_cap), 1, 1),
+                    [
+                        (0, alloc_ids["abi.request_slots"], 0),
+                        (1, alloc_ids["abi.request_gens"], 0),
+                        (2, alloc_ids["abi.query_lengths"], 0),
+                        (3, alloc_ids["abi.consumed_tokens"], 0),
+                        (4, alloc_ids["executor.frame_index"], 0),
+                        (5, alloc_ids["executor.submission_sequence"], 0),
+                        (6, alloc_ids["executor.completion_records"], 0),
+                        (7, param_aid, fs_pre_off),
+                    ],
+                    barrier_before=2,
+                ),
+            ]
+            term_transformer_ops = _build_qwen4_transformer_ops(
+                cfg=config,
+                arm_name=arm.name,
+                m=bcap,
+                batch_size=1,
+                mode="extend",
+                alloc_ids=alloc_ids,
+                param_arena=param_arena,
+                pso_map=pso_map,
+                scratch_layout=scratch_layout,
+                cont_row_bytes=cont_spec.row_bytes,
+                gdn_state_offsets_f32=gdn_state_offsets_f32,
+                num_state_rows=live_num_state_rows,
+                num_kv_pages=live_num_kv_pages,
+                kv_suffix=kv_suffix,
+                ple_rows=ple_rows,
+                ple_scale=ple_scale_val,
+                nvfp4_global_scales=nvfp4_global_scales,
+                steered_layer_ranks=steered_layer_ranks,
+                steered_layer_has_gain=steered_layer_has_gain,
+                include_lm_head=True,
+                terminal_gather_last_row=True,
+                steering_scale_alloc_key=steer_key,
+                spec_capture_layer_ids=spec_capture_layers if has_spec else (),
+                spec_capture_mode="cand_all" if has_spec else "none",
+                spec_capture_full_streams=spec_capture_full_streams,
+                spec_capture_mixed_input=spec_capture_mixed_input,
+                max_pages_per_seq=max_pages_per_seq,
+                first_op_barrier=2,
+                gdn_conv_offsets_bf16=gdn_conv_offsets_bf16,
+                ple_conv_offset_bf16=ple_conv_offset_bf16,
+                ple_hist_offset_i64=ple_hist_offset_i64,
+                ple_weight_scale=ple_weight_scale_val,
+                ple_active=ple_active_val,
             )
-        _emit_live_sample_and_finalize(term_ops, fs_pre_off)
+            term_ops = [prep_pre_op, zero_gdn_op, *term_transformer_ops, *bucket_absorb_ops]
+            _emit_live_sample_and_finalize(term_ops, fs_pre_off)
+            prefill_programs_serialized.append({"name": f"prefill_{bcap}", "ops": prefill_only_ops})
+            term_prefill_programs_serialized.append({"name": f"terminal_prefill_{bcap}", "ops": term_ops})
+
         dec_live_ops = [prep_dec_op, *decode_b1_ops]
         if spec_mode == "dflash2" and df_meta is not None:
             dec_live_ops.extend(
@@ -15082,13 +15949,9 @@ def export_qwen4_moe_ingot(
             )
         _emit_live_sample_and_finalize(dec_live_ops, fs_dec_off)
 
-        programs_serialized.extend(
-            [
-                {"name": prefill_prog_name, "ops": prefill_only_ops},
-                {"name": term_prefill_prog_name, "ops": term_ops},
-                {"name": "decode_b1", "ops": dec_live_ops},
-            ]
-        )
+        programs_serialized.extend(prefill_programs_serialized)
+        programs_serialized.extend(term_prefill_programs_serialized)
+        programs_serialized.append({"name": "decode_b1", "ops": dec_live_ops})
         if has_spec:
             cont_row_stride_f32 = cont_spec.row_bytes // 4
             spec_p_off = param_arena.add(
@@ -15421,9 +16284,44 @@ def export_qwen4_moe_ingot(
                 )
             programs_serialized.append({"name": spec_prog_name, "ops": spec_ops})
     else:
+        prefill_ops = _build_qwen4_transformer_ops(
+            cfg=config,
+            arm_name=arm.name,
+            m=prefill_cap,
+            batch_size=1,
+            mode="extend",
+            alloc_ids=alloc_ids,
+            param_arena=param_arena,
+            pso_map=pso_map,
+            scratch_layout=scratch_layout,
+            cont_row_bytes=cont_spec.row_bytes,
+            gdn_state_offsets_f32=gdn_state_offsets_f32,
+            num_state_rows=live_num_state_rows,
+            num_kv_pages=live_num_kv_pages,
+            kv_suffix=kv_suffix,
+            ple_rows=ple_rows,
+            ple_scale=ple_scale_val,
+            nvfp4_global_scales=nvfp4_global_scales,
+            steered_layer_ranks=steered_layer_ranks,
+            steered_layer_has_gain=steered_layer_has_gain,
+            include_lm_head=True,
+            terminal_gather_last_row=False,
+            steering_scale_alloc_key=steer_key,
+            spec_capture_layer_ids=(),
+            spec_capture_mode="none",
+            spec_capture_full_streams=spec_capture_full_streams,
+            spec_capture_mixed_input=spec_capture_mixed_input,
+            max_pages_per_seq=max_pages_per_seq,
+            first_op_barrier=0,
+            gdn_conv_offsets_bf16=gdn_conv_offsets_bf16,
+            ple_conv_offset_bf16=ple_conv_offset_bf16,
+            ple_hist_offset_i64=ple_hist_offset_i64,
+            ple_weight_scale=ple_weight_scale_val,
+            ple_active=ple_active_val,
+        )
         programs_serialized = [
             {"name": "decode_b1", "ops": decode_b1_ops},
-            {"name": term_prefill_prog_name, "ops": prefill_ops},
+            {"name": f"terminal_prefill_{prefill_cap}", "ops": prefill_ops},
         ]
 
     param_bytes = param_arena.finish_16k()
@@ -15468,42 +16366,44 @@ def export_qwen4_moe_ingot(
         def _make_contract_dict(*, include_core_param_binding: bool) -> dict[str, Any]:
             graphs_c: list[dict[str, Any]] = []
             if include_live_serving:
+                for bcap in resolved_prefill_buckets:
+                    graphs_c.append(
+                        {
+                            "name": f"prefill_{bcap}",
+                            "kind": "prefill",
+                            "batch_capacity": 1,
+                            "token_capacity": bcap,
+                            "prefill_capacity": bcap,
+                            "packed_token_capacity": bcap,
+                            "state_rows_per_request": 1,
+                            "inputs": _common_inputs(include_core_param_binding=include_core_param_binding, kind="prefill"),
+                        }
+                    )
+            graphs_c.append(
+                {
+                    "name": "decode_b1",
+                    "kind": "decode",
+                    "batch_capacity": 1,
+                    "token_capacity": 1,
+                    "prefill_capacity": 0,
+                    "packed_token_capacity": 1,
+                    "state_rows_per_request": 1,
+                    "inputs": _common_inputs(include_core_param_binding=include_core_param_binding, kind="decode"),
+                }
+            )
+            for bcap in resolved_prefill_buckets:
                 graphs_c.append(
                     {
-                        "name": prefill_prog_name,
-                        "kind": "prefill",
-                        "batch_capacity": 1,
-                        "token_capacity": prefill_cap,
-                        "prefill_capacity": prefill_cap,
-                        "packed_token_capacity": prefill_cap,
-                        "state_rows_per_request": 1,
-                        "inputs": _common_inputs(include_core_param_binding=include_core_param_binding, kind="prefill"),
-                    }
-                )
-            graphs_c.extend(
-                [
-                    {
-                        "name": "decode_b1",
-                        "kind": "decode",
-                        "batch_capacity": 1,
-                        "token_capacity": 1,
-                        "prefill_capacity": 0,
-                        "packed_token_capacity": 1,
-                        "state_rows_per_request": 1,
-                        "inputs": _common_inputs(include_core_param_binding=include_core_param_binding, kind="decode"),
-                    },
-                    {
-                        "name": term_prefill_prog_name,
+                        "name": f"terminal_prefill_{bcap}",
                         "kind": "terminal_prefill",
                         "batch_capacity": 1,
-                        "token_capacity": prefill_cap,
-                        "prefill_capacity": prefill_cap,
-                        "packed_token_capacity": prefill_cap,
+                        "token_capacity": bcap,
+                        "prefill_capacity": bcap,
+                        "packed_token_capacity": bcap,
                         "state_rows_per_request": 1,
                         "inputs": _common_inputs(include_core_param_binding=include_core_param_binding, kind="terminal_prefill"),
-                    },
-                ]
-            )
+                    }
+                )
             if include_live_serving and has_spec:
                 graphs_c.append(
                     {
@@ -15725,6 +16625,7 @@ def export_qwen4_moe_ingot(
             "draft_tokens": spec_draft_k if has_spec else 0,
             "verify_width": spec_verify_m if has_spec else 1,
             "prefill_cap": prefill_cap,
+            "prefill_buckets": list(resolved_prefill_buckets),
             "include_live_serving": include_live_serving,
             "nvfp4_global_scales": nvfp4_global_scales,
             "steered_layer_ranks": steered_layer_ranks,

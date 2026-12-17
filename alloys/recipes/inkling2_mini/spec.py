@@ -952,7 +952,7 @@ def build_inkling2_program_catalog(
         raise ValueError(f"max_active must be positive, got {max_active}")
 
     batch_sizes = tuple(b for b in (1, 2, 4, 8) if b <= max_active)
-    prefill_buckets = (128, 256, 512, 1024, 1536, 2048)
+    prefill_buckets = (32, 128, 512, 2048)
 
     programs: list[ProgramSpec] = []
     for kind in (ProgramKind.INIT, ProgramKind.RESTORE, ProgramKind.SNAPSHOT):
@@ -1476,10 +1476,12 @@ def build_prepared_artifacts(
         frontend=FrontendContract(
             tools=ToolParserContract(kind=ToolParserKind.TML_JSON),
             reasoning=ReasoningParserContract(
-                kind=ReasoningParserKind.THINK_TAGS,
-                open_tag="<think>",
-                close_tag="</think>",
+                kind=ReasoningParserKind.CONTENT_HEADERS,
+                open_tag="<|content_thinking|>",
+                close_tag="<|end_message|>",
             ),
+            assistant_marker="<|message_model|>",
+            message_end_markers=("<|end_message|>",),
         ),
         cache_geometry=CacheGeometryContract(
             page_tokens=cfg.page_tokens,
