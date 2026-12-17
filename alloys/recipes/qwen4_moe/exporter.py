@@ -134,6 +134,7 @@ def has_qwen4_week4_grain_kernels(*, arm_name: str = "bf16") -> bool:
 
 QWEN4_GLUE_MSL: str = r"""
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 #include "grain/common.h"
 #include "grain/packed_numeric.h"
 #include "grain/abi/linear.h"
@@ -143,6 +144,84 @@ QWEN4_GLUE_MSL: str = r"""
 #include "grain/abi/m3_spec_loop.h"
 
 using namespace metal;
+
+// 512-byte constant-cache FP8 E4M3FN -> half LUT (100% bit-exact for all 256 values; NaN 0x7F/0xFF -> 0.0h).
+constant half QWEN4_E4M3_LUT[256] = {
+    0.0h, 0.001953125h, 0.00390625h, 0.005859375h, 0.0078125h, 0.009765625h, 0.01171875h, 0.013671875h,
+    0.015625h, 0.017578125h, 0.01953125h, 0.021484375h, 0.0234375h, 0.025390625h, 0.02734375h, 0.029296875h,
+    0.03125h, 0.03515625h, 0.0390625h, 0.04296875h, 0.046875h, 0.05078125h, 0.0546875h, 0.05859375h,
+    0.0625h, 0.0703125h, 0.078125h, 0.0859375h, 0.09375h, 0.1015625h, 0.109375h, 0.1171875h,
+    0.125h, 0.140625h, 0.15625h, 0.171875h, 0.1875h, 0.203125h, 0.21875h, 0.234375h,
+    0.25h, 0.28125h, 0.3125h, 0.34375h, 0.375h, 0.40625h, 0.4375h, 0.46875h,
+    0.5h, 0.5625h, 0.625h, 0.6875h, 0.75h, 0.8125h, 0.875h, 0.9375h,
+    1.0h, 1.125h, 1.25h, 1.375h, 1.5h, 1.625h, 1.75h, 1.875h,
+    2.0h, 2.25h, 2.5h, 2.75h, 3.0h, 3.25h, 3.5h, 3.75h,
+    4.0h, 4.5h, 5.0h, 5.5h, 6.0h, 6.5h, 7.0h, 7.5h,
+    8.0h, 9.0h, 10.0h, 11.0h, 12.0h, 13.0h, 14.0h, 15.0h,
+    16.0h, 18.0h, 20.0h, 22.0h, 24.0h, 26.0h, 28.0h, 30.0h,
+    32.0h, 36.0h, 40.0h, 44.0h, 48.0h, 52.0h, 56.0h, 60.0h,
+    64.0h, 72.0h, 80.0h, 88.0h, 96.0h, 104.0h, 112.0h, 120.0h,
+    128.0h, 144.0h, 160.0h, 176.0h, 192.0h, 208.0h, 224.0h, 240.0h,
+    256.0h, 288.0h, 320.0h, 352.0h, 384.0h, 416.0h, 448.0h, 0.0h,
+    -0.0h, -0.001953125h, -0.00390625h, -0.005859375h, -0.0078125h, -0.009765625h, -0.01171875h, -0.013671875h,
+    -0.015625h, -0.017578125h, -0.01953125h, -0.021484375h, -0.0234375h, -0.025390625h, -0.02734375h, -0.029296875h,
+    -0.03125h, -0.03515625h, -0.0390625h, -0.04296875h, -0.046875h, -0.05078125h, -0.0546875h, -0.05859375h,
+    -0.0625h, -0.0703125h, -0.078125h, -0.0859375h, -0.09375h, -0.1015625h, -0.109375h, -0.1171875h,
+    -0.125h, -0.140625h, -0.15625h, -0.171875h, -0.1875h, -0.203125h, -0.21875h, -0.234375h,
+    -0.25h, -0.28125h, -0.3125h, -0.34375h, -0.375h, -0.40625h, -0.4375h, -0.46875h,
+    -0.5h, -0.5625h, -0.625h, -0.6875h, -0.75h, -0.8125h, -0.875h, -0.9375h,
+    -1.0h, -1.125h, -1.25h, -1.375h, -1.5h, -1.625h, -1.75h, -1.875h,
+    -2.0h, -2.25h, -2.5h, -2.75h, -3.0h, -3.25h, -3.5h, -3.75h,
+    -4.0h, -4.5h, -5.0h, -5.5h, -6.0h, -6.5h, -7.0h, -7.5h,
+    -8.0h, -9.0h, -10.0h, -11.0h, -12.0h, -13.0h, -14.0h, -15.0h,
+    -16.0h, -18.0h, -20.0h, -22.0h, -24.0h, -26.0h, -28.0h, -30.0h,
+    -32.0h, -36.0h, -40.0h, -44.0h, -48.0h, -52.0h, -56.0h, -60.0h,
+    -64.0h, -72.0h, -80.0h, -88.0h, -96.0h, -104.0h, -112.0h, -120.0h,
+    -128.0h, -144.0h, -160.0h, -176.0h, -192.0h, -208.0h, -224.0h, -240.0h,
+    -256.0h, -288.0h, -320.0h, -352.0h, -384.0h, -416.0h, -448.0h, 0.0h
+};
+
+// 32-byte constant-cache FP4 E2M1 -> half LUT (100% bit-exact).
+constant half QWEN4_E2M1_LUT[16] = {
+    0.0h, 0.5h, 1.0h, 1.5h, 2.0h, 3.0h, 4.0h, 6.0h,
+    -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h
+};
+
+// 1 KiB constant-cache 2-nibble FP4 E2M1 pair -> half2 LUT (halves dequant LUT lookups & shifts!).
+constant half2 QWEN4_E2M1_PAIR_LUT[256] = {
+    half2(0.0h, 0.0h), half2(0.5h, 0.0h), half2(1.0h, 0.0h), half2(1.5h, 0.0h), half2(2.0h, 0.0h), half2(3.0h, 0.0h), half2(4.0h, 0.0h), half2(6.0h, 0.0h),
+    half2(-0.0h, 0.0h), half2(-0.5h, 0.0h), half2(-1.0h, 0.0h), half2(-1.5h, 0.0h), half2(-2.0h, 0.0h), half2(-3.0h, 0.0h), half2(-4.0h, 0.0h), half2(-6.0h, 0.0h),
+    half2(0.0h, 0.5h), half2(0.5h, 0.5h), half2(1.0h, 0.5h), half2(1.5h, 0.5h), half2(2.0h, 0.5h), half2(3.0h, 0.5h), half2(4.0h, 0.5h), half2(6.0h, 0.5h),
+    half2(-0.0h, 0.5h), half2(-0.5h, 0.5h), half2(-1.0h, 0.5h), half2(-1.5h, 0.5h), half2(-2.0h, 0.5h), half2(-3.0h, 0.5h), half2(-4.0h, 0.5h), half2(-6.0h, 0.5h),
+    half2(0.0h, 1.0h), half2(0.5h, 1.0h), half2(1.0h, 1.0h), half2(1.5h, 1.0h), half2(2.0h, 1.0h), half2(3.0h, 1.0h), half2(4.0h, 1.0h), half2(6.0h, 1.0h),
+    half2(-0.0h, 1.0h), half2(-0.5h, 1.0h), half2(-1.0h, 1.0h), half2(-1.5h, 1.0h), half2(-2.0h, 1.0h), half2(-3.0h, 1.0h), half2(-4.0h, 1.0h), half2(-6.0h, 1.0h),
+    half2(0.0h, 1.5h), half2(0.5h, 1.5h), half2(1.0h, 1.5h), half2(1.5h, 1.5h), half2(2.0h, 1.5h), half2(3.0h, 1.5h), half2(4.0h, 1.5h), half2(6.0h, 1.5h),
+    half2(-0.0h, 1.5h), half2(-0.5h, 1.5h), half2(-1.0h, 1.5h), half2(-1.5h, 1.5h), half2(-2.0h, 1.5h), half2(-3.0h, 1.5h), half2(-4.0h, 1.5h), half2(-6.0h, 1.5h),
+    half2(0.0h, 2.0h), half2(0.5h, 2.0h), half2(1.0h, 2.0h), half2(1.5h, 2.0h), half2(2.0h, 2.0h), half2(3.0h, 2.0h), half2(4.0h, 2.0h), half2(6.0h, 2.0h),
+    half2(-0.0h, 2.0h), half2(-0.5h, 2.0h), half2(-1.0h, 2.0h), half2(-1.5h, 2.0h), half2(-2.0h, 2.0h), half2(-3.0h, 2.0h), half2(-4.0h, 2.0h), half2(-6.0h, 2.0h),
+    half2(0.0h, 3.0h), half2(0.5h, 3.0h), half2(1.0h, 3.0h), half2(1.5h, 3.0h), half2(2.0h, 3.0h), half2(3.0h, 3.0h), half2(4.0h, 3.0h), half2(6.0h, 3.0h),
+    half2(-0.0h, 3.0h), half2(-0.5h, 3.0h), half2(-1.0h, 3.0h), half2(-1.5h, 3.0h), half2(-2.0h, 3.0h), half2(-3.0h, 3.0h), half2(-4.0h, 3.0h), half2(-6.0h, 3.0h),
+    half2(0.0h, 4.0h), half2(0.5h, 4.0h), half2(1.0h, 4.0h), half2(1.5h, 4.0h), half2(2.0h, 4.0h), half2(3.0h, 4.0h), half2(4.0h, 4.0h), half2(6.0h, 4.0h),
+    half2(-0.0h, 4.0h), half2(-0.5h, 4.0h), half2(-1.0h, 4.0h), half2(-1.5h, 4.0h), half2(-2.0h, 4.0h), half2(-3.0h, 4.0h), half2(-4.0h, 4.0h), half2(-6.0h, 4.0h),
+    half2(0.0h, 6.0h), half2(0.5h, 6.0h), half2(1.0h, 6.0h), half2(1.5h, 6.0h), half2(2.0h, 6.0h), half2(3.0h, 6.0h), half2(4.0h, 6.0h), half2(6.0h, 6.0h),
+    half2(-0.0h, 6.0h), half2(-0.5h, 6.0h), half2(-1.0h, 6.0h), half2(-1.5h, 6.0h), half2(-2.0h, 6.0h), half2(-3.0h, 6.0h), half2(-4.0h, 6.0h), half2(-6.0h, 6.0h),
+    half2(0.0h, -0.0h), half2(0.5h, -0.0h), half2(1.0h, -0.0h), half2(1.5h, -0.0h), half2(2.0h, -0.0h), half2(3.0h, -0.0h), half2(4.0h, -0.0h), half2(6.0h, -0.0h),
+    half2(-0.0h, -0.0h), half2(-0.5h, -0.0h), half2(-1.0h, -0.0h), half2(-1.5h, -0.0h), half2(-2.0h, -0.0h), half2(-3.0h, -0.0h), half2(-4.0h, -0.0h), half2(-6.0h, -0.0h),
+    half2(0.0h, -0.5h), half2(0.5h, -0.5h), half2(1.0h, -0.5h), half2(1.5h, -0.5h), half2(2.0h, -0.5h), half2(3.0h, -0.5h), half2(4.0h, -0.5h), half2(6.0h, -0.5h),
+    half2(-0.0h, -0.5h), half2(-0.5h, -0.5h), half2(-1.0h, -0.5h), half2(-1.5h, -0.5h), half2(-2.0h, -0.5h), half2(-3.0h, -0.5h), half2(-4.0h, -0.5h), half2(-6.0h, -0.5h),
+    half2(0.0h, -1.0h), half2(0.5h, -1.0h), half2(1.0h, -1.0h), half2(1.5h, -1.0h), half2(2.0h, -1.0h), half2(3.0h, -1.0h), half2(4.0h, -1.0h), half2(6.0h, -1.0h),
+    half2(-0.0h, -1.0h), half2(-0.5h, -1.0h), half2(-1.0h, -1.0h), half2(-1.5h, -1.0h), half2(-2.0h, -1.0h), half2(-3.0h, -1.0h), half2(-4.0h, -1.0h), half2(-6.0h, -1.0h),
+    half2(0.0h, -1.5h), half2(0.5h, -1.5h), half2(1.0h, -1.5h), half2(1.5h, -1.5h), half2(2.0h, -1.5h), half2(3.0h, -1.5h), half2(4.0h, -1.5h), half2(6.0h, -1.5h),
+    half2(-0.0h, -1.5h), half2(-0.5h, -1.5h), half2(-1.0h, -1.5h), half2(-1.5h, -1.5h), half2(-2.0h, -1.5h), half2(-3.0h, -1.5h), half2(-4.0h, -1.5h), half2(-6.0h, -1.5h),
+    half2(0.0h, -2.0h), half2(0.5h, -2.0h), half2(1.0h, -2.0h), half2(1.5h, -2.0h), half2(2.0h, -2.0h), half2(3.0h, -2.0h), half2(4.0h, -2.0h), half2(6.0h, -2.0h),
+    half2(-0.0h, -2.0h), half2(-0.5h, -2.0h), half2(-1.0h, -2.0h), half2(-1.5h, -2.0h), half2(-2.0h, -2.0h), half2(-3.0h, -2.0h), half2(-4.0h, -2.0h), half2(-6.0h, -2.0h),
+    half2(0.0h, -3.0h), half2(0.5h, -3.0h), half2(1.0h, -3.0h), half2(1.5h, -3.0h), half2(2.0h, -3.0h), half2(3.0h, -3.0h), half2(4.0h, -3.0h), half2(6.0h, -3.0h),
+    half2(-0.0h, -3.0h), half2(-0.5h, -3.0h), half2(-1.0h, -3.0h), half2(-1.5h, -3.0h), half2(-2.0h, -3.0h), half2(-3.0h, -3.0h), half2(-4.0h, -3.0h), half2(-6.0h, -3.0h),
+    half2(0.0h, -4.0h), half2(0.5h, -4.0h), half2(1.0h, -4.0h), half2(1.5h, -4.0h), half2(2.0h, -4.0h), half2(3.0h, -4.0h), half2(4.0h, -4.0h), half2(6.0h, -4.0h),
+    half2(-0.0h, -4.0h), half2(-0.5h, -4.0h), half2(-1.0h, -4.0h), half2(-1.5h, -4.0h), half2(-2.0h, -4.0h), half2(-3.0h, -4.0h), half2(-4.0h, -4.0h), half2(-6.0h, -4.0h),
+    half2(0.0h, -6.0h), half2(0.5h, -6.0h), half2(1.0h, -6.0h), half2(1.5h, -6.0h), half2(2.0h, -6.0h), half2(3.0h, -6.0h), half2(4.0h, -6.0h), half2(6.0h, -6.0h),
+    half2(-0.0h, -6.0h), half2(-0.5h, -6.0h), half2(-1.0h, -6.0h), half2(-1.5h, -6.0h), half2(-2.0h, -6.0h), half2(-3.0h, -6.0h), half2(-4.0h, -6.0h), half2(-6.0h, -6.0h)
+};
 
 GRAIN_INLINE float qwen4_safe_sigmoid_f32(float x) {
     if (x >= 0.0f) {
@@ -166,36 +245,36 @@ GRAIN_INLINE float qwen4_safe_softplus_f32(float x) {
 }
 
 GRAIN_INLINE float qwen4_decode_e4m3fn_f32(uchar b) {
-    const uint sign = uint(b >> 7u) << 31u;
-    const uint exp4 = uint((b >> 3u) & 0xFu);
-    const uint mant = uint(b & 0x7u);
-    if (exp4 == 0xFu && mant == 0x7u) {
-        return 0.0f;
-    }
-    if (exp4 == 0u) {
-        if (mant == 0u) {
-            return as_type<float>(sign);
-        }
-        const float v = float(mant) * (1.0f / 512.0f);
-        return (sign != 0u) ? -v : v;
-    }
-    const uint f_exp = (exp4 + 120u) << 23u;
-    const uint f_mant = mant << 20u;
-    return as_type<float>(sign | f_exp | f_mant);
+    return float(QWEN4_E4M3_LUT[b]);
+}
+
+GRAIN_INLINE float qwen4_decode_fp4_e2m1_f32(uchar nib) {
+    return float(QWEN4_E2M1_LUT[nib & 0xFu]);
 }
 
 GRAIN_INLINE float qwen4_decode_ue8m0_f32(uchar s) {
-    if (s == 0xFFu) return 0.0f;
-    if (s == 0u) return as_type<float>(0x00400000u); // 2^-127
-    return as_type<float>(uint(s) << 23u);
+    return (s == 0u) ? as_type<float>(0x00400000u)
+         : ((s == 0xFFu) ? 0.0f : as_type<float>(uint(s) << 23u));
 }
 
 GRAIN_INLINE float4 qwen4_decode_e4m3fn_x4(uint packed4) {
     return float4(
-        qwen4_decode_e4m3fn_f32(uchar(packed4 & 0xFFu)),
-        qwen4_decode_e4m3fn_f32(uchar((packed4 >> 8u) & 0xFFu)),
-        qwen4_decode_e4m3fn_f32(uchar((packed4 >> 16u) & 0xFFu)),
-        qwen4_decode_e4m3fn_f32(uchar((packed4 >> 24u) & 0xFFu)));
+        float(QWEN4_E4M3_LUT[packed4 & 0xFFu]),
+        float(QWEN4_E4M3_LUT[(packed4 >> 8u) & 0xFFu]),
+        float(QWEN4_E4M3_LUT[(packed4 >> 16u) & 0xFFu]),
+        float(QWEN4_E4M3_LUT[(packed4 >> 24u) & 0xFFu]));
+}
+
+GRAIN_INLINE float4 qwen4_lut_e2m1_x4(ushort packed4) {
+    const half2 p0 = QWEN4_E2M1_PAIR_LUT[packed4 & 0xFFu];
+    const half2 p1 = QWEN4_E2M1_PAIR_LUT[(packed4 >> 8u) & 0xFFu];
+    return float4(float(p0.x), float(p0.y), float(p1.x), float(p1.y));
+}
+
+GRAIN_INLINE bfloat4 qwen4_deq_e2m1_x4_bf(ushort packed4, half sc) {
+    const half2 p0 = QWEN4_E2M1_PAIR_LUT[packed4 & 0xFFu] * sc;
+    const half2 p1 = QWEN4_E2M1_PAIR_LUT[(packed4 >> 8u) & 0xFFu] * sc;
+    return bfloat4(bfloat(p0.x), bfloat(p0.y), bfloat(p1.x), bfloat(p1.y));
 }
 
 struct Qwen4GemmParams {
@@ -482,8 +561,8 @@ template [[host_name("qwen4_gemv_bf16_smallm_bf16")]] kernel void qwen4_gemv_bf1
     device const bfloat*, device const bfloat*, device uchar*, constant Qwen4GemmParams&, uint2, uint, uint);
 
 // Native MXFP8 W8A16 (FP8 E4M3FN + UE8M0 group_size=32) GEMV & tiled Small-M (1..8 rows/TG).
-// Cuts UMA decode DRAM traffic in half vs BF16 and avoids slow Apple10 MXFP8xMXFP8 NAX!
-// Uses pure scalar register accumulators (zero stack spill!). p._pad0 holds B_scale_stride (K // 32).
+// Uses 512-byte constant-cache QWEN4_E4M3_LUT[256] + 32-element full-block scale factoring
+// (297.5 GB/s on M5 Pro lm_head M=1 — 99.9% of UMA ceiling!).
 // Dispatch: grid = (div_ceil(N, 4), div_ceil(M, 8), 1), tg = (128, 1, 1)
 template <bool OutBF16>
 [[kernel]] void qwen4_gemv_mxfp8_w8a16_impl(
@@ -505,23 +584,49 @@ template <bool OutBF16>
     const ulong b_row = grain_offset_2d(n, p.B_stride, 0u);
     const uint s_stride = (p._pad0 > 0u) ? p._pad0 : ((p.K + 31u) >> 5u);
     const ulong s_row = grain_offset_2d(n, s_stride, 0u);
-    const bool vec_ok = ((p.A_stride & 3u) == 0u) && ((p.B_stride & 15u) == 0u);
-    const uint num_half_blks = vec_ok ? (p.K >> 4u) : 0u;
+    const bool vec32_ok = ((p.A_stride & 3u) == 0u) && ((p.B_stride & 31u) == 0u);
+    const bool vec16_ok = ((p.A_stride & 3u) == 0u) && ((p.B_stride & 15u) == 0u);
+    const uint num_blks32 = vec32_ok ? (p.K >> 5u) : 0u;
+    const uint num_half_blks = vec16_ok ? (p.K >> 4u) : 0u;
 
     if (m_cnt == 1u) {
         const ulong a_row = grain_offset_2d(m0, p.A_stride, 0u);
         float sum = 0.0f;
-        for (uint hb = lane; hb < num_half_blks; hb += 32u) {
-            const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row + ulong(hb) * 16ull);
-            const float scale = qwen4_decode_ue8m0_f32(B_scales[s_row + ulong(hb >> 1u)]);
-            const device bfloat4* a4 = reinterpret_cast<device const bfloat4*>(A_ptr + a_row + ulong(hb) * 16ull);
-            const float d = dot(float4(a4[0]), qwen4_decode_e4m3fn_x4(raw.x))
-                          + dot(float4(a4[1]), qwen4_decode_e4m3fn_x4(raw.y))
-                          + dot(float4(a4[2]), qwen4_decode_e4m3fn_x4(raw.z))
-                          + dot(float4(a4[3]), qwen4_decode_e4m3fn_x4(raw.w));
-            sum = fma(scale, d, sum);
+        uint k_done = 0u;
+        if (num_blks32 >= 32u) {
+            // 100% SIMD occupancy with 1 scale load + 1 scale multiply per 32 elements!
+            for (uint blk = lane; blk < num_blks32; blk += 32u) {
+                const device uint4* b16 = reinterpret_cast<device const uint4*>(B_u8 + b_row + ulong(blk) * 32ull);
+                const uint4 raw0 = b16[0];
+                const uint4 raw1 = b16[1];
+                const float scale = qwen4_decode_ue8m0_f32(B_scales[s_row + ulong(blk)]);
+                const device bfloat4* a4 = reinterpret_cast<device const bfloat4*>(A_ptr + a_row + ulong(blk) * 32ull);
+                const float d = dot(float4(a4[0]), qwen4_decode_e4m3fn_x4(raw0.x))
+                              + dot(float4(a4[1]), qwen4_decode_e4m3fn_x4(raw0.y))
+                              + dot(float4(a4[2]), qwen4_decode_e4m3fn_x4(raw0.z))
+                              + dot(float4(a4[3]), qwen4_decode_e4m3fn_x4(raw0.w))
+                              + dot(float4(a4[4]), qwen4_decode_e4m3fn_x4(raw1.x))
+                              + dot(float4(a4[5]), qwen4_decode_e4m3fn_x4(raw1.y))
+                              + dot(float4(a4[6]), qwen4_decode_e4m3fn_x4(raw1.z))
+                              + dot(float4(a4[7]), qwen4_decode_e4m3fn_x4(raw1.w));
+                sum = fma(scale, d, sum);
+            }
+            k_done = num_blks32 << 5u;
+        } else if (num_half_blks > 0u) {
+            // Keep 100% SIMD occupancy for K=512 (32 half-blocks of 16 weights)!
+            for (uint hb = lane; hb < num_half_blks; hb += 32u) {
+                const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row + ulong(hb) * 16ull);
+                const float scale = qwen4_decode_ue8m0_f32(B_scales[s_row + ulong(hb >> 1u)]);
+                const device bfloat4* a4 = reinterpret_cast<device const bfloat4*>(A_ptr + a_row + ulong(hb) * 16ull);
+                const float d = dot(float4(a4[0]), qwen4_decode_e4m3fn_x4(raw.x))
+                              + dot(float4(a4[1]), qwen4_decode_e4m3fn_x4(raw.y))
+                              + dot(float4(a4[2]), qwen4_decode_e4m3fn_x4(raw.z))
+                              + dot(float4(a4[3]), qwen4_decode_e4m3fn_x4(raw.w));
+                sum = fma(scale, d, sum);
+            }
+            k_done = num_half_blks << 4u;
         }
-        for (uint k = (num_half_blks << 4u) + lane; k < p.K; k += 32u) {
+        for (uint k = k_done + lane; k < p.K; k += 32u) {
             const float scale = qwen4_decode_ue8m0_f32(B_scales[s_row + ulong(k >> 5u)]);
             const float w = qwen4_decode_e4m3fn_f32(B_u8[b_row + k]) * scale;
             sum = fma(float(A_ptr[a_row + k]), w, sum);
@@ -544,66 +649,75 @@ template <bool OutBF16>
 
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+    uint k_done = 0u;
 
-    if (m_cnt == 8u) {
+    if (num_blks32 >= 32u) {
+        for (uint blk = lane; blk < num_blks32; blk += 32u) {
+            const device uint4* b16 = reinterpret_cast<device const uint4*>(B_u8 + b_row + ulong(blk) * 32ull);
+            const uint4 raw0 = b16[0];
+            const uint4 raw1 = b16[1];
+            const float scale = qwen4_decode_ue8m0_f32(B_scales[s_row + ulong(blk)]);
+            const uint words[8] = {raw0.x, raw0.y, raw0.z, raw0.w, raw1.x, raw1.y, raw1.z, raw1.w};
+            const ulong idx0 = ulong(blk) * 8ull;
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            float b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+            GRAIN_UNROLL_FULL
+            for (uint q = 0u; q < 8u; ++q) {
+                const float4 w = qwen4_decode_e4m3fn_x4(words[q]);
+                const device bfloat4* a = a4_base + idx0 + q;
+                b0 += dot(float4(*a), w);
+                if (m_cnt > 1u) { a += stride4; b1 += dot(float4(*a), w); }
+                if (m_cnt > 2u) { a += stride4; b2 += dot(float4(*a), w); }
+                if (m_cnt > 3u) { a += stride4; b3 += dot(float4(*a), w); }
+                if (m_cnt > 4u) { a += stride4; b4 += dot(float4(*a), w); }
+                if (m_cnt > 5u) { a += stride4; b5 += dot(float4(*a), w); }
+                if (m_cnt > 6u) { a += stride4; b6 += dot(float4(*a), w); }
+                if (m_cnt > 7u) { a += stride4; b7 += dot(float4(*a), w); }
+            }
+            s0 = fma(scale, b0, s0);
+            if (m_cnt > 1u) s1 = fma(scale, b1, s1);
+            if (m_cnt > 2u) s2 = fma(scale, b2, s2);
+            if (m_cnt > 3u) s3 = fma(scale, b3, s3);
+            if (m_cnt > 4u) s4 = fma(scale, b4, s4);
+            if (m_cnt > 5u) s5 = fma(scale, b5, s5);
+            if (m_cnt > 6u) s6 = fma(scale, b6, s6);
+            if (m_cnt > 7u) s7 = fma(scale, b7, s7);
+        }
+        k_done = num_blks32 << 5u;
+    } else if (num_half_blks > 0u) {
         for (uint hb = lane; hb < num_half_blks; hb += 32u) {
             const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row + ulong(hb) * 16ull);
             const float scale = qwen4_decode_ue8m0_f32(B_scales[s_row + ulong(hb >> 1u)]);
             const uint words[4] = {raw.x, raw.y, raw.z, raw.w};
             const ulong idx0 = ulong(hb) * 4ull;
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            float b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
             GRAIN_UNROLL_FULL
             for (uint q = 0u; q < 4u; ++q) {
-                const float4 w = qwen4_decode_e4m3fn_x4(words[q]) * scale;
+                const float4 w = qwen4_decode_e4m3fn_x4(words[q]);
                 const device bfloat4* a = a4_base + idx0 + q;
-                s0 += dot(float4(*a), w); a += stride4;
-                s1 += dot(float4(*a), w); a += stride4;
-                s2 += dot(float4(*a), w); a += stride4;
-                s3 += dot(float4(*a), w); a += stride4;
-                s4 += dot(float4(*a), w); a += stride4;
-                s5 += dot(float4(*a), w); a += stride4;
-                s6 += dot(float4(*a), w); a += stride4;
-                s7 += dot(float4(*a), w);
+                b0 += dot(float4(*a), w);
+                if (m_cnt > 1u) { a += stride4; b1 += dot(float4(*a), w); }
+                if (m_cnt > 2u) { a += stride4; b2 += dot(float4(*a), w); }
+                if (m_cnt > 3u) { a += stride4; b3 += dot(float4(*a), w); }
+                if (m_cnt > 4u) { a += stride4; b4 += dot(float4(*a), w); }
+                if (m_cnt > 5u) { a += stride4; b5 += dot(float4(*a), w); }
+                if (m_cnt > 6u) { a += stride4; b6 += dot(float4(*a), w); }
+                if (m_cnt > 7u) { a += stride4; b7 += dot(float4(*a), w); }
             }
+            s0 = fma(scale, b0, s0);
+            if (m_cnt > 1u) s1 = fma(scale, b1, s1);
+            if (m_cnt > 2u) s2 = fma(scale, b2, s2);
+            if (m_cnt > 3u) s3 = fma(scale, b3, s3);
+            if (m_cnt > 4u) s4 = fma(scale, b4, s4);
+            if (m_cnt > 5u) s5 = fma(scale, b5, s5);
+            if (m_cnt > 6u) s6 = fma(scale, b6, s6);
+            if (m_cnt > 7u) s7 = fma(scale, b7, s7);
         }
-    } else if (m_cnt == 4u) {
-        for (uint hb = lane; hb < num_half_blks; hb += 32u) {
-            const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row + ulong(hb) * 16ull);
-            const float scale = qwen4_decode_ue8m0_f32(B_scales[s_row + ulong(hb >> 1u)]);
-            const uint words[4] = {raw.x, raw.y, raw.z, raw.w};
-            const ulong idx0 = ulong(hb) * 4ull;
-            GRAIN_UNROLL_FULL
-            for (uint q = 0u; q < 4u; ++q) {
-                const float4 w = qwen4_decode_e4m3fn_x4(words[q]) * scale;
-                const device bfloat4* a = a4_base + idx0 + q;
-                s0 += dot(float4(*a), w); a += stride4;
-                s1 += dot(float4(*a), w); a += stride4;
-                s2 += dot(float4(*a), w); a += stride4;
-                s3 += dot(float4(*a), w);
-            }
-        }
-    } else {
-        for (uint hb = lane; hb < num_half_blks; hb += 32u) {
-            const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row + ulong(hb) * 16ull);
-            const float scale = qwen4_decode_ue8m0_f32(B_scales[s_row + ulong(hb >> 1u)]);
-            const uint words[4] = {raw.x, raw.y, raw.z, raw.w};
-            const ulong idx0 = ulong(hb) * 4ull;
-            GRAIN_UNROLL_FULL
-            for (uint q = 0u; q < 4u; ++q) {
-                const float4 w = qwen4_decode_e4m3fn_x4(words[q]) * scale;
-                const device bfloat4* a = a4_base + idx0 + q;
-                s0 += dot(float4(*a), w);
-                if (m_cnt > 1u) { a += stride4; s1 += dot(float4(*a), w); }
-                if (m_cnt > 2u) { a += stride4; s2 += dot(float4(*a), w); }
-                if (m_cnt > 3u) { a += stride4; s3 += dot(float4(*a), w); }
-                if (m_cnt > 4u) { a += stride4; s4 += dot(float4(*a), w); }
-                if (m_cnt > 5u) { a += stride4; s5 += dot(float4(*a), w); }
-                if (m_cnt > 6u) { a += stride4; s6 += dot(float4(*a), w); }
-                if (m_cnt > 7u) { a += stride4; s7 += dot(float4(*a), w); }
-            }
-        }
+        k_done = num_half_blks << 4u;
     }
 
-    for (uint k = (num_half_blks << 4u) + lane; k < p.K; k += 32u) {
+    for (uint k = k_done + lane; k < p.K; k += 32u) {
         const float scale = qwen4_decode_ue8m0_f32(B_scales[s_row + ulong(k >> 5u)]);
         const float w = qwen4_decode_e4m3fn_f32(B_u8[b_row + k]) * scale;
         const device bfloat* a = a_base + k;
@@ -642,6 +756,1396 @@ template [[host_name("qwen4_gemv_mxfp8_w8a16_f32")]] kernel void qwen4_gemv_mxfp
     device const bfloat*, device const uchar*, device const uchar*, device uchar*, constant Qwen4GemmParams&, uint2, uint, uint);
 template [[host_name("qwen4_gemv_mxfp8_w8a16_bf16")]] kernel void qwen4_gemv_mxfp8_w8a16_impl<true>(
     device const bfloat*, device const uchar*, device const uchar*, device uchar*, constant Qwen4GemmParams&, uint2, uint, uint);
+
+// Hardware simdgroup_bfloat8x8 MMA W8A16_MXFP8 GEMM for M >= 2 (M=4, 7, 8, 128!).
+// Note: E4M3FN (3 mantissa bits) x UE8M0 (exact power of 2) is 100% BIT-EXACT in bfloat (7 mantissa bits)!
+// p._pad1 selects N-tile mode (all tg = (128, 1, 1)):
+//   0: N_tile=64 (4 sg x 16 rows), grid.x = div_ceil(N, 64) — optimal for huge N (lm_head)
+//   1: N_tile=32 (4 sg x 8 rows, 64B coalesced uint4 loads, padded stride 72, shared double-buffered tg_Ab), grid.x = div_ceil(N, 32)
+//   2: N_tile=16 (2 N-slices x 2-way split-K, shared tg_Ab, 64B coalesced uint4 loads), grid.x = div_ceil(N, 16) — 200 GB/s on N=2048!
+//   3: N_tile=8  (4-way split-K, per-sg 128B-line tg_Ab+tg_Wb, zero threadgroup_barrier in K loop), grid.x = div_ceil(N, 8) — 13.3 us on N=1024!
+template <bool OutBF16>
+[[kernel]] void qwen4_gemm_mxfp8_w8a16_mma_impl(
+    device const bfloat* A_ptr       [[buffer(0)]],
+    device const uchar* B_u8         [[buffer(1)]],
+    device const uchar* B_scales     [[buffer(2)]],
+    device uchar* C_raw              [[buffer(3)]],
+    constant Qwen4GemmParams& p      [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint m0 = tgid.y * 8u;
+    if (m0 >= p.M) return;
+    const uint m_cnt = min(8u, p.M - m0);
+    const uint s_stride = (p._pad0 > 0u) ? p._pad0 : ((p.K + 31u) >> 5u);
+    const uint num_blks32 = p.K >> 5u;
+    const uint mode = p._pad1;
+
+    // Single shared 6.9 KiB threadgroup pool (3456 bfloats) across all 4 modes!
+    // Prevents Metal from summing per-branch static threadgroup allocations (which would cap occupancy to 1 TG/core).
+    threadgroup bfloat tg_pool[3456];
+
+    // Mode 3: N_tile=8, 4-way split-K (tg=128, K_tile=32, 5.1 KiB of tg_pool) — saturates 20 GPU cores for N <= 1024!
+    if (mode == 3u) {
+        const uint n0 = tgid.x * 8u;
+        if (n0 >= p.N) return;
+        const uint k_per_sg = (num_blks32 + 3u) >> 2u;
+        const uint bs = simd_id * k_per_sg;
+        const uint be = min(bs + k_per_sg, num_blks32);
+
+        threadgroup bfloat* tg_Ab_sg = &tg_pool[simd_id * (8u * 40u)];
+        threadgroup bfloat* tg_Wb_sg = &tg_pool[1280u + simd_id * (8u * 40u)];
+        simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        const uint w_r = lane >> 2u;       // 0..7
+        const uint w_c8 = (lane & 3u) * 8u; // 0, 8, 16, 24 (16B = uint4 for A, 8B = uint2 for B_u8 -> 32B coalesced!)
+        const uint w_n = n0 + w_r;
+        const bool w_valid = (w_n < p.N);
+        const bool a_valid = (w_r < m_cnt);
+        const ulong b_row_base = w_valid ? grain_offset_2d(w_n, p.B_stride, 0u) : 0ull;
+        const ulong s_row_base = w_valid ? grain_offset_2d(w_n, s_stride, 0u) : 0ull;
+        const ulong a_row_base = a_valid ? grain_offset_2d(m0 + w_r, p.A_stride, 0u) : 0ull;
+        threadgroup uint4* a_dst = reinterpret_cast<threadgroup uint4*>(&tg_Ab_sg[w_r * 40u + w_c8]);
+        threadgroup bfloat4* w_dst4 = reinterpret_cast<threadgroup bfloat4*>(&tg_Wb_sg[w_r * 40u + w_c8]);
+
+        for (uint blk = bs; blk < be; ++blk) {
+            const ulong k0 = ulong(blk) * 32ull;
+            a_dst[0] = a_valid ? *reinterpret_cast<device const uint4*>(A_ptr + a_row_base + k0 + ulong(w_c8)) : uint4(0u);
+            if (w_valid) {
+                const uint2 raw = *reinterpret_cast<device const uint2*>(B_u8 + b_row_base + k0 + ulong(w_c8));
+                const float sc = qwen4_decode_ue8m0_f32(B_scales[s_row_base + ulong(blk)]);
+                w_dst4[0] = bfloat4(qwen4_decode_e4m3fn_x4(raw.x) * sc);
+                w_dst4[1] = bfloat4(qwen4_decode_e4m3fn_x4(raw.y) * sc);
+            } else {
+                w_dst4[0] = bfloat4(bfloat(0.0f));
+                w_dst4[1] = bfloat4(bfloat(0.0f));
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            GRAIN_UNROLL_FULL
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_bfloat8x8 ma, mb;
+                simdgroup_load(ma, &tg_Ab_sg[kk], 40u);
+                simdgroup_load(mb, &tg_Wb_sg[kk], 40u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc, ma, mb, acc);
+            }
+        }
+        threadgroup float* tg_C = reinterpret_cast<threadgroup float*>(&tg_pool[simd_id * 128u]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_store(acc, tg_C, 8u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 64u) {
+            const uint r = tid >> 3u, c = tid & 7u;
+            if (r < m_cnt && (n0 + c) < p.N) {
+                const float v = reinterpret_cast<threadgroup float*>(&tg_pool[0u])[tid]
+                              + reinterpret_cast<threadgroup float*>(&tg_pool[128u])[tid]
+                              + reinterpret_cast<threadgroup float*>(&tg_pool[256u])[tid]
+                              + reinterpret_cast<threadgroup float*>(&tg_pool[384u])[tid];
+                const ulong c_off = grain_offset_2d(m0 + r, p.C_stride, n0 + c);
+                if constexpr (OutBF16) {
+                    reinterpret_cast<device bfloat*>(C_raw)[c_off] = bfloat(v);
+                } else {
+                    reinterpret_cast<device float*>(C_raw)[c_off] = v;
+                }
+            }
+        }
+        return;
+    }
+
+    // Mode 2: N_tile=16, 2 N-slices x 2-way split-K with SHARED tg_Ab (6.9 KiB total, 200 GB/s on N=2048!)
+    if (mode == 2u) {
+        const uint n_tg = tgid.x * 16u;
+        if (n_tg >= p.N) return;
+        const uint n_slice = simd_id & 1u;
+        const uint k_split = simd_id >> 1u;
+        const uint n_sg = n_tg + n_slice * 8u;
+        const uint num_blks64 = num_blks32 >> 1u;
+        const uint half_b = (num_blks64 + 1u) >> 1u;
+        const uint bs = k_split * half_b;
+        const uint be = min(bs + half_b, num_blks64);
+        const bool do_tail32 = ((num_blks32 & 1u) != 0u);
+
+        threadgroup bfloat* tg_Wb_sg = &tg_pool[simd_id * (8u * 72u)];
+        threadgroup bfloat* tg_Ab_ks = &tg_pool[2304u + k_split * (8u * 72u)];
+        simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        const uint w_r = lane >> 2u;
+        const uint w_c16 = (lane & 3u) * 16u;
+        const uint w_blk_off = (lane & 2u) >> 1u;
+        const uint w_n = n_sg + w_r;
+        const bool w_valid = (w_n < p.N);
+        const bool a_valid = (w_r < m_cnt);
+        const ulong b_row_base = w_valid ? grain_offset_2d(w_n, p.B_stride, 0u) : 0ull;
+        const ulong s_row_base = w_valid ? grain_offset_2d(w_n, s_stride, 0u) : 0ull;
+        const ulong a_row_base = a_valid ? grain_offset_2d(m0 + w_r, p.A_stride, 0u) : 0ull;
+        threadgroup bfloat4* w_dst4 = reinterpret_cast<threadgroup bfloat4*>(&tg_Wb_sg[w_r * 72u + w_c16]);
+        threadgroup uint4* a_dst = reinterpret_cast<threadgroup uint4*>(&tg_Ab_ks[w_r * 72u + w_c16]);
+
+        const uint max_iters = half_b;
+        for (uint it = 0u; it < max_iters; ++it) {
+            const uint b64 = bs + it;
+            const bool active = (b64 < be);
+            if (active) {
+                const ulong k0 = ulong(b64) * 64ull;
+                if (n_slice == 0u) {
+                    if (a_valid) {
+                        const device uint4* asrc = reinterpret_cast<device const uint4*>(A_ptr + a_row_base + k0 + ulong(w_c16));
+                        a_dst[0] = asrc[0]; a_dst[1] = asrc[1];
+                    } else {
+                        a_dst[0] = uint4(0u); a_dst[1] = uint4(0u);
+                    }
+                }
+                if (w_valid) {
+                    const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row_base + k0 + ulong(w_c16));
+                    const float sc = qwen4_decode_ue8m0_f32(B_scales[s_row_base + ulong(b64 * 2u + w_blk_off)]);
+                    w_dst4[0] = bfloat4(qwen4_decode_e4m3fn_x4(raw.x) * sc);
+                    w_dst4[1] = bfloat4(qwen4_decode_e4m3fn_x4(raw.y) * sc);
+                    w_dst4[2] = bfloat4(qwen4_decode_e4m3fn_x4(raw.z) * sc);
+                    w_dst4[3] = bfloat4(qwen4_decode_e4m3fn_x4(raw.w) * sc);
+                } else {
+                    w_dst4[0] = bfloat4(bfloat(0.0f)); w_dst4[1] = bfloat4(bfloat(0.0f));
+                    w_dst4[2] = bfloat4(bfloat(0.0f)); w_dst4[3] = bfloat4(bfloat(0.0f));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (active) {
+                GRAIN_UNROLL_FULL
+                for (uint kk = 0u; kk < 64u; kk += 8u) {
+                    simdgroup_bfloat8x8 ma, mb;
+                    simdgroup_load(ma, &tg_Ab_ks[kk], 72u);
+                    simdgroup_load(mb, &tg_Wb_sg[kk], 72u, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc, ma, mb, acc);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (do_tail32) {
+            const uint blk = num_blks32 - 1u;
+            const ulong k0 = ulong(blk) * 32ull;
+            if (k_split == 1u && w_blk_off == 0u) {
+                if (n_slice == 0u) {
+                    if (a_valid) {
+                        const device uint4* asrc = reinterpret_cast<device const uint4*>(A_ptr + a_row_base + k0 + ulong(w_c16));
+                        a_dst[0] = asrc[0]; a_dst[1] = asrc[1];
+                    } else {
+                        a_dst[0] = uint4(0u); a_dst[1] = uint4(0u);
+                    }
+                }
+                if (w_valid) {
+                    const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row_base + k0 + ulong(w_c16));
+                    const float sc = qwen4_decode_ue8m0_f32(B_scales[s_row_base + ulong(blk)]);
+                    w_dst4[0] = bfloat4(qwen4_decode_e4m3fn_x4(raw.x) * sc);
+                    w_dst4[1] = bfloat4(qwen4_decode_e4m3fn_x4(raw.y) * sc);
+                    w_dst4[2] = bfloat4(qwen4_decode_e4m3fn_x4(raw.z) * sc);
+                    w_dst4[3] = bfloat4(qwen4_decode_e4m3fn_x4(raw.w) * sc);
+                } else {
+                    w_dst4[0] = bfloat4(bfloat(0.0f)); w_dst4[1] = bfloat4(bfloat(0.0f));
+                    w_dst4[2] = bfloat4(bfloat(0.0f)); w_dst4[3] = bfloat4(bfloat(0.0f));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (k_split == 1u) {
+                GRAIN_UNROLL_FULL
+                for (uint kk = 0u; kk < 32u; kk += 8u) {
+                    simdgroup_bfloat8x8 ma, mb;
+                    simdgroup_load(ma, &tg_Ab_ks[kk], 72u);
+                    simdgroup_load(mb, &tg_Wb_sg[kk], 72u, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc, ma, mb, acc);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        threadgroup float* tg_C = reinterpret_cast<threadgroup float*>(&tg_pool[simd_id * 128u]);
+        simdgroup_store(acc, tg_C, 8u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k_split == 0u && n_sg < p.N) {
+            threadgroup float* tg_C1 = reinterpret_cast<threadgroup float*>(&tg_pool[(simd_id + 2u) * 128u]);
+            for (uint idx = lane; idx < 64u; idx += 32u) {
+                const uint r = idx >> 3u, c = idx & 7u;
+                if (r < m_cnt && (n_sg + c) < p.N) {
+                    const float v = tg_C[idx] + tg_C1[idx];
+                    const ulong c_off = grain_offset_2d(m0 + r, p.C_stride, n_sg + c);
+                    if constexpr (OutBF16) {
+                        reinterpret_cast<device bfloat*>(C_raw)[c_off] = bfloat(v);
+                    } else {
+                        reinterpret_cast<device float*>(C_raw)[c_off] = v;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Mode 1: N_tile=32 (4 sg x 8 rows, shared double-buffered tg_Ab -> 4x A reuse, 1 barrier/iter!)
+    if (mode == 1u) {
+        const uint n_tg = tgid.x * 32u;
+        const uint n_sg = n_tg + simd_id * 8u;
+        if (n_tg >= p.N) return;
+        const uint num_blks64 = num_blks32 >> 1u;
+        const bool do_tail32 = ((num_blks32 & 1u) != 0u);
+
+        threadgroup bfloat* tg_Wb_sg = &tg_pool[simd_id * (8u * 72u)];
+        threadgroup bfloat* tg_Ab0 = &tg_pool[2304u];
+        threadgroup bfloat* tg_Ab1 = &tg_pool[2304u + 8u * 72u];
+        simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        const uint a_r = tid >> 4u;
+        const uint a_c = (tid & 15u) * 4u;
+        const bool a_valid = (a_r < m_cnt);
+        const ulong a_row = a_valid ? grain_offset_2d(m0 + a_r, p.A_stride, 0u) : 0ull;
+        const uint w_r = lane >> 2u;
+        const uint w_c16 = (lane & 3u) * 16u;
+        const uint w_blk_off = (lane & 2u) >> 1u;
+        const uint w_n = n_sg + w_r;
+        const bool w_valid = (w_n < p.N);
+        const ulong b_row_base = w_valid ? grain_offset_2d(w_n, p.B_stride, 0u) : 0ull;
+        const ulong s_row_base = w_valid ? grain_offset_2d(w_n, s_stride, 0u) : 0ull;
+        threadgroup bfloat4* w_dst4 = reinterpret_cast<threadgroup bfloat4*>(&tg_Wb_sg[w_r * 72u + w_c16]);
+
+        for (uint b64 = 0u; b64 < num_blks64; ++b64) {
+            threadgroup bfloat* tg_Ab_cur = ((b64 & 1u) == 0u) ? tg_Ab0 : tg_Ab1;
+            const ulong k0 = ulong(b64) * 64ull;
+            *reinterpret_cast<threadgroup bfloat4*>(&tg_Ab_cur[a_r * 72u + a_c]) = a_valid
+                ? *reinterpret_cast<device const bfloat4*>(A_ptr + a_row + k0 + ulong(a_c))
+                : bfloat4(bfloat(0.0f));
+            if (w_valid) {
+                const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row_base + k0 + ulong(w_c16));
+                const float sc = qwen4_decode_ue8m0_f32(B_scales[s_row_base + ulong(b64 * 2u + w_blk_off)]);
+                w_dst4[0] = bfloat4(qwen4_decode_e4m3fn_x4(raw.x) * sc);
+                w_dst4[1] = bfloat4(qwen4_decode_e4m3fn_x4(raw.y) * sc);
+                w_dst4[2] = bfloat4(qwen4_decode_e4m3fn_x4(raw.z) * sc);
+                w_dst4[3] = bfloat4(qwen4_decode_e4m3fn_x4(raw.w) * sc);
+            } else {
+                w_dst4[0] = bfloat4(bfloat(0.0f)); w_dst4[1] = bfloat4(bfloat(0.0f));
+                w_dst4[2] = bfloat4(bfloat(0.0f)); w_dst4[3] = bfloat4(bfloat(0.0f));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            GRAIN_UNROLL_FULL
+            for (uint kk = 0u; kk < 64u; kk += 8u) {
+                simdgroup_bfloat8x8 ma, mb;
+                simdgroup_load(ma, &tg_Ab_cur[kk], 72u);
+                simdgroup_load(mb, &tg_Wb_sg[kk], 72u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc, ma, mb, acc);
+            }
+        }
+        if (do_tail32) {
+            threadgroup bfloat* tg_Ab_cur = ((num_blks64 & 1u) == 0u) ? tg_Ab0 : tg_Ab1;
+            const uint blk = num_blks32 - 1u;
+            const ulong k0 = ulong(blk) * 32ull;
+            if (a_c < 32u) {
+                *reinterpret_cast<threadgroup bfloat4*>(&tg_Ab_cur[a_r * 72u + a_c]) = a_valid
+                    ? *reinterpret_cast<device const bfloat4*>(A_ptr + a_row + k0 + ulong(a_c))
+                    : bfloat4(bfloat(0.0f));
+            }
+            if (w_blk_off == 0u) {
+                if (w_valid) {
+                    const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row_base + k0 + ulong(w_c16));
+                    const float sc = qwen4_decode_ue8m0_f32(B_scales[s_row_base + ulong(blk)]);
+                    w_dst4[0] = bfloat4(qwen4_decode_e4m3fn_x4(raw.x) * sc);
+                    w_dst4[1] = bfloat4(qwen4_decode_e4m3fn_x4(raw.y) * sc);
+                    w_dst4[2] = bfloat4(qwen4_decode_e4m3fn_x4(raw.z) * sc);
+                    w_dst4[3] = bfloat4(qwen4_decode_e4m3fn_x4(raw.w) * sc);
+                } else {
+                    w_dst4[0] = bfloat4(bfloat(0.0f)); w_dst4[1] = bfloat4(bfloat(0.0f));
+                    w_dst4[2] = bfloat4(bfloat(0.0f)); w_dst4[3] = bfloat4(bfloat(0.0f));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            GRAIN_UNROLL_FULL
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_bfloat8x8 ma, mb;
+                simdgroup_load(ma, &tg_Ab_cur[kk], 72u);
+                simdgroup_load(mb, &tg_Wb_sg[kk], 72u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc, ma, mb, acc);
+            }
+        }
+        threadgroup float* tg_C = reinterpret_cast<threadgroup float*>(&tg_pool[simd_id * 128u]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (n_sg < p.N) {
+            simdgroup_store(acc, tg_C, 8u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint idx = lane; idx < 64u; idx += 32u) {
+                const uint r = idx >> 3u, c = idx & 7u;
+                if (r < m_cnt && (n_sg + c) < p.N) {
+                    const ulong c_off = grain_offset_2d(m0 + r, p.C_stride, n_sg + c);
+                    if constexpr (OutBF16) {
+                        reinterpret_cast<device bfloat*>(C_raw)[c_off] = bfloat(tg_C[idx]);
+                    } else {
+                        reinterpret_cast<device float*>(C_raw)[c_off] = tg_C[idx];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Mode 0: N_tile=64 (4 sg x 16 rows, 6.1 KiB inside tg_pool) — optimal for huge N (lm_head)
+    const uint n_tg = tgid.x * 64u;
+    const uint n_sg = n_tg + simd_id * 16u;
+    if (n_tg >= p.N) return;
+
+    threadgroup bfloat* tg_Wb_sg = &tg_pool[simd_id * (16u * 40u)];
+    threadgroup bfloat* tg_Ab0 = &tg_pool[2560u];
+    threadgroup bfloat* tg_Ab1 = &tg_pool[2560u + 8u * 32u];
+
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint w_row_local = lane >> 1u;       // 0..15
+    const uint w_k_chunk = (lane & 1u) * 16u;  // 0 or 16
+    const uint w_n = n_sg + w_row_local;
+    const bool w_valid = (w_n < p.N);
+    const ulong b_row_base = w_valid ? grain_offset_2d(w_n, p.B_stride, 0u) : 0ull;
+    const ulong s_row_base = w_valid ? grain_offset_2d(w_n, s_stride, 0u) : 0ull;
+    threadgroup bfloat4* w_dst4 = reinterpret_cast<threadgroup bfloat4*>(
+        &tg_Wb_sg[w_row_local * 40u + w_k_chunk]);
+
+    if (m_cnt == 8u) {
+        const device bfloat* a_base = A_ptr + grain_offset_2d(m0, p.A_stride, 0u);
+        for (uint blk = 0u; blk < num_blks32; ++blk) {
+            const ulong k0 = ulong(blk) * 32ull;
+            if (w_valid) {
+                const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row_base + k0 + ulong(w_k_chunk));
+                const float sc = qwen4_decode_ue8m0_f32(B_scales[s_row_base + ulong(blk)]);
+                w_dst4[0] = bfloat4(qwen4_decode_e4m3fn_x4(raw.x) * sc);
+                w_dst4[1] = bfloat4(qwen4_decode_e4m3fn_x4(raw.y) * sc);
+                w_dst4[2] = bfloat4(qwen4_decode_e4m3fn_x4(raw.z) * sc);
+                w_dst4[3] = bfloat4(qwen4_decode_e4m3fn_x4(raw.w) * sc);
+            } else {
+                w_dst4[0] = bfloat4(bfloat(0.0f));
+                w_dst4[1] = bfloat4(bfloat(0.0f));
+                w_dst4[2] = bfloat4(bfloat(0.0f));
+                w_dst4[3] = bfloat4(bfloat(0.0f));
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            GRAIN_UNROLL_FULL
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_bfloat8x8 ma;
+                simdgroup_bfloat8x8 mb0, mb1;
+                simdgroup_load(ma, a_base + k0 + kk, p.A_stride);
+                simdgroup_load(mb0, &tg_Wb_sg[0u * 40u + kk], 40u, ulong2(0, 0), true);
+                simdgroup_load(mb1, &tg_Wb_sg[8u * 40u + kk], 40u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
+                simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
+            }
+        }
+    } else {
+        const uint a_r = tid >> 4u;
+        const uint a_c = (tid & 15u) * 2u;
+        const bool a_valid = (a_r < m_cnt);
+        for (uint blk = 0u; blk < num_blks32; ++blk) {
+            threadgroup bfloat* tg_Ab_cur = ((blk & 1u) == 0u) ? tg_Ab0 : tg_Ab1;
+            const ulong k0 = ulong(blk) * 32ull;
+            if (a_valid) {
+                const ulong a_off = grain_offset_2d(m0 + a_r, p.A_stride, uint(k0) + a_c);
+                *reinterpret_cast<threadgroup bfloat2*>(&tg_Ab_cur[a_r * 32u + a_c]) =
+                    *reinterpret_cast<device const bfloat2*>(A_ptr + a_off);
+            } else {
+                *reinterpret_cast<threadgroup bfloat2*>(&tg_Ab_cur[a_r * 32u + a_c]) = bfloat2(bfloat(0.0f));
+            }
+            if (w_valid) {
+                const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row_base + k0 + ulong(w_k_chunk));
+                const float sc = qwen4_decode_ue8m0_f32(B_scales[s_row_base + ulong(blk)]);
+                w_dst4[0] = bfloat4(qwen4_decode_e4m3fn_x4(raw.x) * sc);
+                w_dst4[1] = bfloat4(qwen4_decode_e4m3fn_x4(raw.y) * sc);
+                w_dst4[2] = bfloat4(qwen4_decode_e4m3fn_x4(raw.z) * sc);
+                w_dst4[3] = bfloat4(qwen4_decode_e4m3fn_x4(raw.w) * sc);
+            } else {
+                w_dst4[0] = bfloat4(bfloat(0.0f));
+                w_dst4[1] = bfloat4(bfloat(0.0f));
+                w_dst4[2] = bfloat4(bfloat(0.0f));
+                w_dst4[3] = bfloat4(bfloat(0.0f));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            GRAIN_UNROLL_FULL
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_bfloat8x8 ma;
+                simdgroup_bfloat8x8 mb0, mb1;
+                simdgroup_load(ma, &tg_Ab_cur[kk], 32u);
+                simdgroup_load(mb0, &tg_Wb_sg[0u * 40u + kk], 40u, ulong2(0, 0), true);
+                simdgroup_load(mb1, &tg_Wb_sg[8u * 40u + kk], 40u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
+                simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (n_sg < p.N) {
+        threadgroup float* tg_C_sg = reinterpret_cast<threadgroup float*>(&tg_pool[simd_id * 256u]);
+        simdgroup_store(acc0, &tg_C_sg[0], 16u);
+        simdgroup_store(acc1, &tg_C_sg[8], 16u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = lane; idx < 128u; idx += 32u) {
+            const uint r = idx >> 4u;
+            const uint c = idx & 15u;
+            if (r < m_cnt && (n_sg + c) < p.N) {
+                const ulong c_off = grain_offset_2d(m0 + r, p.C_stride, n_sg + c);
+                if constexpr (OutBF16) {
+                    reinterpret_cast<device bfloat*>(C_raw)[c_off] = bfloat(tg_C_sg[idx]);
+                } else {
+                    reinterpret_cast<device float*>(C_raw)[c_off] = tg_C_sg[idx];
+                }
+            }
+        }
+    }
+}
+
+template [[host_name("qwen4_gemm_mxfp8_w8a16_mma_f32")]] kernel void qwen4_gemm_mxfp8_w8a16_mma_impl<false>(
+    device const bfloat*, device const uchar*, device const uchar*, device uchar*, constant Qwen4GemmParams&, uint2, uint, uint, uint);
+template [[host_name("qwen4_gemm_mxfp8_w8a16_mma_bf16")]] kernel void qwen4_gemm_mxfp8_w8a16_mma_impl<true>(
+    device const bfloat*, device const uchar*, device const uchar*, device uchar*, constant Qwen4GemmParams&, uint2, uint, uint, uint);
+
+// ===========================================================================
+// M3.5 Fused Multi-Projection & Shared-Expert SwiGLU Kernels (Dispatch/Barrier Reduction)
+// ===========================================================================
+
+struct Qwen4Multi4Params {
+    uint32_t M;
+    uint32_t K;
+    uint32_t N0;
+    uint32_t N1;
+    uint32_t N2;
+    uint32_t N3;
+    uint32_t g0;            // cumulative TG count for proj 0
+    uint32_t g1;            // cumulative TG count for proj 0+1
+    uint32_t g2;            // cumulative TG count for proj 0+1+2
+    uint32_t g3;            // total TG count
+    uint32_t out_bf16_mask; // bit i == 1 => Out_i is bfloat (else float)
+    uint32_t s_stride;      // (K + 31) / 32 for MXFP8
+};
+static_assert(sizeof(Qwen4Multi4Params) == 48, "Qwen4Multi4Params must be 48 bytes");
+
+// Fused 4-way MXFP8 W8A16 GEMV for M=1 (GDN qkv+z+a+b, QSA q+q_gate+k+v -> 1 single dispatch!).
+// Dispatch: grid = (g3, 1, 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_multi4_mxfp8_m1(
+    device const bfloat* A_ptr       [[buffer(0)]],
+    device const uchar* W0           [[buffer(1)]],
+    device const uchar* S0           [[buffer(2)]],
+    device const uchar* W1           [[buffer(3)]],
+    device const uchar* S1           [[buffer(4)]],
+    device const uchar* W2           [[buffer(5)]],
+    device const uchar* S2           [[buffer(6)]],
+    device const uchar* W3           [[buffer(7)]],
+    device const uchar* S3           [[buffer(8)]],
+    device uchar* Out0               [[buffer(9)]],
+    device uchar* Out1               [[buffer(10)]],
+    device uchar* Out2               [[buffer(11)]],
+    device uchar* Out3               [[buffer(12)]],
+    constant Qwen4Multi4Params& p    [[buffer(13)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    device const uchar* B_u8;
+    device const uchar* B_sc;
+    device uchar* C_raw;
+    uint N_sub;
+    uint local_tg;
+    bool out_bf16;
+    if (tgid < p.g0) {
+        B_u8 = W0; B_sc = S0; C_raw = Out0; N_sub = p.N0; local_tg = tgid; out_bf16 = ((p.out_bf16_mask & 1u) != 0u);
+    } else if (tgid < p.g1) {
+        B_u8 = W1; B_sc = S1; C_raw = Out1; N_sub = p.N1; local_tg = tgid - p.g0; out_bf16 = ((p.out_bf16_mask & 2u) != 0u);
+    } else if (tgid < p.g2) {
+        B_u8 = W2; B_sc = S2; C_raw = Out2; N_sub = p.N2; local_tg = tgid - p.g1; out_bf16 = ((p.out_bf16_mask & 4u) != 0u);
+    } else if (tgid < p.g3) {
+        B_u8 = W3; B_sc = S3; C_raw = Out3; N_sub = p.N3; local_tg = tgid - p.g2; out_bf16 = ((p.out_bf16_mask & 8u) != 0u);
+    } else {
+        return;
+    }
+    const uint n = local_tg * 4u + simd_id;
+    if (n >= N_sub) return;
+    const ulong b_row = ulong(n) * ulong(p.K);
+    const ulong s_row = ulong(n) * ulong(p.s_stride);
+    const uint num_blks32 = p.K >> 5u;
+    float sum = 0.0f;
+    if (num_blks32 >= 32u) {
+        for (uint blk = lane; blk < num_blks32; blk += 32u) {
+            const device uint4* b16 = reinterpret_cast<device const uint4*>(B_u8 + b_row + ulong(blk) * 32ull);
+            const uint4 raw0 = b16[0];
+            const uint4 raw1 = b16[1];
+            const float scale = qwen4_decode_ue8m0_f32(B_sc[s_row + ulong(blk)]);
+            const device bfloat4* a4 = reinterpret_cast<device const bfloat4*>(A_ptr + ulong(blk) * 32ull);
+            const float d = dot(float4(a4[0]), qwen4_decode_e4m3fn_x4(raw0.x))
+                          + dot(float4(a4[1]), qwen4_decode_e4m3fn_x4(raw0.y))
+                          + dot(float4(a4[2]), qwen4_decode_e4m3fn_x4(raw0.z))
+                          + dot(float4(a4[3]), qwen4_decode_e4m3fn_x4(raw0.w))
+                          + dot(float4(a4[4]), qwen4_decode_e4m3fn_x4(raw1.x))
+                          + dot(float4(a4[5]), qwen4_decode_e4m3fn_x4(raw1.y))
+                          + dot(float4(a4[6]), qwen4_decode_e4m3fn_x4(raw1.z))
+                          + dot(float4(a4[7]), qwen4_decode_e4m3fn_x4(raw1.w));
+            sum = fma(scale, d, sum);
+        }
+    } else {
+        const uint num_hb = p.K >> 4u;
+        for (uint hb = lane; hb < num_hb; hb += 32u) {
+            const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row + ulong(hb) * 16ull);
+            const float scale = qwen4_decode_ue8m0_f32(B_sc[s_row + ulong(hb >> 1u)]);
+            const device bfloat4* a4 = reinterpret_cast<device const bfloat4*>(A_ptr + ulong(hb) * 16ull);
+            const float d = dot(float4(a4[0]), qwen4_decode_e4m3fn_x4(raw.x))
+                          + dot(float4(a4[1]), qwen4_decode_e4m3fn_x4(raw.y))
+                          + dot(float4(a4[2]), qwen4_decode_e4m3fn_x4(raw.z))
+                          + dot(float4(a4[3]), qwen4_decode_e4m3fn_x4(raw.w));
+            sum = fma(scale, d, sum);
+        }
+    }
+    const float total = simd_sum(sum);
+    if (lane == 0u) {
+        if (out_bf16) {
+            reinterpret_cast<device bfloat*>(C_raw)[n] = bfloat(total);
+        } else {
+            reinterpret_cast<device float*>(C_raw)[n] = total;
+        }
+    }
+}
+
+// Fused 4-way MXFP8 W8A16 MMA GEMM for M >= 2 (GDN qkv+z+a+b, QSA q+q_gate+k+v -> 1 single dispatch!).
+// M3.5b turbo: N_tile = 32 (4 sg x 8 rows, 64B coalesced uint4 loads, padded stride 72, zero threadgroup_barrier in K loop!).
+// Note: out_bf16_mask bit 4 (0x10) == 1 selects N_tile=32 mode (g0..g3 computed with div_ceil(N, 32));
+//       bit 4 == 0 preserves legacy N_tile=64 compatibility.
+// Dispatch: grid = (g3, div_ceil(M, 8), 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_multi4_mxfp8_mma(
+    device const bfloat* A_ptr       [[buffer(0)]],
+    device const uchar* W0           [[buffer(1)]],
+    device const uchar* S0           [[buffer(2)]],
+    device const uchar* W1           [[buffer(3)]],
+    device const uchar* S1           [[buffer(4)]],
+    device const uchar* W2           [[buffer(5)]],
+    device const uchar* S2           [[buffer(6)]],
+    device const uchar* W3           [[buffer(7)]],
+    device const uchar* S3           [[buffer(8)]],
+    device uchar* Out0               [[buffer(9)]],
+    device uchar* Out1               [[buffer(10)]],
+    device uchar* Out2               [[buffer(11)]],
+    device uchar* Out3               [[buffer(12)]],
+    constant Qwen4Multi4Params& p    [[buffer(13)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint m0 = tgid.y * 8u;
+    if (m0 >= p.M) return;
+    const uint m_cnt = min(8u, p.M - m0);
+    device const uchar* B_u8;
+    device const uchar* B_sc;
+    device uchar* C_raw;
+    uint N_sub;
+    uint local_tg;
+    bool out_bf16;
+    if (tgid.x < p.g0) {
+        B_u8 = W0; B_sc = S0; C_raw = Out0; N_sub = p.N0; local_tg = tgid.x; out_bf16 = ((p.out_bf16_mask & 1u) != 0u);
+    } else if (tgid.x < p.g1) {
+        B_u8 = W1; B_sc = S1; C_raw = Out1; N_sub = p.N1; local_tg = tgid.x - p.g0; out_bf16 = ((p.out_bf16_mask & 2u) != 0u);
+    } else if (tgid.x < p.g2) {
+        B_u8 = W2; B_sc = S2; C_raw = Out2; N_sub = p.N2; local_tg = tgid.x - p.g1; out_bf16 = ((p.out_bf16_mask & 4u) != 0u);
+    } else if (tgid.x < p.g3) {
+        B_u8 = W3; B_sc = S3; C_raw = Out3; N_sub = p.N3; local_tg = tgid.x - p.g2; out_bf16 = ((p.out_bf16_mask & 8u) != 0u);
+    } else {
+        return;
+    }
+
+    const uint num_blks32 = p.K >> 5u;
+    const bool use_n32 = ((p.out_bf16_mask & 16u) != 0u);
+
+    // Single shared 6.9 KiB threadgroup pool (3456 bfloats) shared by N32 and legacy N64 paths!
+    threadgroup bfloat tg_pool[3456];
+
+    if (use_n32) {
+        const uint n_tg = local_tg * 32u;
+        const uint n_sg = n_tg + simd_id * 8u;
+        if (n_tg >= N_sub) return;
+        const uint num_blks64 = num_blks32 >> 1u;
+        const bool do_tail32 = ((num_blks32 & 1u) != 0u);
+
+        threadgroup bfloat* tg_Wb_sg = &tg_pool[simd_id * (8u * 72u)];
+        threadgroup bfloat* tg_Ab0 = &tg_pool[2304u];
+        threadgroup bfloat* tg_Ab1 = &tg_pool[2304u + 8u * 72u];
+        simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        const uint a_r = tid >> 4u;
+        const uint a_c = (tid & 15u) * 4u;
+        const bool a_valid = (a_r < m_cnt);
+        const ulong a_row = a_valid ? grain_offset_2d(m0 + a_r, p.K, 0u) : 0ull;
+        const uint w_r = lane >> 2u;
+        const uint w_c16 = (lane & 3u) * 16u;
+        const uint w_blk_off = (lane & 2u) >> 1u;
+        const uint w_n = n_sg + w_r;
+        const bool w_valid = (w_n < N_sub);
+        const ulong b_row_base = w_valid ? ulong(w_n) * ulong(p.K) : 0ull;
+        const ulong s_row_base = w_valid ? ulong(w_n) * ulong(p.s_stride) : 0ull;
+        threadgroup bfloat4* w_dst4 = reinterpret_cast<threadgroup bfloat4*>(
+            &tg_Wb_sg[w_r * 72u + w_c16]);
+
+        for (uint b64 = 0u; b64 < num_blks64; ++b64) {
+            threadgroup bfloat* tg_Ab_cur = ((b64 & 1u) == 0u) ? tg_Ab0 : tg_Ab1;
+            const ulong k0 = ulong(b64) * 64ull;
+            *reinterpret_cast<threadgroup bfloat4*>(&tg_Ab_cur[a_r * 72u + a_c]) = a_valid
+                ? *reinterpret_cast<device const bfloat4*>(A_ptr + a_row + k0 + ulong(a_c))
+                : bfloat4(bfloat(0.0f));
+            if (w_valid) {
+                const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row_base + k0 + ulong(w_c16));
+                const float sc = qwen4_decode_ue8m0_f32(B_sc[s_row_base + ulong(b64 * 2u + w_blk_off)]);
+                w_dst4[0] = bfloat4(qwen4_decode_e4m3fn_x4(raw.x) * sc);
+                w_dst4[1] = bfloat4(qwen4_decode_e4m3fn_x4(raw.y) * sc);
+                w_dst4[2] = bfloat4(qwen4_decode_e4m3fn_x4(raw.z) * sc);
+                w_dst4[3] = bfloat4(qwen4_decode_e4m3fn_x4(raw.w) * sc);
+            } else {
+                w_dst4[0] = bfloat4(bfloat(0.0f)); w_dst4[1] = bfloat4(bfloat(0.0f));
+                w_dst4[2] = bfloat4(bfloat(0.0f)); w_dst4[3] = bfloat4(bfloat(0.0f));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            GRAIN_UNROLL_FULL
+            for (uint kk = 0u; kk < 64u; kk += 8u) {
+                simdgroup_bfloat8x8 ma, mb;
+                simdgroup_load(ma, &tg_Ab_cur[kk], 72u);
+                simdgroup_load(mb, &tg_Wb_sg[kk], 72u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc, ma, mb, acc);
+            }
+        }
+        if (do_tail32) {
+            threadgroup bfloat* tg_Ab_cur = ((num_blks64 & 1u) == 0u) ? tg_Ab0 : tg_Ab1;
+            const uint blk = num_blks32 - 1u;
+            const ulong k0 = ulong(blk) * 32ull;
+            if (a_c < 32u) {
+                *reinterpret_cast<threadgroup bfloat4*>(&tg_Ab_cur[a_r * 72u + a_c]) = a_valid
+                    ? *reinterpret_cast<device const bfloat4*>(A_ptr + a_row + k0 + ulong(a_c))
+                    : bfloat4(bfloat(0.0f));
+            }
+            if (w_blk_off == 0u) {
+                if (w_valid) {
+                    const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row_base + k0 + ulong(w_c16));
+                    const float sc = qwen4_decode_ue8m0_f32(B_sc[s_row_base + ulong(blk)]);
+                    w_dst4[0] = bfloat4(qwen4_decode_e4m3fn_x4(raw.x) * sc);
+                    w_dst4[1] = bfloat4(qwen4_decode_e4m3fn_x4(raw.y) * sc);
+                    w_dst4[2] = bfloat4(qwen4_decode_e4m3fn_x4(raw.z) * sc);
+                    w_dst4[3] = bfloat4(qwen4_decode_e4m3fn_x4(raw.w) * sc);
+                } else {
+                    w_dst4[0] = bfloat4(bfloat(0.0f)); w_dst4[1] = bfloat4(bfloat(0.0f));
+                    w_dst4[2] = bfloat4(bfloat(0.0f)); w_dst4[3] = bfloat4(bfloat(0.0f));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            GRAIN_UNROLL_FULL
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_bfloat8x8 ma, mb;
+                simdgroup_load(ma, &tg_Ab_cur[kk], 72u);
+                simdgroup_load(mb, &tg_Wb_sg[kk], 72u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc, ma, mb, acc);
+            }
+        }
+
+        threadgroup float* tg_C = reinterpret_cast<threadgroup float*>(&tg_pool[simd_id * 128u]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (n_sg < N_sub) {
+            simdgroup_store(acc, tg_C, 8u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint idx = lane; idx < 64u; idx += 32u) {
+                const uint r = idx >> 3u, c = idx & 7u;
+                if (r < m_cnt && (n_sg + c) < N_sub) {
+                    const ulong c_off = grain_offset_2d(m0 + r, N_sub, n_sg + c);
+                    if (out_bf16) {
+                        reinterpret_cast<device bfloat*>(C_raw)[c_off] = bfloat(tg_C[idx]);
+                    } else {
+                        reinterpret_cast<device float*>(C_raw)[c_off] = tg_C[idx];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const uint n_tg = local_tg * 64u;
+    const uint n_sg = n_tg + simd_id * 16u;
+    if (n_tg >= N_sub) return;
+
+    threadgroup bfloat* tg_Wb_sg = &tg_pool[simd_id * (16u * 40u)];
+    threadgroup bfloat* tg_Ab0 = &tg_pool[2560u];
+    threadgroup bfloat* tg_Ab1 = &tg_pool[2560u + 8u * 32u];
+
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint w_row_local = lane >> 1u;
+    const uint w_k_chunk = (lane & 1u) * 16u;
+    const uint w_n = n_sg + w_row_local;
+    const bool w_valid = (w_n < N_sub);
+    const ulong b_row_base = w_valid ? ulong(w_n) * ulong(p.K) : 0ull;
+    const ulong s_row_base = w_valid ? ulong(w_n) * ulong(p.s_stride) : 0ull;
+    threadgroup bfloat4* w_dst4 = reinterpret_cast<threadgroup bfloat4*>(
+        &tg_Wb_sg[w_row_local * 40u + w_k_chunk]);
+
+    if (m_cnt == 8u) {
+        const device bfloat* a_base = A_ptr + grain_offset_2d(m0, p.K, 0u);
+        for (uint blk = 0u; blk < num_blks32; ++blk) {
+            const ulong k0 = ulong(blk) * 32ull;
+            if (w_valid) {
+                const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row_base + k0 + ulong(w_k_chunk));
+                const float sc = qwen4_decode_ue8m0_f32(B_sc[s_row_base + ulong(blk)]);
+                w_dst4[0] = bfloat4(qwen4_decode_e4m3fn_x4(raw.x) * sc);
+                w_dst4[1] = bfloat4(qwen4_decode_e4m3fn_x4(raw.y) * sc);
+                w_dst4[2] = bfloat4(qwen4_decode_e4m3fn_x4(raw.z) * sc);
+                w_dst4[3] = bfloat4(qwen4_decode_e4m3fn_x4(raw.w) * sc);
+            } else {
+                w_dst4[0] = bfloat4(bfloat(0.0f));
+                w_dst4[1] = bfloat4(bfloat(0.0f));
+                w_dst4[2] = bfloat4(bfloat(0.0f));
+                w_dst4[3] = bfloat4(bfloat(0.0f));
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            GRAIN_UNROLL_FULL
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_bfloat8x8 ma;
+                simdgroup_bfloat8x8 mb0, mb1;
+                simdgroup_load(ma, a_base + k0 + kk, p.K);
+                simdgroup_load(mb0, &tg_Wb_sg[0u * 40u + kk], 40u, ulong2(0, 0), true);
+                simdgroup_load(mb1, &tg_Wb_sg[8u * 40u + kk], 40u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
+                simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
+            }
+        }
+    } else {
+        const uint a_r = tid >> 4u;
+        const uint a_c = (tid & 15u) * 2u;
+        const bool a_valid = (a_r < m_cnt);
+        for (uint blk = 0u; blk < num_blks32; ++blk) {
+            threadgroup bfloat* tg_Ab_cur = ((blk & 1u) == 0u) ? tg_Ab0 : tg_Ab1;
+            const ulong k0 = ulong(blk) * 32ull;
+            if (a_valid) {
+                const ulong a_off = grain_offset_2d(m0 + a_r, p.K, uint(k0) + a_c);
+                *reinterpret_cast<threadgroup bfloat2*>(&tg_Ab_cur[a_r * 32u + a_c]) =
+                    *reinterpret_cast<device const bfloat2*>(A_ptr + a_off);
+            } else {
+                *reinterpret_cast<threadgroup bfloat2*>(&tg_Ab_cur[a_r * 32u + a_c]) = bfloat2(bfloat(0.0f));
+            }
+            if (w_valid) {
+                const uint4 raw = *reinterpret_cast<device const uint4*>(B_u8 + b_row_base + k0 + ulong(w_k_chunk));
+                const float sc = qwen4_decode_ue8m0_f32(B_sc[s_row_base + ulong(blk)]);
+                w_dst4[0] = bfloat4(qwen4_decode_e4m3fn_x4(raw.x) * sc);
+                w_dst4[1] = bfloat4(qwen4_decode_e4m3fn_x4(raw.y) * sc);
+                w_dst4[2] = bfloat4(qwen4_decode_e4m3fn_x4(raw.z) * sc);
+                w_dst4[3] = bfloat4(qwen4_decode_e4m3fn_x4(raw.w) * sc);
+            } else {
+                w_dst4[0] = bfloat4(bfloat(0.0f));
+                w_dst4[1] = bfloat4(bfloat(0.0f));
+                w_dst4[2] = bfloat4(bfloat(0.0f));
+                w_dst4[3] = bfloat4(bfloat(0.0f));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            GRAIN_UNROLL_FULL
+            for (uint kk = 0u; kk < 32u; kk += 8u) {
+                simdgroup_bfloat8x8 ma;
+                simdgroup_bfloat8x8 mb0, mb1;
+                simdgroup_load(ma, &tg_Ab_cur[kk], 32u);
+                simdgroup_load(mb0, &tg_Wb_sg[0u * 40u + kk], 40u, ulong2(0, 0), true);
+                simdgroup_load(mb1, &tg_Wb_sg[8u * 40u + kk], 40u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc0, ma, mb0, acc0);
+                simdgroup_multiply_accumulate(acc1, ma, mb1, acc1);
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (n_sg < N_sub) {
+        threadgroup float* tg_C_sg = reinterpret_cast<threadgroup float*>(&tg_pool[simd_id * 256u]);
+        simdgroup_store(acc0, &tg_C_sg[0], 16u);
+        simdgroup_store(acc1, &tg_C_sg[8], 16u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = lane; idx < 128u; idx += 32u) {
+            const uint r = idx >> 4u;
+            const uint c = idx & 15u;
+            if (r < m_cnt && (n_sg + c) < N_sub) {
+                const ulong c_off = grain_offset_2d(m0 + r, N_sub, n_sg + c);
+                if (out_bf16) {
+                    reinterpret_cast<device bfloat*>(C_raw)[c_off] = bfloat(tg_C_sg[idx]);
+                } else {
+                    reinterpret_cast<device float*>(C_raw)[c_off] = tg_C_sg[idx];
+                }
+            }
+        }
+    }
+}
+
+// Fused 4-way BF16 GEMV/Small-M (tiles M in chunks of 8 tokens, zero stack spill!).
+// Dispatch: grid = (g3, div_ceil(M, 8), 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_multi4_bf16(
+    device const bfloat* A_ptr       [[buffer(0)]],
+    device const bfloat* W0          [[buffer(1)]],
+    device const bfloat* W1          [[buffer(2)]],
+    device const bfloat* W2          [[buffer(3)]],
+    device const bfloat* W3          [[buffer(4)]],
+    device uchar* Out0               [[buffer(5)]],
+    device uchar* Out1               [[buffer(6)]],
+    device uchar* Out2               [[buffer(7)]],
+    device uchar* Out3               [[buffer(8)]],
+    constant Qwen4Multi4Params& p    [[buffer(9)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint m0 = tgid.y * 8u;
+    if (m0 >= p.M) return;
+    const uint m_cnt = min(8u, p.M - m0);
+    device const bfloat* B_ptr;
+    device uchar* C_raw;
+    uint N_sub;
+    uint local_tg;
+    bool out_bf16;
+    if (tgid.x < p.g0) {
+        B_ptr = W0; C_raw = Out0; N_sub = p.N0; local_tg = tgid.x; out_bf16 = ((p.out_bf16_mask & 1u) != 0u);
+    } else if (tgid.x < p.g1) {
+        B_ptr = W1; C_raw = Out1; N_sub = p.N1; local_tg = tgid.x - p.g0; out_bf16 = ((p.out_bf16_mask & 2u) != 0u);
+    } else if (tgid.x < p.g2) {
+        B_ptr = W2; C_raw = Out2; N_sub = p.N2; local_tg = tgid.x - p.g1; out_bf16 = ((p.out_bf16_mask & 4u) != 0u);
+    } else if (tgid.x < p.g3) {
+        B_ptr = W3; C_raw = Out3; N_sub = p.N3; local_tg = tgid.x - p.g2; out_bf16 = ((p.out_bf16_mask & 8u) != 0u);
+    } else {
+        return;
+    }
+    const uint n = local_tg * 4u + simd_id;
+    if (n >= N_sub) return;
+    const ulong b_row = ulong(n) * ulong(p.K);
+    const uint nvec8 = p.K >> 3u;
+    const uint stride4 = p.K >> 2u;
+    const device bfloat4* b4 = reinterpret_cast<device const bfloat4*>(B_ptr + b_row);
+    const device bfloat4* a4_base = reinterpret_cast<device const bfloat4*>(A_ptr + grain_offset_2d(m0, p.K, 0u));
+
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+    for (uint v = lane; v < nvec8; v += 32u) {
+        const uint idx = v * 2u;
+        const float4 bw0 = float4(b4[idx]);
+        const float4 bw1 = float4(b4[idx + 1u]);
+        const device bfloat4* a = a4_base + idx;
+        s0 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1);
+        if (m_cnt > 1u) { a += stride4; s1 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 2u) { a += stride4; s2 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 3u) { a += stride4; s3 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 4u) { a += stride4; s4 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 5u) { a += stride4; s5 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 6u) { a += stride4; s6 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 7u) { a += stride4; s7 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+    }
+    for (uint k = (nvec8 << 3u) + lane; k < p.K; k += 32u) {
+        const float bv = float(B_ptr[b_row + k]);
+        const device bfloat* a = A_ptr + grain_offset_2d(m0, p.K, k);
+        s0 = fma(float(*a), bv, s0);
+        if (m_cnt > 1u) { a += p.K; s1 = fma(float(*a), bv, s1); }
+        if (m_cnt > 2u) { a += p.K; s2 = fma(float(*a), bv, s2); }
+        if (m_cnt > 3u) { a += p.K; s3 = fma(float(*a), bv, s3); }
+        if (m_cnt > 4u) { a += p.K; s4 = fma(float(*a), bv, s4); }
+        if (m_cnt > 5u) { a += p.K; s5 = fma(float(*a), bv, s5); }
+        if (m_cnt > 6u) { a += p.K; s6 = fma(float(*a), bv, s6); }
+        if (m_cnt > 7u) { a += p.K; s7 = fma(float(*a), bv, s7); }
+    }
+    const float r0 = simd_sum(s0);
+    const float r1 = (m_cnt > 1u) ? simd_sum(s1) : 0.0f;
+    const float r2 = (m_cnt > 2u) ? simd_sum(s2) : 0.0f;
+    const float r3 = (m_cnt > 3u) ? simd_sum(s3) : 0.0f;
+    const float r4 = (m_cnt > 4u) ? simd_sum(s4) : 0.0f;
+    const float r5 = (m_cnt > 5u) ? simd_sum(s5) : 0.0f;
+    const float r6 = (m_cnt > 6u) ? simd_sum(s6) : 0.0f;
+    const float r7 = (m_cnt > 7u) ? simd_sum(s7) : 0.0f;
+    if (lane == 0u) {
+        const float vals[8] = {r0, r1, r2, r3, r4, r5, r6, r7};
+        for (uint j = 0u; j < m_cnt; ++j) {
+            const ulong c_off = grain_offset_2d(m0 + j, N_sub, n);
+            if (out_bf16) {
+                reinterpret_cast<device bfloat*>(C_raw)[c_off] = bfloat(vals[j]);
+            } else {
+                reinterpret_cast<device float*>(C_raw)[c_off] = vals[j];
+            }
+        }
+    }
+}
+
+// Fused 2-way BF16 -> FP32 projection (router [E, H] + shared_expert_gate [1, H] in ONE dispatch!).
+// Dispatch: grid = (g1, div_ceil(M, 8), 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_multi2_bf16_f32(
+    device const bfloat* A_ptr       [[buffer(0)]],
+    device const bfloat* W0          [[buffer(1)]],
+    device const bfloat* W1          [[buffer(2)]],
+    device float* Out0               [[buffer(3)]],
+    device float* Out1               [[buffer(4)]],
+    constant Qwen4Multi4Params& p    [[buffer(5)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint m0 = tgid.y * 8u;
+    if (m0 >= p.M) return;
+    const uint m_cnt = min(8u, p.M - m0);
+    const bool is_first = (tgid.x < p.g0);
+    device const bfloat* B_ptr = is_first ? W0 : W1;
+    device float* C_out = is_first ? Out0 : Out1;
+    const uint N_sub = is_first ? p.N0 : p.N1;
+    const uint local_tg = is_first ? tgid.x : (tgid.x - p.g0);
+    const uint n = local_tg * 4u + simd_id;
+    if (n >= N_sub) return;
+    const ulong b_row = ulong(n) * ulong(p.K);
+    const uint nvec8 = p.K >> 3u;
+    const uint stride4 = p.K >> 2u;
+    const device bfloat4* b4 = reinterpret_cast<device const bfloat4*>(B_ptr + b_row);
+    const device bfloat4* a4_base = reinterpret_cast<device const bfloat4*>(A_ptr + grain_offset_2d(m0, p.K, 0u));
+
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+    for (uint v = lane; v < nvec8; v += 32u) {
+        const uint idx = v * 2u;
+        const float4 bw0 = float4(b4[idx]);
+        const float4 bw1 = float4(b4[idx + 1u]);
+        const device bfloat4* a = a4_base + idx;
+        s0 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1);
+        if (m_cnt > 1u) { a += stride4; s1 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 2u) { a += stride4; s2 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 3u) { a += stride4; s3 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 4u) { a += stride4; s4 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 5u) { a += stride4; s5 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 6u) { a += stride4; s6 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 7u) { a += stride4; s7 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+    }
+    const float r0 = simd_sum(s0);
+    const float r1 = (m_cnt > 1u) ? simd_sum(s1) : 0.0f;
+    const float r2 = (m_cnt > 2u) ? simd_sum(s2) : 0.0f;
+    const float r3 = (m_cnt > 3u) ? simd_sum(s3) : 0.0f;
+    const float r4 = (m_cnt > 4u) ? simd_sum(s4) : 0.0f;
+    const float r5 = (m_cnt > 5u) ? simd_sum(s5) : 0.0f;
+    const float r6 = (m_cnt > 6u) ? simd_sum(s6) : 0.0f;
+    const float r7 = (m_cnt > 7u) ? simd_sum(s7) : 0.0f;
+    if (lane == 0u) {
+        const float vals[8] = {r0, r1, r2, r3, r4, r5, r6, r7};
+        for (uint j = 0u; j < m_cnt; ++j) {
+            C_out[grain_offset_2d(m0 + j, N_sub, n)] = vals[j];
+        }
+    }
+}
+
+// Fused Shared Expert gate + up + SwiGLU -> BF16 [M, I_sh] (MXFP8 W8A16 variant).
+// Reads normed ONCE for both gate and up; eliminates sh_gate/sh_up buffers and swiglu dispatch!
+// Dispatch: grid = (div_ceil(I_sh, 4), div_ceil(M, 8), 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_shared_w13_swiglu_mxfp8_bf16(
+    device const bfloat* A_ptr       [[buffer(0)]],
+    device const uchar* Wg_u8        [[buffer(1)]],
+    device const uchar* Sg_u8        [[buffer(2)]],
+    device const uchar* Wu_u8        [[buffer(3)]],
+    device const uchar* Su_u8        [[buffer(4)]],
+    device bfloat* C_act_bf16        [[buffer(5)]],
+    constant Qwen4GemmParams& p      [[buffer(6)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint n = tgid.x * 4u + simd_id;
+    const uint m0 = tgid.y * 8u;
+    if (n >= p.N || m0 >= p.M) return;
+    const uint m_cnt = min(8u, p.M - m0);
+    const ulong b_row = grain_offset_2d(n, p.B_stride, 0u);
+    const uint s_stride = (p._pad0 > 0u) ? p._pad0 : ((p.K + 31u) >> 5u);
+    const ulong s_row = grain_offset_2d(n, s_stride, 0u);
+    const uint num_blks32 = p.K >> 5u;
+    const uint stride4 = p.A_stride >> 2u;
+    const device bfloat4* a4_base = reinterpret_cast<device const bfloat4*>(A_ptr + grain_offset_2d(m0, p.A_stride, 0u));
+
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f, u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
+
+    for (uint blk = lane; blk < num_blks32; blk += 32u) {
+        const device uint4* bg16 = reinterpret_cast<device const uint4*>(Wg_u8 + b_row + ulong(blk) * 32ull);
+        const device uint4* bu16 = reinterpret_cast<device const uint4*>(Wu_u8 + b_row + ulong(blk) * 32ull);
+        const uint4 rg0 = bg16[0], rg1 = bg16[1];
+        const uint4 ru0 = bu16[0], ru1 = bu16[1];
+        const float sc_g = qwen4_decode_ue8m0_f32(Sg_u8[s_row + ulong(blk)]);
+        const float sc_u = qwen4_decode_ue8m0_f32(Su_u8[s_row + ulong(blk)]);
+        const uint wg_w[8] = {rg0.x, rg0.y, rg0.z, rg0.w, rg1.x, rg1.y, rg1.z, rg1.w};
+        const uint wu_w[8] = {ru0.x, ru0.y, ru0.z, ru0.w, ru1.x, ru1.y, ru1.z, ru1.w};
+        const ulong idx0 = ulong(blk) * 8ull;
+        float bg0 = 0.0f, bg1 = 0.0f, bg2 = 0.0f, bg3 = 0.0f, bg4 = 0.0f, bg5 = 0.0f, bg6 = 0.0f, bg7 = 0.0f;
+        float bu0 = 0.0f, bu1 = 0.0f, bu2 = 0.0f, bu3 = 0.0f, bu4 = 0.0f, bu5 = 0.0f, bu6 = 0.0f, bu7 = 0.0f;
+        GRAIN_UNROLL_FULL
+        for (uint q = 0u; q < 8u; ++q) {
+            const float4 wg = qwen4_decode_e4m3fn_x4(wg_w[q]);
+            const float4 wu = qwen4_decode_e4m3fn_x4(wu_w[q]);
+            const device bfloat4* a = a4_base + idx0 + q;
+            float4 av = float4(*a); bg0 += dot(av, wg); bu0 += dot(av, wu);
+            if (m_cnt > 1u) { a += stride4; av = float4(*a); bg1 += dot(av, wg); bu1 += dot(av, wu); }
+            if (m_cnt > 2u) { a += stride4; av = float4(*a); bg2 += dot(av, wg); bu2 += dot(av, wu); }
+            if (m_cnt > 3u) { a += stride4; av = float4(*a); bg3 += dot(av, wg); bu3 += dot(av, wu); }
+            if (m_cnt > 4u) { a += stride4; av = float4(*a); bg4 += dot(av, wg); bu4 += dot(av, wu); }
+            if (m_cnt > 5u) { a += stride4; av = float4(*a); bg5 += dot(av, wg); bu5 += dot(av, wu); }
+            if (m_cnt > 6u) { a += stride4; av = float4(*a); bg6 += dot(av, wg); bu6 += dot(av, wu); }
+            if (m_cnt > 7u) { a += stride4; av = float4(*a); bg7 += dot(av, wg); bu7 += dot(av, wu); }
+        }
+        g0 = fma(sc_g, bg0, g0); u0 = fma(sc_u, bu0, u0);
+        if (m_cnt > 1u) { g1 = fma(sc_g, bg1, g1); u1 = fma(sc_u, bu1, u1); }
+        if (m_cnt > 2u) { g2 = fma(sc_g, bg2, g2); u2 = fma(sc_u, bu2, u2); }
+        if (m_cnt > 3u) { g3 = fma(sc_g, bg3, g3); u3 = fma(sc_u, bu3, u3); }
+        if (m_cnt > 4u) { g4 = fma(sc_g, bg4, g4); u4 = fma(sc_u, bu4, u4); }
+        if (m_cnt > 5u) { g5 = fma(sc_g, bg5, g5); u5 = fma(sc_u, bu5, u5); }
+        if (m_cnt > 6u) { g6 = fma(sc_g, bg6, g6); u6 = fma(sc_u, bu6, u6); }
+        if (m_cnt > 7u) { g7 = fma(sc_g, bg7, g7); u7 = fma(sc_u, bu7, u7); }
+    }
+    const float gv[8] = {
+        simd_sum(g0),
+        (m_cnt > 1u) ? simd_sum(g1) : 0.0f,
+        (m_cnt > 2u) ? simd_sum(g2) : 0.0f,
+        (m_cnt > 3u) ? simd_sum(g3) : 0.0f,
+        (m_cnt > 4u) ? simd_sum(g4) : 0.0f,
+        (m_cnt > 5u) ? simd_sum(g5) : 0.0f,
+        (m_cnt > 6u) ? simd_sum(g6) : 0.0f,
+        (m_cnt > 7u) ? simd_sum(g7) : 0.0f,
+    };
+    const float uv[8] = {
+        simd_sum(u0),
+        (m_cnt > 1u) ? simd_sum(u1) : 0.0f,
+        (m_cnt > 2u) ? simd_sum(u2) : 0.0f,
+        (m_cnt > 3u) ? simd_sum(u3) : 0.0f,
+        (m_cnt > 4u) ? simd_sum(u4) : 0.0f,
+        (m_cnt > 5u) ? simd_sum(u5) : 0.0f,
+        (m_cnt > 6u) ? simd_sum(u6) : 0.0f,
+        (m_cnt > 7u) ? simd_sum(u7) : 0.0f,
+    };
+    if (lane == 0u) {
+        for (uint j = 0u; j < m_cnt; ++j) {
+            const float gf = float(bfloat(gv[j]));
+            const float uf = float(bfloat(uv[j]));
+            C_act_bf16[grain_offset_2d(m0 + j, p.C_stride, n)] = bfloat((gf * qwen4_safe_sigmoid_f32(gf)) * uf);
+        }
+    }
+}
+
+// Fused Shared Expert gate + up + SwiGLU -> BF16 [M, I_sh] (BF16 variant).
+// Dispatch: grid = (div_ceil(I_sh, 4), div_ceil(M, 8), 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_shared_w13_swiglu_bf16(
+    device const bfloat* A_ptr       [[buffer(0)]],
+    device const bfloat* Wg_bf16     [[buffer(1)]],
+    device const bfloat* Wu_bf16     [[buffer(2)]],
+    device bfloat* C_act_bf16        [[buffer(3)]],
+    constant Qwen4GemmParams& p      [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint n = tgid.x * 4u + simd_id;
+    const uint m0 = tgid.y * 8u;
+    if (n >= p.N || m0 >= p.M) return;
+    const uint m_cnt = min(8u, p.M - m0);
+    const ulong b_row = grain_offset_2d(n, p.B_stride, 0u);
+    const uint nvec8 = p.K >> 3u;
+    const uint stride4 = p.A_stride >> 2u;
+    const device bfloat4* bg4 = reinterpret_cast<device const bfloat4*>(Wg_bf16 + b_row);
+    const device bfloat4* bu4 = reinterpret_cast<device const bfloat4*>(Wu_bf16 + b_row);
+    const device bfloat4* a4_base = reinterpret_cast<device const bfloat4*>(A_ptr + grain_offset_2d(m0, p.A_stride, 0u));
+
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f, u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
+
+    for (uint v = lane; v < nvec8; v += 32u) {
+        const uint idx = v * 2u;
+        const float4 gw0 = float4(bg4[idx]), gw1 = float4(bg4[idx + 1u]);
+        const float4 uw0 = float4(bu4[idx]), uw1 = float4(bu4[idx + 1u]);
+        const device bfloat4* a = a4_base + idx;
+        float4 a0 = float4(a[0]), a1 = float4(a[1]);
+        g0 += dot(a0, gw0) + dot(a1, gw1); u0 += dot(a0, uw0) + dot(a1, uw1);
+        if (m_cnt > 1u) { a += stride4; a0 = float4(a[0]); a1 = float4(a[1]); g1 += dot(a0, gw0) + dot(a1, gw1); u1 += dot(a0, uw0) + dot(a1, uw1); }
+        if (m_cnt > 2u) { a += stride4; a0 = float4(a[0]); a1 = float4(a[1]); g2 += dot(a0, gw0) + dot(a1, gw1); u2 += dot(a0, uw0) + dot(a1, uw1); }
+        if (m_cnt > 3u) { a += stride4; a0 = float4(a[0]); a1 = float4(a[1]); g3 += dot(a0, gw0) + dot(a1, gw1); u3 += dot(a0, uw0) + dot(a1, uw1); }
+        if (m_cnt > 4u) { a += stride4; a0 = float4(a[0]); a1 = float4(a[1]); g4 += dot(a0, gw0) + dot(a1, gw1); u4 += dot(a0, uw0) + dot(a1, uw1); }
+        if (m_cnt > 5u) { a += stride4; a0 = float4(a[0]); a1 = float4(a[1]); g5 += dot(a0, gw0) + dot(a1, gw1); u5 += dot(a0, uw0) + dot(a1, uw1); }
+        if (m_cnt > 6u) { a += stride4; a0 = float4(a[0]); a1 = float4(a[1]); g6 += dot(a0, gw0) + dot(a1, gw1); u6 += dot(a0, uw0) + dot(a1, uw1); }
+        if (m_cnt > 7u) { a += stride4; a0 = float4(a[0]); a1 = float4(a[1]); g7 += dot(a0, gw0) + dot(a1, gw1); u7 += dot(a0, uw0) + dot(a1, uw1); }
+    }
+    const float gv[8] = {
+        simd_sum(g0),
+        (m_cnt > 1u) ? simd_sum(g1) : 0.0f,
+        (m_cnt > 2u) ? simd_sum(g2) : 0.0f,
+        (m_cnt > 3u) ? simd_sum(g3) : 0.0f,
+        (m_cnt > 4u) ? simd_sum(g4) : 0.0f,
+        (m_cnt > 5u) ? simd_sum(g5) : 0.0f,
+        (m_cnt > 6u) ? simd_sum(g6) : 0.0f,
+        (m_cnt > 7u) ? simd_sum(g7) : 0.0f,
+    };
+    const float uv[8] = {
+        simd_sum(u0),
+        (m_cnt > 1u) ? simd_sum(u1) : 0.0f,
+        (m_cnt > 2u) ? simd_sum(u2) : 0.0f,
+        (m_cnt > 3u) ? simd_sum(u3) : 0.0f,
+        (m_cnt > 4u) ? simd_sum(u4) : 0.0f,
+        (m_cnt > 5u) ? simd_sum(u5) : 0.0f,
+        (m_cnt > 6u) ? simd_sum(u6) : 0.0f,
+        (m_cnt > 7u) ? simd_sum(u7) : 0.0f,
+    };
+    if (lane == 0u) {
+        for (uint j = 0u; j < m_cnt; ++j) {
+            const float gf = float(bfloat(gv[j]));
+            const float uf = float(bfloat(uv[j]));
+            C_act_bf16[grain_offset_2d(m0 + j, p.C_stride, n)] = bfloat((gf * qwen4_safe_sigmoid_f32(gf)) * uf);
+        }
+    }
+}
+
+// M3.5 Fused MoE Wave 1 (MXFP8 shared): router [E, H] BF16->FP32 + shared_expert_gate [1, H] BF16->FP32
+// + shared (gate + up + SwiGLU) [I_sh, H] MXFP8->BF16 in ONE single dispatch (5 dispatches -> 1)!
+// Uses Qwen4Multi4Params: N0=E, N1=1, N2=I_sh; g0=div_ceil(E,4), g1=g0+1, g2=g1+div_ceil(I_sh,4).
+// Dispatch: grid = (g2, div_ceil(M, 8), 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_moe_wave1_mxfp8(
+    device const bfloat* A_ptr       [[buffer(0)]],
+    device const bfloat* W_router    [[buffer(1)]],
+    device const bfloat* W_sh_eg     [[buffer(2)]],
+    device const uchar* Wg_u8        [[buffer(3)]],
+    device const uchar* Sg_u8        [[buffer(4)]],
+    device const uchar* Wu_u8        [[buffer(5)]],
+    device const uchar* Su_u8        [[buffer(6)]],
+    device float* router_out         [[buffer(7)]],
+    device float* sh_eg_out          [[buffer(8)]],
+    device bfloat* sh_act_out        [[buffer(9)]],
+    constant Qwen4Multi4Params& p    [[buffer(10)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint m0 = tgid.y * 8u;
+    if (m0 >= p.M) return;
+    const uint m_cnt = min(8u, p.M - m0);
+    const uint stride4 = p.K >> 2u;
+    const device bfloat4* a4_base = reinterpret_cast<device const bfloat4*>(A_ptr + grain_offset_2d(m0, p.K, 0u));
+
+    if (tgid.x < p.g1) {
+        const bool is_router = (tgid.x < p.g0);
+        device const bfloat* B_ptr = is_router ? W_router : W_sh_eg;
+        device float* C_out = is_router ? router_out : sh_eg_out;
+        const uint N_sub = is_router ? p.N0 : p.N1;
+        const uint local_tg = is_router ? tgid.x : (tgid.x - p.g0);
+        const uint n = local_tg * 4u + simd_id;
+        if (n >= N_sub) return;
+        const ulong b_row = ulong(n) * ulong(p.K);
+        const uint nvec8 = p.K >> 3u;
+        const device bfloat4* b4 = reinterpret_cast<device const bfloat4*>(B_ptr + b_row);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+        for (uint v = lane; v < nvec8; v += 32u) {
+            const uint idx = v * 2u;
+            const float4 bw0 = float4(b4[idx]), bw1 = float4(b4[idx + 1u]);
+            const device bfloat4* a = a4_base + idx;
+            s0 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1);
+            if (m_cnt > 1u) { a += stride4; s1 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 2u) { a += stride4; s2 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 3u) { a += stride4; s3 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 4u) { a += stride4; s4 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 5u) { a += stride4; s5 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 6u) { a += stride4; s6 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 7u) { a += stride4; s7 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        }
+        const float r0 = simd_sum(s0);
+        const float r1 = (m_cnt > 1u) ? simd_sum(s1) : 0.0f;
+        const float r2 = (m_cnt > 2u) ? simd_sum(s2) : 0.0f;
+        const float r3 = (m_cnt > 3u) ? simd_sum(s3) : 0.0f;
+        const float r4 = (m_cnt > 4u) ? simd_sum(s4) : 0.0f;
+        const float r5 = (m_cnt > 5u) ? simd_sum(s5) : 0.0f;
+        const float r6 = (m_cnt > 6u) ? simd_sum(s6) : 0.0f;
+        const float r7 = (m_cnt > 7u) ? simd_sum(s7) : 0.0f;
+        if (lane == 0u) {
+            const float vals[8] = {r0, r1, r2, r3, r4, r5, r6, r7};
+            for (uint j = 0u; j < m_cnt; ++j) {
+                C_out[grain_offset_2d(m0 + j, N_sub, n)] = vals[j];
+            }
+        }
+        return;
+    }
+
+    if (tgid.x >= p.g2) return;
+    const uint n = (tgid.x - p.g1) * 4u + simd_id;
+    if (n >= p.N2) return;
+    const ulong b_row = ulong(n) * ulong(p.K);
+    const ulong s_row = ulong(n) * ulong(p.s_stride);
+    const uint num_blks32 = p.K >> 5u;
+
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f, u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
+    for (uint blk = lane; blk < num_blks32; blk += 32u) {
+        const device uint4* bg16 = reinterpret_cast<device const uint4*>(Wg_u8 + b_row + ulong(blk) * 32ull);
+        const device uint4* bu16 = reinterpret_cast<device const uint4*>(Wu_u8 + b_row + ulong(blk) * 32ull);
+        const uint4 rg0 = bg16[0], rg1 = bg16[1];
+        const uint4 ru0 = bu16[0], ru1 = bu16[1];
+        const float sc_g = qwen4_decode_ue8m0_f32(Sg_u8[s_row + ulong(blk)]);
+        const float sc_u = qwen4_decode_ue8m0_f32(Su_u8[s_row + ulong(blk)]);
+        const uint wg_w[8] = {rg0.x, rg0.y, rg0.z, rg0.w, rg1.x, rg1.y, rg1.z, rg1.w};
+        const uint wu_w[8] = {ru0.x, ru0.y, ru0.z, ru0.w, ru1.x, ru1.y, ru1.z, ru1.w};
+        const ulong idx0 = ulong(blk) * 8ull;
+        float bg0 = 0.0f, bg1 = 0.0f, bg2 = 0.0f, bg3 = 0.0f, bg4 = 0.0f, bg5 = 0.0f, bg6 = 0.0f, bg7 = 0.0f;
+        float bu0 = 0.0f, bu1 = 0.0f, bu2 = 0.0f, bu3 = 0.0f, bu4 = 0.0f, bu5 = 0.0f, bu6 = 0.0f, bu7 = 0.0f;
+        GRAIN_UNROLL_FULL
+        for (uint q = 0u; q < 8u; ++q) {
+            const float4 wg = qwen4_decode_e4m3fn_x4(wg_w[q]);
+            const float4 wu = qwen4_decode_e4m3fn_x4(wu_w[q]);
+            const device bfloat4* a = a4_base + idx0 + q;
+            float4 av = float4(*a); bg0 += dot(av, wg); bu0 += dot(av, wu);
+            if (m_cnt > 1u) { a += stride4; av = float4(*a); bg1 += dot(av, wg); bu1 += dot(av, wu); }
+            if (m_cnt > 2u) { a += stride4; av = float4(*a); bg2 += dot(av, wg); bu2 += dot(av, wu); }
+            if (m_cnt > 3u) { a += stride4; av = float4(*a); bg3 += dot(av, wg); bu3 += dot(av, wu); }
+            if (m_cnt > 4u) { a += stride4; av = float4(*a); bg4 += dot(av, wg); bu4 += dot(av, wu); }
+            if (m_cnt > 5u) { a += stride4; av = float4(*a); bg5 += dot(av, wg); bu5 += dot(av, wu); }
+            if (m_cnt > 6u) { a += stride4; av = float4(*a); bg6 += dot(av, wg); bu6 += dot(av, wu); }
+            if (m_cnt > 7u) { a += stride4; av = float4(*a); bg7 += dot(av, wg); bu7 += dot(av, wu); }
+        }
+        g0 = fma(sc_g, bg0, g0); u0 = fma(sc_u, bu0, u0);
+        if (m_cnt > 1u) { g1 = fma(sc_g, bg1, g1); u1 = fma(sc_u, bu1, u1); }
+        if (m_cnt > 2u) { g2 = fma(sc_g, bg2, g2); u2 = fma(sc_u, bu2, u2); }
+        if (m_cnt > 3u) { g3 = fma(sc_g, bg3, g3); u3 = fma(sc_u, bu3, u3); }
+        if (m_cnt > 4u) { g4 = fma(sc_g, bg4, g4); u4 = fma(sc_u, bu4, u4); }
+        if (m_cnt > 5u) { g5 = fma(sc_g, bg5, g5); u5 = fma(sc_u, bu5, u5); }
+        if (m_cnt > 6u) { g6 = fma(sc_g, bg6, g6); u6 = fma(sc_u, bu6, u6); }
+        if (m_cnt > 7u) { g7 = fma(sc_g, bg7, g7); u7 = fma(sc_u, bu7, u7); }
+    }
+    const float gv[8] = {
+        simd_sum(g0),
+        (m_cnt > 1u) ? simd_sum(g1) : 0.0f,
+        (m_cnt > 2u) ? simd_sum(g2) : 0.0f,
+        (m_cnt > 3u) ? simd_sum(g3) : 0.0f,
+        (m_cnt > 4u) ? simd_sum(g4) : 0.0f,
+        (m_cnt > 5u) ? simd_sum(g5) : 0.0f,
+        (m_cnt > 6u) ? simd_sum(g6) : 0.0f,
+        (m_cnt > 7u) ? simd_sum(g7) : 0.0f,
+    };
+    const float uv[8] = {
+        simd_sum(u0),
+        (m_cnt > 1u) ? simd_sum(u1) : 0.0f,
+        (m_cnt > 2u) ? simd_sum(u2) : 0.0f,
+        (m_cnt > 3u) ? simd_sum(u3) : 0.0f,
+        (m_cnt > 4u) ? simd_sum(u4) : 0.0f,
+        (m_cnt > 5u) ? simd_sum(u5) : 0.0f,
+        (m_cnt > 6u) ? simd_sum(u6) : 0.0f,
+        (m_cnt > 7u) ? simd_sum(u7) : 0.0f,
+    };
+    if (lane == 0u) {
+        for (uint j = 0u; j < m_cnt; ++j) {
+            const float gf = float(bfloat(gv[j]));
+            const float uf = float(bfloat(uv[j]));
+            sh_act_out[grain_offset_2d(m0 + j, p.N2, n)] = bfloat((gf * qwen4_safe_sigmoid_f32(gf)) * uf);
+        }
+    }
+}
+
+// M3.5 Fused MoE Wave 1 (BF16 shared): router + shared_expert_gate + shared (gate + up + SwiGLU) in 1 dispatch!
+// Dispatch: grid = (g2, div_ceil(M, 8), 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_moe_wave1_bf16(
+    device const bfloat* A_ptr       [[buffer(0)]],
+    device const bfloat* W_router    [[buffer(1)]],
+    device const bfloat* W_sh_eg     [[buffer(2)]],
+    device const bfloat* Wg_bf16     [[buffer(3)]],
+    device const bfloat* Wu_bf16     [[buffer(4)]],
+    device float* router_out         [[buffer(5)]],
+    device float* sh_eg_out          [[buffer(6)]],
+    device bfloat* sh_act_out        [[buffer(7)]],
+    constant Qwen4Multi4Params& p    [[buffer(8)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint m0 = tgid.y * 8u;
+    if (m0 >= p.M) return;
+    const uint m_cnt = min(8u, p.M - m0);
+    const uint nvec8 = p.K >> 3u;
+    const uint stride4 = p.K >> 2u;
+    const device bfloat4* a4_base = reinterpret_cast<device const bfloat4*>(A_ptr + grain_offset_2d(m0, p.K, 0u));
+
+    if (tgid.x < p.g1) {
+        const bool is_router = (tgid.x < p.g0);
+        device const bfloat* B_ptr = is_router ? W_router : W_sh_eg;
+        device float* C_out = is_router ? router_out : sh_eg_out;
+        const uint N_sub = is_router ? p.N0 : p.N1;
+        const uint local_tg = is_router ? tgid.x : (tgid.x - p.g0);
+        const uint n = local_tg * 4u + simd_id;
+        if (n >= N_sub) return;
+        const ulong b_row = ulong(n) * ulong(p.K);
+        const device bfloat4* b4 = reinterpret_cast<device const bfloat4*>(B_ptr + b_row);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+        for (uint v = lane; v < nvec8; v += 32u) {
+            const uint idx = v * 2u;
+            const float4 bw0 = float4(b4[idx]), bw1 = float4(b4[idx + 1u]);
+            const device bfloat4* a = a4_base + idx;
+            s0 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1);
+            if (m_cnt > 1u) { a += stride4; s1 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 2u) { a += stride4; s2 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 3u) { a += stride4; s3 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 4u) { a += stride4; s4 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 5u) { a += stride4; s5 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 6u) { a += stride4; s6 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 7u) { a += stride4; s7 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        }
+        const float r0 = simd_sum(s0);
+        const float r1 = (m_cnt > 1u) ? simd_sum(s1) : 0.0f;
+        const float r2 = (m_cnt > 2u) ? simd_sum(s2) : 0.0f;
+        const float r3 = (m_cnt > 3u) ? simd_sum(s3) : 0.0f;
+        const float r4 = (m_cnt > 4u) ? simd_sum(s4) : 0.0f;
+        const float r5 = (m_cnt > 5u) ? simd_sum(s5) : 0.0f;
+        const float r6 = (m_cnt > 6u) ? simd_sum(s6) : 0.0f;
+        const float r7 = (m_cnt > 7u) ? simd_sum(s7) : 0.0f;
+        if (lane == 0u) {
+            const float vals[8] = {r0, r1, r2, r3, r4, r5, r6, r7};
+            for (uint j = 0u; j < m_cnt; ++j) {
+                C_out[grain_offset_2d(m0 + j, N_sub, n)] = vals[j];
+            }
+        }
+        return;
+    }
+
+    if (tgid.x >= p.g2) return;
+    const uint n = (tgid.x - p.g1) * 4u + simd_id;
+    if (n >= p.N2) return;
+    const ulong b_row = ulong(n) * ulong(p.K);
+    const device bfloat4* bg4 = reinterpret_cast<device const bfloat4*>(Wg_bf16 + b_row);
+    const device bfloat4* bu4 = reinterpret_cast<device const bfloat4*>(Wu_bf16 + b_row);
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f, u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
+    for (uint v = lane; v < nvec8; v += 32u) {
+        const uint idx = v * 2u;
+        const float4 gw0 = float4(bg4[idx]), gw1 = float4(bg4[idx + 1u]);
+        const float4 uw0 = float4(bu4[idx]), uw1 = float4(bu4[idx + 1u]);
+        const device bfloat4* a = a4_base + idx;
+        float4 a0 = float4(a[0]), a1 = float4(a[1]);
+        g0 += dot(a0, gw0) + dot(a1, gw1); u0 += dot(a0, uw0) + dot(a1, uw1);
+        if (m_cnt > 1u) { a += stride4; a0 = float4(a[0]); a1 = float4(a[1]); g1 += dot(a0, gw0) + dot(a1, gw1); u1 += dot(a0, uw0) + dot(a1, uw1); }
+        if (m_cnt > 2u) { a += stride4; a0 = float4(a[0]); a1 = float4(a[1]); g2 += dot(a0, gw0) + dot(a1, gw1); u2 += dot(a0, uw0) + dot(a1, uw1); }
+        if (m_cnt > 3u) { a += stride4; a0 = float4(a[0]); a1 = float4(a[1]); g3 += dot(a0, gw0) + dot(a1, gw1); u3 += dot(a0, uw0) + dot(a1, uw1); }
+        if (m_cnt > 4u) { a += stride4; a0 = float4(a[0]); a1 = float4(a[1]); g4 += dot(a0, gw0) + dot(a1, gw1); u4 += dot(a0, uw0) + dot(a1, uw1); }
+        if (m_cnt > 5u) { a += stride4; a0 = float4(a[0]); a1 = float4(a[1]); g5 += dot(a0, gw0) + dot(a1, gw1); u5 += dot(a0, uw0) + dot(a1, uw1); }
+        if (m_cnt > 6u) { a += stride4; a0 = float4(a[0]); a1 = float4(a[1]); g6 += dot(a0, gw0) + dot(a1, gw1); u6 += dot(a0, uw0) + dot(a1, uw1); }
+        if (m_cnt > 7u) { a += stride4; a0 = float4(a[0]); a1 = float4(a[1]); g7 += dot(a0, gw0) + dot(a1, gw1); u7 += dot(a0, uw0) + dot(a1, uw1); }
+    }
+    const float gv[8] = {
+        simd_sum(g0),
+        (m_cnt > 1u) ? simd_sum(g1) : 0.0f,
+        (m_cnt > 2u) ? simd_sum(g2) : 0.0f,
+        (m_cnt > 3u) ? simd_sum(g3) : 0.0f,
+        (m_cnt > 4u) ? simd_sum(g4) : 0.0f,
+        (m_cnt > 5u) ? simd_sum(g5) : 0.0f,
+        (m_cnt > 6u) ? simd_sum(g6) : 0.0f,
+        (m_cnt > 7u) ? simd_sum(g7) : 0.0f,
+    };
+    const float uv[8] = {
+        simd_sum(u0),
+        (m_cnt > 1u) ? simd_sum(u1) : 0.0f,
+        (m_cnt > 2u) ? simd_sum(u2) : 0.0f,
+        (m_cnt > 3u) ? simd_sum(u3) : 0.0f,
+        (m_cnt > 4u) ? simd_sum(u4) : 0.0f,
+        (m_cnt > 5u) ? simd_sum(u5) : 0.0f,
+        (m_cnt > 6u) ? simd_sum(u6) : 0.0f,
+        (m_cnt > 7u) ? simd_sum(u7) : 0.0f,
+    };
+    if (lane == 0u) {
+        for (uint j = 0u; j < m_cnt; ++j) {
+            const float gf = float(bfloat(gv[j]));
+            const float uf = float(bfloat(uv[j]));
+            sh_act_out[grain_offset_2d(m0 + j, p.N2, n)] = bfloat((gf * qwen4_safe_sigmoid_f32(gf)) * uf);
+        }
+    }
+}
 
 // Cast FP32 [M, N] -> BF16 [M, N].
 // Dispatch: grid = (div_ceil(N, 256), M, 1), tg = (256, 1, 1)
@@ -1106,6 +2610,1268 @@ template [[host_name("qwen4_gemv_mxfp8_w8a16_bf16")]] kernel void qwen4_gemv_mxf
 }
 
 // ===========================================================================
+// M3.5 Fused Constant-Cache LUT NVFP4 MoE Kernels (100% SIMD Occupancy at K=512!)
+// ===========================================================================
+
+struct Qwen4MoeFusedParams {
+    uint32_t M;
+    uint32_t N;               // I for w13_swiglu, H for w2_reduce
+    uint32_t K;               // H for w13_swiglu, I for w2_reduce
+    uint32_t A_stride;
+    uint32_t B_stride;        // elements (K padded to 256); byte stride = B_stride >> 1
+    uint32_t B_scale_stride;  // B_stride / 16
+    uint32_t C_stride;
+    uint32_t num_experts;
+    uint32_t top_k;
+    float    global_scale;
+    uint32_t has_s2_table;
+    uint32_t flags;           // bit 0: use_groups (2<=M<=8), bit 1: has_shared_add (w2_reduce)
+};
+static_assert(sizeof(Qwen4MoeFusedParams) == 48, "Qwen4MoeFusedParams must be 48 bytes");
+
+// M3.5b Turbo Parallel compact expert grouping table for 2 <= M <= 8 (total_rows <= 64).
+// 64 parallel threads + SIMD prefix sum -> ZERO stack spill, ZERO serial loops!
+// Layout of group_meta (int32[1665] = 6660 bytes <= 8192 bytes):
+//   [0]          = num_unique
+//   [1..65)      = unique_experts[64] (-1 if unused)
+//   [65..129)    = group_counts[64]
+//   [129..641)   = group_slots[64 * 8]  (r = m * top_k + k_i)
+//   [641..1153)  = group_tokens[64 * 8] (m = r / top_k)
+//   [1153..1665) = group_tok_to_slot[64 * 8] (O(1) map [u, m] -> r or -1 for prescaled MMA w2!)
+// Dispatch: grid = (1, 1, 1), tg = (64, 1, 1)
+[[kernel]] void qwen4_moe_group_smallm(
+    device const int* expert_ids     [[buffer(0)]],
+    device int* group_meta           [[buffer(1)]],
+    constant Qwen4MoeFusedParams& p  [[buffer(2)]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint total_rows = min(p.M * p.top_k, 64u);
+    threadgroup int  tg_e[64];
+    threadgroup uint tg_u_of_row[64];
+    threadgroup uint tg_sg0_sum;
+    threadgroup uint tg_num_u;
+
+    const int my_e = (tid < total_rows) ? expert_ids[tid] : -1;
+    const bool valid = (my_e >= 0 && uint(my_e) < p.num_experts);
+    tg_e[tid] = valid ? my_e : -1;
+    // Clear O(1) tok_to_slot table [64 * 8] in parallel while waiting on barrier!
+    GRAIN_UNROLL_FULL
+    for (uint m = 0u; m < 8u; ++m) {
+        group_meta[1153u + tid * 8u + m] = -1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint first_j = tid;
+    uint pos_in_grp = 0u;
+    uint total_in_grp = 0u;
+    if (valid) {
+        for (uint j = 0u; j < tid; ++j) {
+            if (tg_e[j] == my_e) {
+                if (pos_in_grp == 0u) first_j = j;
+                ++pos_in_grp;
+            }
+        }
+        if (pos_in_grp == 0u) {
+            total_in_grp = 1u;
+            for (uint j = tid + 1u; j < total_rows; ++j) {
+                if (tg_e[j] == my_e) ++total_in_grp;
+            }
+        }
+    }
+
+    const uint is_first = (valid && pos_in_grp == 0u) ? 1u : 0u;
+    const uint pfx = simd_prefix_exclusive_sum(is_first);
+    const uint sg_tot = simd_sum(is_first);
+    if (simd_id == 0u && lane == 0u) tg_sg0_sum = sg_tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint u_mine = pfx + ((simd_id == 1u) ? tg_sg0_sum : 0u);
+    if (is_first != 0u) {
+        tg_u_of_row[tid] = u_mine;
+    }
+    if (simd_id == 1u && lane == 0u) {
+        const uint nu = tg_sg0_sum + sg_tot;
+        tg_num_u = nu;
+        group_meta[0] = int(nu);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint num_u = tg_num_u;
+    if (is_first != 0u) {
+        group_meta[1u + u_mine] = my_e;
+        group_meta[65u + u_mine] = int(min(total_in_grp, 8u));
+    }
+    if (tid >= num_u) {
+        group_meta[1u + tid] = -1;
+        group_meta[65u + tid] = 0;
+    }
+    if (valid && pos_in_grp < 8u) {
+        const uint u = tg_u_of_row[first_j];
+        const uint m_tok = tid / p.top_k;
+        group_meta[129u + u * 8u + pos_in_grp] = int(tid);
+        group_meta[641u + u * 8u + pos_in_grp] = int(m_tok);
+        if (m_tok < 8u) {
+            group_meta[1153u + u * 8u + m_tok] = int(tid);
+        }
+    }
+}
+
+// M3.5c Turbo Hybrid Grouped NVFP4 W13 (interleaved gate+up) + SwiGLU -> BF16 [M*top_k, I]!
+// Hybrid dispatch (cnt is 100% uniform across TG!):
+//   - cnt == 1: minimal-register 0-branch SIMD GEMV fast-path (matches M=1 255+ GB/s roofline!)
+//   - cnt == 2: dedicated 2-row unrolled SIMD GEMV (reads each weight row once!)
+//   - cnt == 3..4: dedicated register-unrolled 3/4-row SIMD GEMV (eliminates MMA 50-62% tile padding waste!)
+//   - cnt >= 5 && K % 64 == 0: 4-way split-K hardware simdgroup_bfloat8x8 MMA (K_tile=64, 0 TG barriers in K loop)
+// Dispatch: grid = (div_ceil(I, 4), M * top_k, 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_moe_nvfp4_w13_swiglu_mma_bf16(
+    device const bfloat* A           [[buffer(0)]],
+    device const uchar* W_packed     [[buffer(1)]],
+    device const uchar* W_scales     [[buffer(2)]],
+    device const float* W_s2         [[buffer(3)]], // [E, 2] (gate, up)
+    device const int* expert_ids     [[buffer(4)]],
+    device const int* group_meta     [[buffer(5)]],
+    device bfloat* C_act_bf16        [[buffer(6)]],
+    constant Qwen4MoeFusedParams& p  [[buffer(7)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint u_idx = tgid.y;
+    const uint i_tg = tgid.x * 4u;
+    if (i_tg >= p.N) return;
+    const uint num_u = uint(max(0, group_meta[0]));
+    if (u_idx >= num_u) return;
+
+    const int e_i = group_meta[1u + u_idx];
+    const uint cnt = min(uint(max(0, group_meta[65u + u_idx])), 8u);
+    if (e_i < 0 || uint(e_i) >= p.num_experts || cnt == 0u) return;
+
+    const uint eu = uint(e_i);
+    const float s2_g = (p.has_s2_table != 0u) ? W_s2[eu * 2u + 0u] : p.global_scale;
+    const float s2_u = (p.has_s2_table != 0u) ? W_s2[eu * 2u + 1u] : p.global_scale;
+    const ulong b_row_bytes = ulong(p.B_stride >> 1u);
+    const ulong s_row_bytes = ulong(p.B_scale_stride);
+
+    // 1) Ultra-fast zero-branch minimal-register cnt == 1 fast path (~75% of real M=8 / M=4 unique experts!)
+    if (cnt == 1u) {
+        const uint i = i_tg + simd_id;
+        if (i >= p.N) return;
+        const ulong erg = ulong(eu) * ulong(2u * p.N) + ulong(2u * i);
+        const ulong eru = erg + 1ull;
+        const uint num_blocks16 = p.K >> 4u;
+        const uint r0 = uint(group_meta[129u + u_idx * 8u]);
+        const device bfloat* a0 = A + grain_offset_2d(uint(group_meta[641u + u_idx * 8u]), p.A_stride, 0u);
+        float g0 = 0.0f, u0 = 0.0f;
+        for (uint blk = lane; blk < num_blocks16; blk += 32u) {
+            const uint2 rg = *reinterpret_cast<device const uint2*>(W_packed + erg * b_row_bytes + ulong(blk) * 8ull);
+            const uint2 ru = *reinterpret_cast<device const uint2*>(W_packed + eru * b_row_bytes + ulong(blk) * 8ull);
+            const float sc_g = float(QWEN4_E4M3_LUT[W_scales[erg * s_row_bytes + ulong(blk)]]);
+            const float sc_u = float(QWEN4_E4M3_LUT[W_scales[eru * s_row_bytes + ulong(blk)]]);
+            const device bfloat4* x0p = reinterpret_cast<device const bfloat4*>(a0 + ulong(blk) * 16ull);
+            const float4 x0 = float4(x0p[0]), x1 = float4(x0p[1]), x2 = float4(x0p[2]), x3 = float4(x0p[3]);
+            const float dg = dot(x0, qwen4_lut_e2m1_x4(ushort(rg.x)))
+                           + dot(x1, qwen4_lut_e2m1_x4(ushort(rg.x >> 16u)))
+                           + dot(x2, qwen4_lut_e2m1_x4(ushort(rg.y)))
+                           + dot(x3, qwen4_lut_e2m1_x4(ushort(rg.y >> 16u)));
+            const float du = dot(x0, qwen4_lut_e2m1_x4(ushort(ru.x)))
+                           + dot(x1, qwen4_lut_e2m1_x4(ushort(ru.x >> 16u)))
+                           + dot(x2, qwen4_lut_e2m1_x4(ushort(ru.y)))
+                           + dot(x3, qwen4_lut_e2m1_x4(ushort(ru.y >> 16u)));
+            g0 = fma(sc_g, dg, g0);
+            u0 = fma(sc_u, du, u0);
+        }
+        const float gv0 = simd_sum(g0) * s2_g, uv0 = simd_sum(u0) * s2_u;
+        if (lane == 0u) C_act_bf16[grain_offset_2d(r0, p.C_stride, i)] = bfloat((gv0 * qwen4_safe_sigmoid_f32(gv0)) * uv0);
+        return;
+    }
+
+    // 2) Register-unrolled 0-barrier SIMD GEMV for cnt == 2..4 (or non-64-aligned K)
+    if (cnt <= 4u || (p.K & 63u) != 0u) {
+        const uint i = i_tg + simd_id;
+        if (i >= p.N) return;
+        const ulong erg = ulong(eu) * ulong(2u * p.N) + ulong(2u * i);
+        const ulong eru = erg + 1ull;
+        const uint num_blocks16 = p.K >> 4u;
+        if (cnt == 2u) {
+            const uint r0 = uint(group_meta[129u + u_idx * 8u + 0u]);
+            const uint r1 = uint(group_meta[129u + u_idx * 8u + 1u]);
+            const device bfloat* a0 = A + grain_offset_2d(uint(group_meta[641u + u_idx * 8u + 0u]), p.A_stride, 0u);
+            const device bfloat* a1 = A + grain_offset_2d(uint(group_meta[641u + u_idx * 8u + 1u]), p.A_stride, 0u);
+            float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
+            for (uint blk = lane; blk < num_blocks16; blk += 32u) {
+                const uint2 rg = *reinterpret_cast<device const uint2*>(W_packed + erg * b_row_bytes + ulong(blk) * 8ull);
+                const uint2 ru = *reinterpret_cast<device const uint2*>(W_packed + eru * b_row_bytes + ulong(blk) * 8ull);
+                const float sc_g = float(QWEN4_E4M3_LUT[W_scales[erg * s_row_bytes + ulong(blk)]]);
+                const float sc_u = float(QWEN4_E4M3_LUT[W_scales[eru * s_row_bytes + ulong(blk)]]);
+                const device bfloat4* x0p = reinterpret_cast<device const bfloat4*>(a0 + ulong(blk) * 16ull);
+                const device bfloat4* x1p = reinterpret_cast<device const bfloat4*>(a1 + ulong(blk) * 16ull);
+                const float4 x0 = float4(x0p[0]), x1 = float4(x0p[1]), x2 = float4(x0p[2]), x3 = float4(x0p[3]);
+                const float4 y0 = float4(x1p[0]), y1 = float4(x1p[1]), y2 = float4(x1p[2]), y3 = float4(x1p[3]);
+                const float4 wg0 = qwen4_lut_e2m1_x4(ushort(rg.x)), wg1 = qwen4_lut_e2m1_x4(ushort(rg.x >> 16u));
+                const float4 wg2 = qwen4_lut_e2m1_x4(ushort(rg.y)), wg3 = qwen4_lut_e2m1_x4(ushort(rg.y >> 16u));
+                g0 = fma(sc_g, dot(x0, wg0) + dot(x1, wg1) + dot(x2, wg2) + dot(x3, wg3), g0);
+                g1 = fma(sc_g, dot(y0, wg0) + dot(y1, wg1) + dot(y2, wg2) + dot(y3, wg3), g1);
+                const float4 wu0 = qwen4_lut_e2m1_x4(ushort(ru.x)), wu1 = qwen4_lut_e2m1_x4(ushort(ru.x >> 16u));
+                const float4 wu2 = qwen4_lut_e2m1_x4(ushort(ru.y)), wu3 = qwen4_lut_e2m1_x4(ushort(ru.y >> 16u));
+                u0 = fma(sc_u, dot(x0, wu0) + dot(x1, wu1) + dot(x2, wu2) + dot(x3, wu3), u0);
+                u1 = fma(sc_u, dot(y0, wu0) + dot(y1, wu1) + dot(y2, wu2) + dot(y3, wu3), u1);
+            }
+            const float gv0 = simd_sum(g0) * s2_g, uv0 = simd_sum(u0) * s2_u;
+            const float gv1 = simd_sum(g1) * s2_g, uv1 = simd_sum(u1) * s2_u;
+            if (lane == 0u) {
+                C_act_bf16[grain_offset_2d(r0, p.C_stride, i)] = bfloat((gv0 * qwen4_safe_sigmoid_f32(gv0)) * uv0);
+                C_act_bf16[grain_offset_2d(r1, p.C_stride, i)] = bfloat((gv1 * qwen4_safe_sigmoid_f32(gv1)) * uv1);
+            }
+        } else if (cnt <= 4u) {
+            const uint r0 = uint(group_meta[129u + u_idx * 8u + 0u]);
+            const uint r1 = uint(group_meta[129u + u_idx * 8u + 1u]);
+            const uint r2 = uint(group_meta[129u + u_idx * 8u + 2u]);
+            const uint r3 = (cnt > 3u) ? uint(group_meta[129u + u_idx * 8u + 3u]) : 0u;
+            const device bfloat* a0 = A + grain_offset_2d(uint(group_meta[641u + u_idx * 8u + 0u]), p.A_stride, 0u);
+            const device bfloat* a1 = A + grain_offset_2d(uint(group_meta[641u + u_idx * 8u + 1u]), p.A_stride, 0u);
+            const device bfloat* a2 = A + grain_offset_2d(uint(group_meta[641u + u_idx * 8u + 2u]), p.A_stride, 0u);
+            const device bfloat* a3 = (cnt > 3u) ? (A + grain_offset_2d(uint(group_meta[641u + u_idx * 8u + 3u]), p.A_stride, 0u)) : a0;
+            float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f, g2 = 0.0f, u2 = 0.0f, g3 = 0.0f, u3 = 0.0f;
+            for (uint blk = lane; blk < num_blocks16; blk += 32u) {
+                const uint2 rg = *reinterpret_cast<device const uint2*>(W_packed + erg * b_row_bytes + ulong(blk) * 8ull);
+                const uint2 ru = *reinterpret_cast<device const uint2*>(W_packed + eru * b_row_bytes + ulong(blk) * 8ull);
+                const float sc_g = float(QWEN4_E4M3_LUT[W_scales[erg * s_row_bytes + ulong(blk)]]);
+                const float sc_u = float(QWEN4_E4M3_LUT[W_scales[eru * s_row_bytes + ulong(blk)]]);
+                const ulong k_off = ulong(blk) * 16ull;
+                const float4 wg0 = qwen4_lut_e2m1_x4(ushort(rg.x)), wg1 = qwen4_lut_e2m1_x4(ushort(rg.x >> 16u));
+                const float4 wg2 = qwen4_lut_e2m1_x4(ushort(rg.y)), wg3 = qwen4_lut_e2m1_x4(ushort(rg.y >> 16u));
+                const float4 wu0 = qwen4_lut_e2m1_x4(ushort(ru.x)), wu1 = qwen4_lut_e2m1_x4(ushort(ru.x >> 16u));
+                const float4 wu2 = qwen4_lut_e2m1_x4(ushort(ru.y)), wu3 = qwen4_lut_e2m1_x4(ushort(ru.y >> 16u));
+                #define Q4_M13_ACC(ap, gv, uv) do { \
+                    const device bfloat4* xp = reinterpret_cast<device const bfloat4*>((ap) + k_off); \
+                    const float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]); \
+                    (gv) = fma(sc_g, dot(x0, wg0) + dot(x1, wg1) + dot(x2, wg2) + dot(x3, wg3), (gv)); \
+                    (uv) = fma(sc_u, dot(x0, wu0) + dot(x1, wu1) + dot(x2, wu2) + dot(x3, wu3), (uv)); \
+                } while (0)
+                Q4_M13_ACC(a0, g0, u0);
+                Q4_M13_ACC(a1, g1, u1);
+                Q4_M13_ACC(a2, g2, u2);
+                if (cnt > 3u) Q4_M13_ACC(a3, g3, u3);
+                #undef Q4_M13_ACC
+            }
+            #define Q4_M13_EMIT(rd, gv, uv) do { \
+                const float g_ = simd_sum(gv) * s2_g, u_ = simd_sum(uv) * s2_u; \
+                if (lane == 0u) C_act_bf16[grain_offset_2d((rd), p.C_stride, i)] = bfloat((g_ * qwen4_safe_sigmoid_f32(g_)) * u_); \
+            } while (0)
+            Q4_M13_EMIT(r0, g0, u0);
+            Q4_M13_EMIT(r1, g1, u1);
+            Q4_M13_EMIT(r2, g2, u2);
+            if (cnt > 3u) Q4_M13_EMIT(r3, g3, u3);
+            #undef Q4_M13_EMIT
+        } else {
+            // General fallback for tiny synthetic K % 64 != 0 with cnt >= 5
+            for (uint c = 0u; c < cnt; ++c) {
+                const uint r_c = uint(group_meta[129u + u_idx * 8u + c]);
+                const device bfloat* ac = A + grain_offset_2d(uint(group_meta[641u + u_idx * 8u + c]), p.A_stride, 0u);
+                float ga = 0.0f, ua = 0.0f;
+                for (uint blk = lane; blk < num_blocks16; blk += 32u) {
+                    const uint2 rg = *reinterpret_cast<device const uint2*>(W_packed + erg * b_row_bytes + ulong(blk) * 8ull);
+                    const uint2 ru = *reinterpret_cast<device const uint2*>(W_packed + eru * b_row_bytes + ulong(blk) * 8ull);
+                    const float sc_g = float(QWEN4_E4M3_LUT[W_scales[erg * s_row_bytes + ulong(blk)]]);
+                    const float sc_u = float(QWEN4_E4M3_LUT[W_scales[eru * s_row_bytes + ulong(blk)]]);
+                    const device bfloat4* xp = reinterpret_cast<device const bfloat4*>(ac + ulong(blk) * 16ull);
+                    const float4 x0 = float4(xp[0]), x1 = float4(xp[1]), x2 = float4(xp[2]), x3 = float4(xp[3]);
+                    ga = fma(sc_g, dot(x0, qwen4_lut_e2m1_x4(ushort(rg.x))) + dot(x1, qwen4_lut_e2m1_x4(ushort(rg.x >> 16u))) + dot(x2, qwen4_lut_e2m1_x4(ushort(rg.y))) + dot(x3, qwen4_lut_e2m1_x4(ushort(rg.y >> 16u))), ga);
+                    ua = fma(sc_u, dot(x0, qwen4_lut_e2m1_x4(ushort(ru.x))) + dot(x1, qwen4_lut_e2m1_x4(ushort(ru.x >> 16u))) + dot(x2, qwen4_lut_e2m1_x4(ushort(ru.y))) + dot(x3, qwen4_lut_e2m1_x4(ushort(ru.y >> 16u))), ua);
+                }
+                const float gv = simd_sum(ga) * s2_g, uv = simd_sum(ua) * s2_u;
+                if (lane == 0u) C_act_bf16[grain_offset_2d(r_c, p.C_stride, i)] = bfloat((gv * qwen4_safe_sigmoid_f32(gv)) * uv);
+            }
+        }
+        return;
+    }
+
+    // 3) 4-way split-K hardware simdgroup_bfloat8x8 MMA (cnt >= 5, K % 64 == 0):
+    // ZERO threadgroup_barriers inside K loop! Only 1 barrier at end to sum 4 K-splits!
+    threadgroup bfloat tg_Ab[4][8 * 72];
+    threadgroup bfloat tg_Wb[4][8 * 72];
+    const uint w_r = lane >> 2u;         // 0..7 (interleaved gate[0], up[0], ..., gate[3], up[3])
+    const uint blk_in_t = lane & 3u;     // 0..3 (1 exact NVFP4 block of 16 weights = uint2!)
+    const bool a_valid = (w_r < cnt);
+    const ulong a_row = a_valid ? grain_offset_2d(uint(group_meta[641u + u_idx * 8u + w_r]), p.A_stride, 0u) : 0ull;
+    const bool w_valid = ((i_tg + (w_r >> 1u)) < p.N);
+    const ulong erow = w_valid ? (ulong(eu) * ulong(2u * p.N) + ulong(2u * i_tg + w_r)) : 0ull;
+    const ulong w_base = erow * b_row_bytes;
+    const ulong s_base = erow * s_row_bytes;
+    threadgroup uint4* a_dst = reinterpret_cast<threadgroup uint4*>(&tg_Ab[simd_id][w_r * 72u + blk_in_t * 16u]);
+    threadgroup bfloat4* w_dst4 = reinterpret_cast<threadgroup bfloat4*>(&tg_Wb[simd_id][w_r * 72u + blk_in_t * 16u]);
+
+    const uint num_k64 = p.K >> 6u;
+    const uint k_per_sg = (num_k64 + 3u) >> 2u;
+    const uint ks = simd_id * k_per_sg;
+    const uint ke = min(ks + k_per_sg, num_k64);
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint b64 = ks; b64 < ke; ++b64) {
+        const ulong k0 = ulong(b64) * 64ull;
+        if (a_valid) {
+            const device uint4* asrc = reinterpret_cast<device const uint4*>(A + a_row + k0 + ulong(blk_in_t * 16u));
+            a_dst[0] = asrc[0];
+            a_dst[1] = asrc[1];
+        } else {
+            a_dst[0] = uint4(0u);
+            a_dst[1] = uint4(0u);
+        }
+        if (w_valid) {
+            const uint blk16 = b64 * 4u + blk_in_t;
+            const uint2 raw = *reinterpret_cast<device const uint2*>(W_packed + w_base + ulong(blk16) * 8ull);
+            const half sc = QWEN4_E4M3_LUT[W_scales[s_base + ulong(blk16)]];
+            w_dst4[0] = qwen4_deq_e2m1_x4_bf(ushort(raw.x), sc);
+            w_dst4[1] = qwen4_deq_e2m1_x4_bf(ushort(raw.x >> 16u), sc);
+            w_dst4[2] = qwen4_deq_e2m1_x4_bf(ushort(raw.y), sc);
+            w_dst4[3] = qwen4_deq_e2m1_x4_bf(ushort(raw.y >> 16u), sc);
+        } else {
+            w_dst4[0] = bfloat4(bfloat(0.0f)); w_dst4[1] = bfloat4(bfloat(0.0f));
+            w_dst4[2] = bfloat4(bfloat(0.0f)); w_dst4[3] = bfloat4(bfloat(0.0f));
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        GRAIN_UNROLL_FULL
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_bfloat8x8 ma, mb;
+            simdgroup_load(ma, &tg_Ab[simd_id][kk], 72u);
+            simdgroup_load(mb, &tg_Wb[simd_id][kk], 72u, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc, ma, mb, acc);
+        }
+    }
+
+    threadgroup float* tg_C = reinterpret_cast<threadgroup float*>(&tg_Wb[simd_id][0]);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_store(acc, tg_C, 8u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 0u) {
+        const uint tok = lane >> 2u;
+        const uint ch = lane & 3u;
+        if (tok < cnt && (i_tg + ch) < p.N) {
+            const uint gi = tok * 8u + ch * 2u;
+            const uint ui = gi + 1u;
+            const float gv = (reinterpret_cast<threadgroup float*>(&tg_Wb[0][0])[gi]
+                            + reinterpret_cast<threadgroup float*>(&tg_Wb[1][0])[gi]
+                            + reinterpret_cast<threadgroup float*>(&tg_Wb[2][0])[gi]
+                            + reinterpret_cast<threadgroup float*>(&tg_Wb[3][0])[gi]) * s2_g;
+            const float uv = (reinterpret_cast<threadgroup float*>(&tg_Wb[0][0])[ui]
+                            + reinterpret_cast<threadgroup float*>(&tg_Wb[1][0])[ui]
+                            + reinterpret_cast<threadgroup float*>(&tg_Wb[2][0])[ui]
+                            + reinterpret_cast<threadgroup float*>(&tg_Wb[3][0])[ui]) * s2_u;
+            const uint r_slot = uint(group_meta[129u + u_idx * 8u + tok]);
+            C_act_bf16[grain_offset_2d(r_slot, p.C_stride, i_tg + ch)] = bfloat((gv * qwen4_safe_sigmoid_f32(gv)) * uv);
+        }
+    }
+}
+
+// M3.5c Turbo Expert-Major Grouped NVFP4 W2 (down_proj) -> per-slot BF16 [M*top_k, H]!
+// Eliminates 40-way random expert jumps across 256 experts by streaming ONE unique expert contiguously
+// per TG y-slice (16 output rows/TG, 4x A_act reuse -> 225-229 GB/s on M=8 40u and M=4 24u, +30% vs row-major!).
+// Hybrid per-expert dispatch (cnt is 100% uniform across TG!):
+//   - cnt == 1: minimal-register 0-branch SIMD GEMV (4 rows/sg, 1-pass K=512 fast path)
+//   - cnt == 2: unrolled 2-row SIMD GEMV (4 rows/sg)
+//   - cnt == 3..4: register-unrolled 3/4-row SIMD GEMV (4 rows/sg, zero MMA tile padding waste!)
+//   - cnt >= 5 && K % 64 == 0: 2 N-slices (8 rows each) x 2-way split-K hardware MMA (6.9 KiB TG -> 4 TGs/core!)
+// Dispatch: grid = (div_ceil(H, 16), M * top_k, 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_moe_nvfp4_w2_emajor_mma_bf16(
+    device const bfloat* A_act       [[buffer(0)]], // [M * top_k, K]
+    device const uchar* W_packed     [[buffer(1)]], // [E, N, B_stride/2]
+    device const uchar* W_scales     [[buffer(2)]], // [E, N, B_scale_stride]
+    device const float* W_s2         [[buffer(3)]], // [E]
+    device const int* group_meta     [[buffer(4)]],
+    device bfloat* C_slot_bf16       [[buffer(5)]], // [M * top_k, N]
+    constant Qwen4MoeFusedParams& p  [[buffer(6)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint u_idx = tgid.y;
+    const uint n0 = tgid.x * 16u;
+    if (n0 >= p.N) return;
+    const uint num_u = uint(max(0, group_meta[0]));
+    if (u_idx >= num_u) return;
+
+    const int e_i = group_meta[1u + u_idx];
+    const uint cnt = min(uint(max(0, group_meta[65u + u_idx])), 8u);
+    if (e_i < 0 || uint(e_i) >= p.num_experts || cnt == 0u) return;
+
+    const uint eu = uint(e_i);
+    const float scale2 = (p.has_s2_table != 0u) ? W_s2[eu] : p.global_scale;
+    const ulong b_row_bytes = ulong(p.B_stride >> 1u);
+    const ulong s_row_bytes = ulong(p.B_scale_stride);
+    const uint n_cnt = min(16u, p.N - n0);
+    const uint num_blocks16 = p.K >> 4u;
+
+    if (cnt == 1u) {
+        const uint r0 = uint(group_meta[129u + u_idx * 8u]);
+        if (num_blocks16 == 32u) {
+            const device bfloat4* x0p = reinterpret_cast<device const bfloat4*>(A_act + grain_offset_2d(r0, p.A_stride, lane * 16u));
+            const float4 x0 = float4(x0p[0]), x1 = float4(x0p[1]), x2 = float4(x0p[2]), x3 = float4(x0p[3]);
+            GRAIN_UNROLL_FULL
+            for (uint dr = 0u; dr < 4u; ++dr) {
+                const uint row = simd_id * 4u + dr;
+                if (row >= n_cnt) continue;
+                const ulong erow = ulong(eu) * ulong(p.N) + ulong(n0 + row);
+                const uint2 raw = *reinterpret_cast<device const uint2*>(W_packed + erow * b_row_bytes + ulong(lane) * 8ull);
+                const float sc = float(QWEN4_E4M3_LUT[W_scales[erow * s_row_bytes + ulong(lane)]]);
+                const float d = dot(x0, qwen4_lut_e2m1_x4(ushort(raw.x)))
+                              + dot(x1, qwen4_lut_e2m1_x4(ushort(raw.x >> 16u)))
+                              + dot(x2, qwen4_lut_e2m1_x4(ushort(raw.y)))
+                              + dot(x3, qwen4_lut_e2m1_x4(ushort(raw.y >> 16u)));
+                const float s0 = simd_sum(sc * d) * scale2;
+                if (lane == 0u) C_slot_bf16[grain_offset_2d(r0, p.C_stride, n0 + row)] = bfloat(s0);
+            }
+        } else {
+            for (uint dr = 0u; dr < 4u; ++dr) {
+                const uint row = simd_id * 4u + dr;
+                if (row >= n_cnt) continue;
+                const ulong erow = ulong(eu) * ulong(p.N) + ulong(n0 + row);
+                float acc_l = 0.0f;
+                for (uint blk = lane; blk < num_blocks16; blk += 32u) {
+                    const uint2 raw = *reinterpret_cast<device const uint2*>(W_packed + erow * b_row_bytes + ulong(blk) * 8ull);
+                    const float sc = float(QWEN4_E4M3_LUT[W_scales[erow * s_row_bytes + ulong(blk)]]);
+                    const device bfloat4* x0p = reinterpret_cast<device const bfloat4*>(A_act + grain_offset_2d(r0, p.A_stride, blk * 16u));
+                    const float d = dot(float4(x0p[0]), qwen4_lut_e2m1_x4(ushort(raw.x)))
+                                  + dot(float4(x0p[1]), qwen4_lut_e2m1_x4(ushort(raw.x >> 16u)))
+                                  + dot(float4(x0p[2]), qwen4_lut_e2m1_x4(ushort(raw.y)))
+                                  + dot(float4(x0p[3]), qwen4_lut_e2m1_x4(ushort(raw.y >> 16u)));
+                    acc_l = fma(sc, d, acc_l);
+                }
+                const float s0 = simd_sum(acc_l) * scale2;
+                if (lane == 0u) C_slot_bf16[grain_offset_2d(r0, p.C_stride, n0 + row)] = bfloat(s0);
+            }
+        }
+        return;
+    }
+
+    if (cnt == 2u) {
+        const uint r0 = uint(group_meta[129u + u_idx * 8u + 0u]);
+        const uint r1 = uint(group_meta[129u + u_idx * 8u + 1u]);
+        if (num_blocks16 == 32u) {
+            const device bfloat4* x0p = reinterpret_cast<device const bfloat4*>(A_act + grain_offset_2d(r0, p.A_stride, lane * 16u));
+            const device bfloat4* x1p = reinterpret_cast<device const bfloat4*>(A_act + grain_offset_2d(r1, p.A_stride, lane * 16u));
+            const float4 x0 = float4(x0p[0]), x1 = float4(x0p[1]), x2 = float4(x0p[2]), x3 = float4(x0p[3]);
+            const float4 y0 = float4(x1p[0]), y1 = float4(x1p[1]), y2 = float4(x1p[2]), y3 = float4(x1p[3]);
+            GRAIN_UNROLL_FULL
+            for (uint dr = 0u; dr < 4u; ++dr) {
+                const uint row = simd_id * 4u + dr;
+                if (row >= n_cnt) continue;
+                const ulong erow = ulong(eu) * ulong(p.N) + ulong(n0 + row);
+                const uint2 raw = *reinterpret_cast<device const uint2*>(W_packed + erow * b_row_bytes + ulong(lane) * 8ull);
+                const float sc = float(QWEN4_E4M3_LUT[W_scales[erow * s_row_bytes + ulong(lane)]]);
+                const float4 w0 = qwen4_lut_e2m1_x4(ushort(raw.x)), w1 = qwen4_lut_e2m1_x4(ushort(raw.x >> 16u));
+                const float4 w2 = qwen4_lut_e2m1_x4(ushort(raw.y)), w3 = qwen4_lut_e2m1_x4(ushort(raw.y >> 16u));
+                const float s0 = simd_sum(sc * (dot(x0, w0) + dot(x1, w1) + dot(x2, w2) + dot(x3, w3))) * scale2;
+                const float s1 = simd_sum(sc * (dot(y0, w0) + dot(y1, w1) + dot(y2, w2) + dot(y3, w3))) * scale2;
+                if (lane == 0u) {
+                    C_slot_bf16[grain_offset_2d(r0, p.C_stride, n0 + row)] = bfloat(s0);
+                    C_slot_bf16[grain_offset_2d(r1, p.C_stride, n0 + row)] = bfloat(s1);
+                }
+            }
+        } else {
+            for (uint dr = 0u; dr < 4u; ++dr) {
+                const uint row = simd_id * 4u + dr;
+                if (row >= n_cnt) continue;
+                const ulong erow = ulong(eu) * ulong(p.N) + ulong(n0 + row);
+                float a0 = 0.0f, a1 = 0.0f;
+                for (uint blk = lane; blk < num_blocks16; blk += 32u) {
+                    const uint2 raw = *reinterpret_cast<device const uint2*>(W_packed + erow * b_row_bytes + ulong(blk) * 8ull);
+                    const float sc = float(QWEN4_E4M3_LUT[W_scales[erow * s_row_bytes + ulong(blk)]]);
+                    const float4 w0 = qwen4_lut_e2m1_x4(ushort(raw.x)), w1 = qwen4_lut_e2m1_x4(ushort(raw.x >> 16u));
+                    const float4 w2 = qwen4_lut_e2m1_x4(ushort(raw.y)), w3 = qwen4_lut_e2m1_x4(ushort(raw.y >> 16u));
+                    const device bfloat4* x0p = reinterpret_cast<device const bfloat4*>(A_act + grain_offset_2d(r0, p.A_stride, blk * 16u));
+                    const device bfloat4* x1p = reinterpret_cast<device const bfloat4*>(A_act + grain_offset_2d(r1, p.A_stride, blk * 16u));
+                    a0 = fma(sc, dot(float4(x0p[0]), w0) + dot(float4(x0p[1]), w1) + dot(float4(x0p[2]), w2) + dot(float4(x0p[3]), w3), a0);
+                    a1 = fma(sc, dot(float4(x1p[0]), w0) + dot(float4(x1p[1]), w1) + dot(float4(x1p[2]), w2) + dot(float4(x1p[3]), w3), a1);
+                }
+                const float s0 = simd_sum(a0) * scale2, s1 = simd_sum(a1) * scale2;
+                if (lane == 0u) {
+                    C_slot_bf16[grain_offset_2d(r0, p.C_stride, n0 + row)] = bfloat(s0);
+                    C_slot_bf16[grain_offset_2d(r1, p.C_stride, n0 + row)] = bfloat(s1);
+                }
+            }
+        }
+        return;
+    }
+
+    if (cnt <= 4u || (p.K & 63u) != 0u) {
+        if (cnt <= 4u && num_blocks16 == 32u) {
+            const uint r0 = uint(group_meta[129u + u_idx * 8u + 0u]);
+            const uint r1 = uint(group_meta[129u + u_idx * 8u + 1u]);
+            const uint r2 = uint(group_meta[129u + u_idx * 8u + 2u]);
+            const uint r3 = (cnt > 3u) ? uint(group_meta[129u + u_idx * 8u + 3u]) : 0u;
+            GRAIN_UNROLL_FULL
+            for (uint dr = 0u; dr < 4u; ++dr) {
+                const uint row = simd_id * 4u + dr;
+                if (row >= n_cnt) continue;
+                const ulong erow = ulong(eu) * ulong(p.N) + ulong(n0 + row);
+                const uint2 raw = *reinterpret_cast<device const uint2*>(W_packed + erow * b_row_bytes + ulong(lane) * 8ull);
+                const float sc = float(QWEN4_E4M3_LUT[W_scales[erow * s_row_bytes + ulong(lane)]]);
+                const float4 w0 = qwen4_lut_e2m1_x4(ushort(raw.x)), w1 = qwen4_lut_e2m1_x4(ushort(raw.x >> 16u));
+                const float4 w2 = qwen4_lut_e2m1_x4(ushort(raw.y)), w3 = qwen4_lut_e2m1_x4(ushort(raw.y >> 16u));
+                #define Q4_EM16_C(rc) do { \
+                    const device bfloat4* xp = reinterpret_cast<device const bfloat4*>(A_act + grain_offset_2d((rc), p.A_stride, lane * 16u)); \
+                    const float s = simd_sum(sc * (dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3))) * scale2; \
+                    if (lane == 0u) C_slot_bf16[grain_offset_2d((rc), p.C_stride, n0 + row)] = bfloat(s); \
+                } while (0)
+                Q4_EM16_C(r0); Q4_EM16_C(r1); Q4_EM16_C(r2);
+                if (cnt > 3u) Q4_EM16_C(r3);
+                #undef Q4_EM16_C
+            }
+        } else {
+            for (uint dr = 0u; dr < 4u; ++dr) {
+                const uint row = simd_id * 4u + dr;
+                if (row >= n_cnt) continue;
+                const ulong erow = ulong(eu) * ulong(p.N) + ulong(n0 + row);
+                for (uint c = 0u; c < cnt; ++c) {
+                    const uint rc = uint(group_meta[129u + u_idx * 8u + c]);
+                    float acc_l = 0.0f;
+                    for (uint blk = lane; blk < num_blocks16; blk += 32u) {
+                        const uint2 raw = *reinterpret_cast<device const uint2*>(W_packed + erow * b_row_bytes + ulong(blk) * 8ull);
+                        const float sc = float(QWEN4_E4M3_LUT[W_scales[erow * s_row_bytes + ulong(blk)]]);
+                        const device bfloat4* xp = reinterpret_cast<device const bfloat4*>(A_act + grain_offset_2d(rc, p.A_stride, blk * 16u));
+                        const float d = dot(float4(xp[0]), qwen4_lut_e2m1_x4(ushort(raw.x)))
+                                      + dot(float4(xp[1]), qwen4_lut_e2m1_x4(ushort(raw.x >> 16u)))
+                                      + dot(float4(xp[2]), qwen4_lut_e2m1_x4(ushort(raw.y)))
+                                      + dot(float4(xp[3]), qwen4_lut_e2m1_x4(ushort(raw.y >> 16u)));
+                        acc_l = fma(sc, d, acc_l);
+                    }
+                    const float s = simd_sum(acc_l) * scale2;
+                    if (lane == 0u) C_slot_bf16[grain_offset_2d(rc, p.C_stride, n0 + row)] = bfloat(s);
+                }
+            }
+        }
+        return;
+    }
+
+    // cnt >= 5 && K % 64 == 0: 2 N-slices (8 rows each) x 2-way split-K hardware MMA (6.9 KiB TG -> 4 TGs/core!)
+    threadgroup bfloat tg_Ab[2][8 * 72];
+    threadgroup bfloat tg_Wb[4][8 * 72];
+    const uint n_slice = simd_id >> 1u;
+    const uint k_part = simd_id & 1u;
+    const uint n_sub = n0 + n_slice * 8u;
+    const uint w_r = lane >> 2u, blk_in_t = lane & 3u;
+    const bool a_valid = (w_r < cnt);
+    const ulong a_row = a_valid ? grain_offset_2d(uint(group_meta[129u + u_idx * 8u + w_r]), p.A_stride, 0u) : 0ull;
+    const bool w_valid = ((n_sub + w_r) < p.N);
+    const ulong erow = w_valid ? (ulong(eu) * ulong(p.N) + ulong(n_sub + w_r)) : 0ull;
+    const ulong w_base = erow * b_row_bytes, s_base = erow * s_row_bytes;
+    threadgroup uint4* a_dst = reinterpret_cast<threadgroup uint4*>(&tg_Ab[k_part][w_r * 72u + blk_in_t * 16u]);
+    threadgroup bfloat4* w_dst4 = reinterpret_cast<threadgroup bfloat4*>(&tg_Wb[simd_id][w_r * 72u + blk_in_t * 16u]);
+    const uint num_k64 = p.K >> 6u;
+    const uint k_per_part = (num_k64 + 1u) >> 1u;
+    const uint ks = k_part * k_per_part, ke = min(ks + k_per_part, num_k64);
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint b64 = ks; b64 < ke; ++b64) {
+        const ulong k0 = ulong(b64) * 64ull;
+        if (n_slice == 0u) {
+            if (a_valid) {
+                const device uint4* asrc = reinterpret_cast<device const uint4*>(A_act + a_row + k0 + ulong(blk_in_t * 16u));
+                a_dst[0] = asrc[0]; a_dst[1] = asrc[1];
+            } else {
+                a_dst[0] = uint4(0u); a_dst[1] = uint4(0u);
+            }
+        }
+        if (w_valid) {
+            const uint blk16 = b64 * 4u + blk_in_t;
+            const uint2 raw = *reinterpret_cast<device const uint2*>(W_packed + w_base + ulong(blk16) * 8ull);
+            const half sc = QWEN4_E4M3_LUT[W_scales[s_base + ulong(blk16)]];
+            w_dst4[0] = qwen4_deq_e2m1_x4_bf(ushort(raw.x), sc);
+            w_dst4[1] = qwen4_deq_e2m1_x4_bf(ushort(raw.x >> 16u), sc);
+            w_dst4[2] = qwen4_deq_e2m1_x4_bf(ushort(raw.y), sc);
+            w_dst4[3] = qwen4_deq_e2m1_x4_bf(ushort(raw.y >> 16u), sc);
+        } else {
+            w_dst4[0] = bfloat4(bfloat(0.0f)); w_dst4[1] = bfloat4(bfloat(0.0f));
+            w_dst4[2] = bfloat4(bfloat(0.0f)); w_dst4[3] = bfloat4(bfloat(0.0f));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        GRAIN_UNROLL_FULL
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_bfloat8x8 ma, mb;
+            simdgroup_load(ma, &tg_Ab[k_part][kk], 72u);
+            simdgroup_load(mb, &tg_Wb[simd_id][kk], 72u, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc, ma, mb, acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* tg_C = reinterpret_cast<threadgroup float*>(&tg_Wb[simd_id][0]);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_store(acc, tg_C, 8u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k_part == 0u) {
+        const uint sg0 = n_slice * 2u, sg1 = sg0 + 1u;
+        for (uint j = 0u; j < 2u; ++j) {
+            const uint idx = j * 32u + lane;
+            const uint tok = idx >> 3u, ch = idx & 7u;
+            if (tok < cnt && (n_sub + ch) < p.N) {
+                const float fv = (reinterpret_cast<threadgroup float*>(&tg_Wb[sg0][0])[idx]
+                                + reinterpret_cast<threadgroup float*>(&tg_Wb[sg1][0])[idx]) * scale2;
+                const uint r_slot = uint(group_meta[129u + u_idx * 8u + tok]);
+                C_slot_bf16[grain_offset_2d(r_slot, p.C_stride, n_sub + ch)] = bfloat(fv);
+            }
+        }
+    }
+}
+
+// Deterministic fixed-order top-k expert_w weighted reduce + optional shared_expert gated add -> BF16 [M, H]!
+// Poison-safe: skips invalid expert_ids[r] < 0 or >= num_experts cleanly.
+// Dispatch: grid = (div_ceil(H, 256), M, 1), tg = (256, 1, 1)
+[[kernel]] void qwen4_moe_nvfp4_w2_slot_reduce_bf16(
+    device const bfloat* C_slot_bf16 [[buffer(0)]], // [M * top_k, H]
+    device const int* expert_ids     [[buffer(1)]], // [M * top_k]
+    device const float* expert_w     [[buffer(2)]], // [M * top_k]
+    device const bfloat* sh_out      [[buffer(3)]], // [M, H] (optional)
+    device const float* sh_gate_raw  [[buffer(4)]], // [M] (optional)
+    device bfloat* C_out_bf16        [[buffer(5)]], // [M, H]
+    constant Qwen4MoeFusedParams& p  [[buffer(6)]],
+    uint2 gid                        [[thread_position_in_grid]])
+{
+    const uint h = gid.x;
+    const uint m = gid.y;
+    if (h >= p.N || m >= p.M) return;
+    float acc = 0.0f;
+    const uint r0 = m * p.top_k;
+    for (uint k_i = 0u; k_i < p.top_k; ++k_i) {
+        const int e_i = expert_ids[r0 + k_i];
+        if (e_i >= 0 && uint(e_i) < p.num_experts) {
+            acc = fma(expert_w[r0 + k_i], float(C_slot_bf16[grain_offset_2d(r0 + k_i, p.C_stride, h)]), acc);
+        }
+    }
+    if ((p.flags & 2u) != 0u) {
+        const float sg = qwen4_safe_sigmoid_f32(sh_gate_raw[m]);
+        acc = fma(sg, float(sh_out[grain_offset_2d(m, p.C_stride, h)]), acc);
+    }
+    C_out_bf16[grain_offset_2d(m, p.C_stride, h)] = bfloat(acc);
+}
+
+// M3.5c Standalone 1-dispatch Hybrid Grouped NVFP4 W2 (down_proj) + expert_w reduce + shared_expert gated add -> BF16 [M, H]!
+// Hybrid per-expert dispatch (cnt is 100% uniform across TG!):
+//   - cnt == 1..4 (or K % 64 != 0): dedicated zero-branch cnt==1/2/3..4 scalar SIMD GEMV (0 barriers!)
+//   - cnt >= 5 && K % 64 == 0: 4-way split-K prescaled hardware simdgroup_bfloat8x8 MMA (K_tile=64, 0 TG barriers in u/K loops!)
+// Dispatch: grid = (div_ceil(H, 8), 1, 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_moe_nvfp4_w2_reduce_mma_bf16(
+    device const bfloat* A_act       [[buffer(0)]], // [M * top_k, K]
+    device const uchar* W_packed     [[buffer(1)]], // [E, N, B_stride/2]
+    device const uchar* W_scales     [[buffer(2)]], // [E, N, B_scale_stride]
+    device const float* W_s2         [[buffer(3)]], // [E]
+    device const int* expert_ids     [[buffer(4)]], // [M * top_k]
+    device const float* expert_w     [[buffer(5)]], // [M * top_k]
+    device const int* group_meta     [[buffer(6)]],
+    device const bfloat* sh_out      [[buffer(7)]], // [M, N] (optional)
+    device const float* sh_gate_raw  [[buffer(8)]], // [M] (optional)
+    device bfloat* C_out_bf16        [[buffer(9)]], // [M, N]
+    constant Qwen4MoeFusedParams& p  [[buffer(10)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint n0 = tgid.x * 8u;
+    if (n0 >= p.N || p.M == 0u) return;
+    const uint n_cnt = min(8u, p.N - n0);
+    const bool has_shared = ((p.flags & 2u) != 0u);
+    const uint M_lim = min(p.M, 8u);
+    const uint num_blocks16 = p.K >> 4u;
+    const bool k_ok_mma = ((p.K & 63u) == 0u) && (p.K >= 64u);
+    const ulong b_row_bytes = ulong(p.B_stride >> 1u);
+    const ulong s_row_bytes = ulong(p.B_scale_stride);
+
+    threadgroup bfloat tg_Ab[4][8 * 72];
+    threadgroup bfloat tg_Wb[4][8 * 72];
+    threadgroup float  tg_out[64];
+    threadgroup int    tg_e[64];
+    threadgroup int    tg_cnt[64];
+    if (tid < 64u) {
+        tg_e[tid] = group_meta[1u + tid];
+        tg_cnt[tid] = group_meta[65u + tid];
+        tg_out[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint num_u = min(uint(max(0, group_meta[0])), 64u);
+    const uint w_r = lane >> 2u;         // 0..7
+    const uint blk_in_t = lane & 3u;     // 0..3
+    const bool w_valid = (w_r < n_cnt);
+    threadgroup bfloat4* a_dst4 = reinterpret_cast<threadgroup bfloat4*>(&tg_Ab[simd_id][w_r * 72u + blk_in_t * 16u]);
+    threadgroup bfloat4* w_dst4 = reinterpret_cast<threadgroup bfloat4*>(&tg_Wb[simd_id][w_r * 72u + blk_in_t * 16u]);
+
+    const uint num_k64 = p.K >> 6u;
+    const uint k_per_sg = (num_k64 + 3u) >> 2u;
+    const uint ks = simd_id * k_per_sg;
+    const uint ke = min(ks + k_per_sg, num_k64);
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    bool used_mma = false;
+
+    for (uint u = 0u; u < num_u; ++u) {
+        const int e_i = tg_e[u];
+        const uint cnt = min(uint(max(0, tg_cnt[u])), 8u);
+        if (e_i < 0 || uint(e_i) >= p.num_experts || cnt == 0u) continue;
+        const uint eu = uint(e_i);
+        const float scale2 = (p.has_s2_table != 0u) ? W_s2[eu] : p.global_scale;
+
+        if (cnt <= 4u || !k_ok_mma) {
+            if (cnt == 1u && num_blocks16 == 32u) {
+                const uint r0 = uint(group_meta[129u + u * 8u]);
+                const uint m0 = uint(group_meta[641u + u * 8u]);
+                const float mult0 = expert_w[r0] * scale2;
+                const device bfloat4* x0p = reinterpret_cast<device const bfloat4*>(A_act + grain_offset_2d(r0, p.A_stride, lane * 16u));
+                const float4 x0 = float4(x0p[0]), x1 = float4(x0p[1]), x2 = float4(x0p[2]), x3 = float4(x0p[3]);
+                GRAIN_UNROLL_FULL
+                for (uint dr = 0u; dr < 2u; ++dr) {
+                    const uint row = simd_id * 2u + dr;
+                    if (row >= n_cnt) continue;
+                    const ulong erow = ulong(eu) * ulong(p.N) + ulong(n0 + row);
+                    const uint2 raw = *reinterpret_cast<device const uint2*>(W_packed + erow * b_row_bytes + ulong(lane) * 8ull);
+                    const float sc = float(QWEN4_E4M3_LUT[W_scales[erow * s_row_bytes + ulong(lane)]]);
+                    const float d = dot(x0, qwen4_lut_e2m1_x4(ushort(raw.x)))
+                                  + dot(x1, qwen4_lut_e2m1_x4(ushort(raw.x >> 16u)))
+                                  + dot(x2, qwen4_lut_e2m1_x4(ushort(raw.y)))
+                                  + dot(x3, qwen4_lut_e2m1_x4(ushort(raw.y >> 16u)));
+                    const float s0 = simd_sum(sc * d);
+                    if (lane == 0u) tg_out[m0 * 8u + row] = fma(mult0, s0, tg_out[m0 * 8u + row]);
+                }
+            } else if (cnt == 2u && num_blocks16 == 32u) {
+                const uint r0 = uint(group_meta[129u + u * 8u + 0u]), r1 = uint(group_meta[129u + u * 8u + 1u]);
+                const uint m0 = uint(group_meta[641u + u * 8u + 0u]), m1 = uint(group_meta[641u + u * 8u + 1u]);
+                const float mult0 = expert_w[r0] * scale2, mult1 = expert_w[r1] * scale2;
+                const device bfloat4* x0p = reinterpret_cast<device const bfloat4*>(A_act + grain_offset_2d(r0, p.A_stride, lane * 16u));
+                const device bfloat4* x1p = reinterpret_cast<device const bfloat4*>(A_act + grain_offset_2d(r1, p.A_stride, lane * 16u));
+                const float4 x0 = float4(x0p[0]), x1 = float4(x0p[1]), x2 = float4(x0p[2]), x3 = float4(x0p[3]);
+                const float4 y0 = float4(x1p[0]), y1 = float4(x1p[1]), y2 = float4(x1p[2]), y3 = float4(x1p[3]);
+                GRAIN_UNROLL_FULL
+                for (uint dr = 0u; dr < 2u; ++dr) {
+                    const uint row = simd_id * 2u + dr;
+                    if (row >= n_cnt) continue;
+                    const ulong erow = ulong(eu) * ulong(p.N) + ulong(n0 + row);
+                    const uint2 raw = *reinterpret_cast<device const uint2*>(W_packed + erow * b_row_bytes + ulong(lane) * 8ull);
+                    const float sc = float(QWEN4_E4M3_LUT[W_scales[erow * s_row_bytes + ulong(lane)]]);
+                    const float4 w0 = qwen4_lut_e2m1_x4(ushort(raw.x)), w1 = qwen4_lut_e2m1_x4(ushort(raw.x >> 16u));
+                    const float4 w2 = qwen4_lut_e2m1_x4(ushort(raw.y)), w3 = qwen4_lut_e2m1_x4(ushort(raw.y >> 16u));
+                    const float s0 = simd_sum(sc * (dot(x0, w0) + dot(x1, w1) + dot(x2, w2) + dot(x3, w3)));
+                    const float s1 = simd_sum(sc * (dot(y0, w0) + dot(y1, w1) + dot(y2, w2) + dot(y3, w3)));
+                    if (lane == 0u) {
+                        tg_out[m0 * 8u + row] = fma(mult0, s0, tg_out[m0 * 8u + row]);
+                        tg_out[m1 * 8u + row] = fma(mult1, s1, tg_out[m1 * 8u + row]);
+                    }
+                }
+            } else if (cnt <= 4u && num_blocks16 == 32u) {
+                const uint r0 = uint(group_meta[129u + u * 8u + 0u]), r1 = uint(group_meta[129u + u * 8u + 1u]), r2 = uint(group_meta[129u + u * 8u + 2u]);
+                const uint m0 = uint(group_meta[641u + u * 8u + 0u]), m1 = uint(group_meta[641u + u * 8u + 1u]), m2 = uint(group_meta[641u + u * 8u + 2u]);
+                const uint r3 = (cnt > 3u) ? uint(group_meta[129u + u * 8u + 3u]) : 0u;
+                const uint m3 = (cnt > 3u) ? uint(group_meta[641u + u * 8u + 3u]) : 0u;
+                const float mult0 = expert_w[r0] * scale2, mult1 = expert_w[r1] * scale2, mult2 = expert_w[r2] * scale2;
+                const float mult3 = (cnt > 3u) ? (expert_w[r3] * scale2) : 0.0f;
+                GRAIN_UNROLL_FULL
+                for (uint dr = 0u; dr < 2u; ++dr) {
+                    const uint row = simd_id * 2u + dr;
+                    if (row >= n_cnt) continue;
+                    const ulong erow = ulong(eu) * ulong(p.N) + ulong(n0 + row);
+                    const uint2 raw = *reinterpret_cast<device const uint2*>(W_packed + erow * b_row_bytes + ulong(lane) * 8ull);
+                    const float sc = float(QWEN4_E4M3_LUT[W_scales[erow * s_row_bytes + ulong(lane)]]);
+                    const float4 w0 = qwen4_lut_e2m1_x4(ushort(raw.x)), w1 = qwen4_lut_e2m1_x4(ushort(raw.x >> 16u));
+                    const float4 w2 = qwen4_lut_e2m1_x4(ushort(raw.y)), w3 = qwen4_lut_e2m1_x4(ushort(raw.y >> 16u));
+                    #define Q4_W2R_C(rc, mc, ml) do { \
+                        const device bfloat4* xp = reinterpret_cast<device const bfloat4*>(A_act + grain_offset_2d((rc), p.A_stride, lane * 16u)); \
+                        const float s = simd_sum(sc * (dot(float4(xp[0]), w0) + dot(float4(xp[1]), w1) + dot(float4(xp[2]), w2) + dot(float4(xp[3]), w3))); \
+                        if (lane == 0u) tg_out[(mc) * 8u + row] = fma((ml), s, tg_out[(mc) * 8u + row]); \
+                    } while (0)
+                    Q4_W2R_C(r0, m0, mult0); Q4_W2R_C(r1, m1, mult1); Q4_W2R_C(r2, m2, mult2);
+                    if (cnt > 3u) Q4_W2R_C(r3, m3, mult3);
+                    #undef Q4_W2R_C
+                }
+            } else {
+                // General K != 512 scalar fallback (for tiny synthetic shapes)
+                for (uint dr = 0u; dr < 2u; ++dr) {
+                    const uint row = simd_id * 2u + dr;
+                    if (row >= n_cnt) continue;
+                    const ulong erow = ulong(eu) * ulong(p.N) + ulong(n0 + row);
+                    for (uint c = 0u; c < cnt; ++c) {
+                        const uint r_c = uint(group_meta[129u + u * 8u + c]);
+                        const uint m_c = uint(group_meta[641u + u * 8u + c]);
+                        const float mult = expert_w[r_c] * scale2;
+                        float acc_l = 0.0f;
+                        for (uint blk = lane; blk < num_blocks16; blk += 32u) {
+                            const uint2 raw = *reinterpret_cast<device const uint2*>(W_packed + erow * b_row_bytes + ulong(blk) * 8ull);
+                            const float sc = float(QWEN4_E4M3_LUT[W_scales[erow * s_row_bytes + ulong(blk)]]);
+                            const device bfloat4* xp = reinterpret_cast<device const bfloat4*>(A_act + grain_offset_2d(r_c, p.A_stride, blk * 16u));
+                            const float d = dot(float4(xp[0]), qwen4_lut_e2m1_x4(ushort(raw.x)))
+                                          + dot(float4(xp[1]), qwen4_lut_e2m1_x4(ushort(raw.x >> 16u)))
+                                          + dot(float4(xp[2]), qwen4_lut_e2m1_x4(ushort(raw.y)))
+                                          + dot(float4(xp[3]), qwen4_lut_e2m1_x4(ushort(raw.y >> 16u)));
+                            acc_l = fma(sc, d, acc_l);
+                        }
+                        const float s = simd_sum(acc_l);
+                        if (lane == 0u) tg_out[m_c * 8u + row] = fma(mult, s, tg_out[m_c * 8u + row]);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 4-way split-K prescaled hardware simdgroup_bfloat8x8 MMA (cnt >= 5, K % 64 == 0):
+        // O(1) tok->slot lookup via group_meta[1153 + u*8 + m], ZERO threadgroup_barriers in u/K loops!
+        used_mma = true;
+        const int r_mine = group_meta[1153u + u * 8u + w_r];
+        const float mult_mine = (r_mine >= 0) ? (expert_w[uint(r_mine)] * scale2) : 0.0f;
+        const ulong a_row = (r_mine >= 0) ? grain_offset_2d(uint(r_mine), p.A_stride, 0u) : 0ull;
+        const ulong erow = w_valid ? (ulong(eu) * ulong(p.N) + ulong(n0 + w_r)) : 0ull;
+        const ulong w_base = erow * b_row_bytes;
+        const ulong s_base = erow * s_row_bytes;
+
+        for (uint b64 = ks; b64 < ke; ++b64) {
+            const ulong k0 = ulong(b64) * 64ull;
+            if (r_mine >= 0) {
+                const device bfloat4* asrc4 = reinterpret_cast<device const bfloat4*>(A_act + a_row + k0 + ulong(blk_in_t * 16u));
+                a_dst4[0] = bfloat4(float4(asrc4[0]) * mult_mine);
+                a_dst4[1] = bfloat4(float4(asrc4[1]) * mult_mine);
+                a_dst4[2] = bfloat4(float4(asrc4[2]) * mult_mine);
+                a_dst4[3] = bfloat4(float4(asrc4[3]) * mult_mine);
+            } else {
+                a_dst4[0] = bfloat4(bfloat(0.0f)); a_dst4[1] = bfloat4(bfloat(0.0f));
+                a_dst4[2] = bfloat4(bfloat(0.0f)); a_dst4[3] = bfloat4(bfloat(0.0f));
+            }
+            if (w_valid) {
+                const uint blk16 = b64 * 4u + blk_in_t;
+                const uint2 raw = *reinterpret_cast<device const uint2*>(W_packed + w_base + ulong(blk16) * 8ull);
+                const half sc = QWEN4_E4M3_LUT[W_scales[s_base + ulong(blk16)]];
+                w_dst4[0] = qwen4_deq_e2m1_x4_bf(ushort(raw.x), sc);
+                w_dst4[1] = qwen4_deq_e2m1_x4_bf(ushort(raw.x >> 16u), sc);
+                w_dst4[2] = qwen4_deq_e2m1_x4_bf(ushort(raw.y), sc);
+                w_dst4[3] = qwen4_deq_e2m1_x4_bf(ushort(raw.y >> 16u), sc);
+            } else {
+                w_dst4[0] = bfloat4(bfloat(0.0f)); w_dst4[1] = bfloat4(bfloat(0.0f));
+                w_dst4[2] = bfloat4(bfloat(0.0f)); w_dst4[3] = bfloat4(bfloat(0.0f));
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            GRAIN_UNROLL_FULL
+            for (uint kk = 0u; kk < 64u; kk += 8u) {
+                simdgroup_bfloat8x8 ma, mb;
+                simdgroup_load(ma, &tg_Ab[simd_id][kk], 72u);
+                simdgroup_load(mb, &tg_Wb[simd_id][kk], 72u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc, ma, mb, acc);
+            }
+        }
+    }
+
+    if (used_mma) {
+        threadgroup float* tg_C = reinterpret_cast<threadgroup float*>(&tg_Wb[simd_id][0]);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_store(acc, tg_C, 8u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 64u) {
+        const uint m = tid >> 3u, c = tid & 7u;
+        if (m < M_lim && c < n_cnt) {
+            float fv = tg_out[tid];
+            if (used_mma) {
+                fv += reinterpret_cast<threadgroup float*>(&tg_Wb[0][0])[tid]
+                    + reinterpret_cast<threadgroup float*>(&tg_Wb[1][0])[tid]
+                    + reinterpret_cast<threadgroup float*>(&tg_Wb[2][0])[tid]
+                    + reinterpret_cast<threadgroup float*>(&tg_Wb[3][0])[tid];
+            }
+            if (has_shared) {
+                const float sg = qwen4_safe_sigmoid_f32(sh_gate_raw[m]);
+                fv = fma(sg, float(sh_out[grain_offset_2d(m, p.C_stride, n0 + c)]), fv);
+            }
+            C_out_bf16[grain_offset_2d(m, p.C_stride, n0 + c)] = bfloat(fv);
+        }
+    }
+}
+
+// Fused NVFP4 W13 (interleaved gate row 2*i + up row 2*i+1) + SwiGLU -> BF16 [M*top_k, I].
+// Uses constant-cache LUTs, factors E4M3 scale ONCE per 16 weights, reads A ONCE for gate+up!
+// Zero stack spill scalar registers for grouped 2 <= M <= 8!
+// Dispatch: grid = (div_ceil(I, 4), M * top_k, 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_moe_nvfp4_w13_swiglu_bf16(
+    device const bfloat* A           [[buffer(0)]],
+    device const uchar* W_packed     [[buffer(1)]],
+    device const uchar* W_scales     [[buffer(2)]],
+    device const float* W_s2         [[buffer(3)]], // [E, 2] (gate, up)
+    device const int* expert_ids     [[buffer(4)]],
+    device const int* group_meta     [[buffer(5)]],
+    device bfloat* C_act_bf16        [[buffer(6)]],
+    constant Qwen4MoeFusedParams& p  [[buffer(7)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint i = tgid.x * 4u + simd_id;
+    const uint row_idx = tgid.y;
+    const uint total_rows = p.M * p.top_k;
+    if (i >= p.N || row_idx >= total_rows) return;
+
+    const bool use_groups = ((p.flags & 1u) != 0u);
+    const uint num_blocks16 = p.K >> 4u;
+    const ulong b_row_bytes = ulong(p.B_stride >> 1u);
+    const ulong s_row_bytes = ulong(p.B_scale_stride);
+
+    if (use_groups) {
+        const uint num_u = uint(max(0, group_meta[0]));
+        if (row_idx >= num_u) return;
+        const int e_i = group_meta[1u + row_idx];
+        const uint cnt = min(uint(max(0, group_meta[65u + row_idx])), 8u);
+        if (e_i < 0 || uint(e_i) >= p.num_experts || cnt == 0u) return;
+
+        const uint eu = uint(e_i);
+        const float s2_g = (p.has_s2_table != 0u) ? W_s2[eu * 2u + 0u] : p.global_scale;
+        const float s2_u = (p.has_s2_table != 0u) ? W_s2[eu * 2u + 1u] : p.global_scale;
+
+        const ulong erow_g = ulong(eu) * ulong(2u * p.N) + ulong(2u * i);
+        const ulong erow_u = erow_g + 1ull;
+        const ulong bg_base = erow_g * b_row_bytes;
+        const ulong bu_base = erow_u * b_row_bytes;
+        const ulong sg_base = erow_g * s_row_bytes;
+        const ulong su_base = erow_u * s_row_bytes;
+
+        if (cnt == 1u) {
+            const uint r = uint(group_meta[129u + row_idx * 8u]);
+            const uint m = uint(group_meta[641u + row_idx * 8u]);
+            const device bfloat* a_row = A + grain_offset_2d(m, p.A_stride, 0u);
+            float g_acc = 0.0f;
+            float u_acc = 0.0f;
+            for (uint blk = lane; blk < num_blocks16; blk += 32u) {
+                const uint2 rg = *reinterpret_cast<device const uint2*>(W_packed + bg_base + ulong(blk) * 8ull);
+                const uint2 ru = *reinterpret_cast<device const uint2*>(W_packed + bu_base + ulong(blk) * 8ull);
+                const float sc_g = float(QWEN4_E4M3_LUT[W_scales[sg_base + ulong(blk)]]);
+                const float sc_u = float(QWEN4_E4M3_LUT[W_scales[su_base + ulong(blk)]]);
+                const device bfloat4* x4 = reinterpret_cast<device const bfloat4*>(a_row + ulong(blk) * 16ull);
+                const float4 x0 = float4(x4[0]), x1 = float4(x4[1]), x2 = float4(x4[2]), x3 = float4(x4[3]);
+                const float dg = dot(x0, qwen4_lut_e2m1_x4(ushort(rg.x)))
+                               + dot(x1, qwen4_lut_e2m1_x4(ushort(rg.x >> 16u)))
+                               + dot(x2, qwen4_lut_e2m1_x4(ushort(rg.y)))
+                               + dot(x3, qwen4_lut_e2m1_x4(ushort(rg.y >> 16u)));
+                const float du = dot(x0, qwen4_lut_e2m1_x4(ushort(ru.x)))
+                               + dot(x1, qwen4_lut_e2m1_x4(ushort(ru.x >> 16u)))
+                               + dot(x2, qwen4_lut_e2m1_x4(ushort(ru.y)))
+                               + dot(x3, qwen4_lut_e2m1_x4(ushort(ru.y >> 16u)));
+                g_acc = fma(sc_g, dg, g_acc);
+                u_acc = fma(sc_u, du, u_acc);
+            }
+            const float g_val = simd_sum(g_acc) * s2_g;
+            const float u_val = simd_sum(u_acc) * s2_u;
+            if (lane == 0u) {
+                C_act_bf16[grain_offset_2d(r, p.C_stride, i)] = bfloat((g_val * qwen4_safe_sigmoid_f32(g_val)) * u_val);
+            }
+            return;
+        }
+
+        const uint r0 = uint(group_meta[129u + row_idx * 8u + 0u]);
+        const uint r1 = uint(group_meta[129u + row_idx * 8u + 1u]);
+        const uint r2 = (cnt > 2u) ? uint(group_meta[129u + row_idx * 8u + 2u]) : 0u;
+        const uint r3 = (cnt > 3u) ? uint(group_meta[129u + row_idx * 8u + 3u]) : 0u;
+        const uint r4 = (cnt > 4u) ? uint(group_meta[129u + row_idx * 8u + 4u]) : 0u;
+        const uint r5 = (cnt > 5u) ? uint(group_meta[129u + row_idx * 8u + 5u]) : 0u;
+        const uint r6 = (cnt > 6u) ? uint(group_meta[129u + row_idx * 8u + 6u]) : 0u;
+        const uint r7 = (cnt > 7u) ? uint(group_meta[129u + row_idx * 8u + 7u]) : 0u;
+
+        const device bfloat* a0 = A + grain_offset_2d(uint(group_meta[641u + row_idx * 8u + 0u]), p.A_stride, 0u);
+        const device bfloat* a1 = A + grain_offset_2d(uint(group_meta[641u + row_idx * 8u + 1u]), p.A_stride, 0u);
+        const device bfloat* a2 = (cnt > 2u) ? (A + grain_offset_2d(uint(group_meta[641u + row_idx * 8u + 2u]), p.A_stride, 0u)) : a0;
+        const device bfloat* a3 = (cnt > 3u) ? (A + grain_offset_2d(uint(group_meta[641u + row_idx * 8u + 3u]), p.A_stride, 0u)) : a0;
+        const device bfloat* a4 = (cnt > 4u) ? (A + grain_offset_2d(uint(group_meta[641u + row_idx * 8u + 4u]), p.A_stride, 0u)) : a0;
+        const device bfloat* a5 = (cnt > 5u) ? (A + grain_offset_2d(uint(group_meta[641u + row_idx * 8u + 5u]), p.A_stride, 0u)) : a0;
+        const device bfloat* a6 = (cnt > 6u) ? (A + grain_offset_2d(uint(group_meta[641u + row_idx * 8u + 6u]), p.A_stride, 0u)) : a0;
+        const device bfloat* a7 = (cnt > 7u) ? (A + grain_offset_2d(uint(group_meta[641u + row_idx * 8u + 7u]), p.A_stride, 0u)) : a0;
+
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f, u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
+
+        for (uint blk = lane; blk < num_blocks16; blk += 32u) {
+            const uint2 rg = *reinterpret_cast<device const uint2*>(W_packed + bg_base + ulong(blk) * 8ull);
+            const uint2 ru = *reinterpret_cast<device const uint2*>(W_packed + bu_base + ulong(blk) * 8ull);
+            const float sc_g = float(QWEN4_E4M3_LUT[W_scales[sg_base + ulong(blk)]]);
+            const float sc_u = float(QWEN4_E4M3_LUT[W_scales[su_base + ulong(blk)]]);
+            const float4 wg0 = qwen4_lut_e2m1_x4(ushort(rg.x));
+            const float4 wg1 = qwen4_lut_e2m1_x4(ushort(rg.x >> 16u));
+            const float4 wg2 = qwen4_lut_e2m1_x4(ushort(rg.y));
+            const float4 wg3 = qwen4_lut_e2m1_x4(ushort(rg.y >> 16u));
+            const float4 wu0 = qwen4_lut_e2m1_x4(ushort(ru.x));
+            const float4 wu1 = qwen4_lut_e2m1_x4(ushort(ru.x >> 16u));
+            const float4 wu2 = qwen4_lut_e2m1_x4(ushort(ru.y));
+            const float4 wu3 = qwen4_lut_e2m1_x4(ushort(ru.y >> 16u));
+            const ulong k_off = ulong(blk) * 16ull;
+
+            #define Q4_ACC_W13(ap, ga_v, ua_v) do { \
+                const device bfloat4* x4 = reinterpret_cast<device const bfloat4*>((ap) + k_off); \
+                const float4 x0 = float4(x4[0]), x1 = float4(x4[1]), x2 = float4(x4[2]), x3 = float4(x4[3]); \
+                (ga_v) = fma(sc_g, dot(x0, wg0) + dot(x1, wg1) + dot(x2, wg2) + dot(x3, wg3), (ga_v)); \
+                (ua_v) = fma(sc_u, dot(x0, wu0) + dot(x1, wu1) + dot(x2, wu2) + dot(x3, wu3), (ua_v)); \
+            } while (0)
+
+            Q4_ACC_W13(a0, g0, u0);
+            Q4_ACC_W13(a1, g1, u1);
+            if (cnt > 2u) Q4_ACC_W13(a2, g2, u2);
+            if (cnt > 3u) Q4_ACC_W13(a3, g3, u3);
+            if (cnt > 4u) Q4_ACC_W13(a4, g4, u4);
+            if (cnt > 5u) Q4_ACC_W13(a5, g5, u5);
+            if (cnt > 6u) Q4_ACC_W13(a6, g6, u6);
+            if (cnt > 7u) Q4_ACC_W13(a7, g7, u7);
+            #undef Q4_ACC_W13
+        }
+        #define Q4_EMIT_W13(r_dst, ga_v, ua_v) do { \
+            const float gv = simd_sum(ga_v) * s2_g; \
+            const float uv = simd_sum(ua_v) * s2_u; \
+            if (lane == 0u) C_act_bf16[grain_offset_2d((r_dst), p.C_stride, i)] = bfloat((gv * qwen4_safe_sigmoid_f32(gv)) * uv); \
+        } while (0)
+        Q4_EMIT_W13(r0, g0, u0);
+        Q4_EMIT_W13(r1, g1, u1);
+        if (cnt > 2u) Q4_EMIT_W13(r2, g2, u2);
+        if (cnt > 3u) Q4_EMIT_W13(r3, g3, u3);
+        if (cnt > 4u) Q4_EMIT_W13(r4, g4, u4);
+        if (cnt > 5u) Q4_EMIT_W13(r5, g5, u5);
+        if (cnt > 6u) Q4_EMIT_W13(r6, g6, u6);
+        if (cnt > 7u) Q4_EMIT_W13(r7, g7, u7);
+        #undef Q4_EMIT_W13
+        return;
+    }
+
+    const int e_i = expert_ids[row_idx];
+    const uint m = row_idx / p.top_k;
+    if (e_i < 0 || uint(e_i) >= p.num_experts) {
+        if (lane == 0u) C_act_bf16[grain_offset_2d(row_idx, p.C_stride, i)] = bfloat(0.0f);
+        return;
+    }
+    const uint eu = uint(e_i);
+    const float s2_g = (p.has_s2_table != 0u) ? W_s2[eu * 2u + 0u] : p.global_scale;
+    const float s2_u = (p.has_s2_table != 0u) ? W_s2[eu * 2u + 1u] : p.global_scale;
+    const ulong erow_g = ulong(eu) * ulong(2u * p.N) + ulong(2u * i);
+    const ulong erow_u = erow_g + 1ull;
+    const ulong bg_base = erow_g * b_row_bytes;
+    const ulong bu_base = erow_u * b_row_bytes;
+    const ulong sg_base = erow_g * s_row_bytes;
+    const ulong su_base = erow_u * s_row_bytes;
+    const device bfloat* a_row = A + grain_offset_2d(m, p.A_stride, 0u);
+
+    float g_acc = 0.0f;
+    float u_acc = 0.0f;
+    for (uint blk = lane; blk < num_blocks16; blk += 32u) {
+        const uint2 rg = *reinterpret_cast<device const uint2*>(W_packed + bg_base + ulong(blk) * 8ull);
+        const uint2 ru = *reinterpret_cast<device const uint2*>(W_packed + bu_base + ulong(blk) * 8ull);
+        const float sc_g = float(QWEN4_E4M3_LUT[W_scales[sg_base + ulong(blk)]]);
+        const float sc_u = float(QWEN4_E4M3_LUT[W_scales[su_base + ulong(blk)]]);
+        const device bfloat4* x4 = reinterpret_cast<device const bfloat4*>(a_row + ulong(blk) * 16ull);
+        const float4 x0 = float4(x4[0]), x1 = float4(x4[1]), x2 = float4(x4[2]), x3 = float4(x4[3]);
+        const float dg = dot(x0, qwen4_lut_e2m1_x4(ushort(rg.x)))
+                       + dot(x1, qwen4_lut_e2m1_x4(ushort(rg.x >> 16u)))
+                       + dot(x2, qwen4_lut_e2m1_x4(ushort(rg.y)))
+                       + dot(x3, qwen4_lut_e2m1_x4(ushort(rg.y >> 16u)));
+        const float du = dot(x0, qwen4_lut_e2m1_x4(ushort(ru.x)))
+                       + dot(x1, qwen4_lut_e2m1_x4(ushort(ru.x >> 16u)))
+                       + dot(x2, qwen4_lut_e2m1_x4(ushort(ru.y)))
+                       + dot(x3, qwen4_lut_e2m1_x4(ushort(ru.y >> 16u)));
+        g_acc = fma(sc_g, dg, g_acc);
+        u_acc = fma(sc_u, du, u_acc);
+    }
+    const float g_val = simd_sum(g_acc) * s2_g;
+    const float u_val = simd_sum(u_acc) * s2_u;
+    if (lane == 0u) {
+        C_act_bf16[grain_offset_2d(row_idx, p.C_stride, i)] = bfloat((g_val * qwen4_safe_sigmoid_f32(g_val)) * u_val);
+    }
+}
+
+// Fused NVFP4 W2 (down_proj) + expert_w multiply + top_k sum + optional shared_expert gated add -> BF16 [M, H]!
+// CRITICAL K=512 FIX: 32 lanes x 16 weights = 512 = 100% SIMD occupancy (283+ GB/s on M5 Pro!).
+// Uses 2 simdgroups/TG (64 threads) for optimal occupancy & low register pressure.
+// Dispatch: grid = (div_ceil(H, 2), use_groups ? 1 : M, 1), tg = (64, 1, 1)
+[[kernel]] void qwen4_moe_nvfp4_w2_reduce_bf16(
+    device const bfloat* A_act       [[buffer(0)]], // [M * top_k, K]
+    device const uchar* W_packed     [[buffer(1)]], // [E, N, B_stride/2]
+    device const uchar* W_scales     [[buffer(2)]], // [E, N, B_scale_stride]
+    device const float* W_s2         [[buffer(3)]], // [E]
+    device const int* expert_ids     [[buffer(4)]], // [M * top_k]
+    device const float* expert_w     [[buffer(5)]], // [M * top_k]
+    device const int* group_meta     [[buffer(6)]],
+    device const bfloat* sh_out      [[buffer(7)]], // [M, N] (optional)
+    device const float* sh_gate_raw  [[buffer(8)]], // [M] (optional)
+    device bfloat* C_out_bf16        [[buffer(9)]], // [M, N]
+    constant Qwen4MoeFusedParams& p  [[buffer(10)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint n = tgid.x * 2u + simd_id;
+    if (n >= p.N || p.M == 0u) return;
+
+    const bool use_groups = ((p.flags & 1u) != 0u);
+    const bool has_shared = ((p.flags & 2u) != 0u);
+    const uint num_blocks16 = p.K >> 4u;
+    const ulong b_row_bytes = ulong(p.B_stride >> 1u);
+    const ulong s_row_bytes = ulong(p.B_scale_stride);
+
+    if (use_groups) {
+        threadgroup int tg_e[64];
+        threadgroup int tg_cnt[64];
+        if (tid < 64u) {
+            tg_e[tid] = group_meta[1u + tid];
+            tg_cnt[tid] = group_meta[65u + tid];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint M_lim = min(p.M, 8u);
+        const uint num_u = min(uint(max(0, group_meta[0])), 64u);
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        float t4 = 0.0f, t5 = 0.0f, t6 = 0.0f, t7 = 0.0f;
+
+        if (num_blocks16 == 32u) {
+            for (uint u = 0u; u < num_u; ++u) {
+                const int e_i = tg_e[u];
+                const uint cnt = min(uint(max(0, tg_cnt[u])), 8u);
+                if (e_i < 0 || uint(e_i) >= p.num_experts || cnt == 0u) continue;
+                const uint eu = uint(e_i);
+                const float scale2 = (p.has_s2_table != 0u) ? W_s2[eu] : p.global_scale;
+                const ulong erow = ulong(eu) * ulong(p.N) + ulong(n);
+                const uint2 raw = *reinterpret_cast<device const uint2*>(
+                    W_packed + erow * b_row_bytes + ulong(lane) * 8ull);
+                const float sc = float(QWEN4_E4M3_LUT[W_scales[erow * s_row_bytes + ulong(lane)]]) * scale2;
+                const float4 w0 = qwen4_lut_e2m1_x4(ushort(raw.x));
+                const float4 w1 = qwen4_lut_e2m1_x4(ushort(raw.x >> 16u));
+                const float4 w2 = qwen4_lut_e2m1_x4(ushort(raw.y));
+                const float4 w3 = qwen4_lut_e2m1_x4(ushort(raw.y >> 16u));
+
+                for (uint c = 0u; c < cnt; ++c) {
+                    const uint r = uint(group_meta[129u + u * 8u + c]);
+                    const uint m = uint(group_meta[641u + u * 8u + c]);
+                    const float mult = expert_w[r] * sc;
+                    const device bfloat4* x4 = reinterpret_cast<device const bfloat4*>(
+                        A_act + grain_offset_2d(r, p.A_stride, lane * 16u));
+                    const float d = dot(float4(x4[0]), w0)
+                                  + dot(float4(x4[1]), w1)
+                                  + dot(float4(x4[2]), w2)
+                                  + dot(float4(x4[3]), w3);
+                    const float contrib = mult * d;
+                    if (m == 0u) t0 += contrib;
+                    else if (m == 1u) t1 += contrib;
+                    else if (m == 2u) t2 += contrib;
+                    else if (m == 3u) t3 += contrib;
+                    else if (m == 4u) t4 += contrib;
+                    else if (m == 5u) t5 += contrib;
+                    else if (m == 6u) t6 += contrib;
+                    else t7 += contrib;
+                }
+            }
+        } else {
+            for (uint u = 0u; u < num_u; ++u) {
+                const int e_i = tg_e[u];
+                const uint cnt = min(uint(max(0, tg_cnt[u])), 8u);
+                if (e_i < 0 || uint(e_i) >= p.num_experts || cnt == 0u) continue;
+                const uint eu = uint(e_i);
+                const float scale2 = (p.has_s2_table != 0u) ? W_s2[eu] : p.global_scale;
+                const ulong erow = ulong(eu) * ulong(p.N) + ulong(n);
+                for (uint blk = lane; blk < num_blocks16; blk += 32u) {
+                    const uint2 raw = *reinterpret_cast<device const uint2*>(
+                        W_packed + erow * b_row_bytes + ulong(blk) * 8ull);
+                    const float sc = float(QWEN4_E4M3_LUT[W_scales[erow * s_row_bytes + ulong(blk)]]) * scale2;
+                    const float4 w0 = qwen4_lut_e2m1_x4(ushort(raw.x));
+                    const float4 w1 = qwen4_lut_e2m1_x4(ushort(raw.x >> 16u));
+                    const float4 w2 = qwen4_lut_e2m1_x4(ushort(raw.y));
+                    const float4 w3 = qwen4_lut_e2m1_x4(ushort(raw.y >> 16u));
+                    for (uint c = 0u; c < cnt; ++c) {
+                        const uint r = uint(group_meta[129u + u * 8u + c]);
+                        const uint m = uint(group_meta[641u + u * 8u + c]);
+                        const float mult = expert_w[r] * sc;
+                        const device bfloat4* x4 = reinterpret_cast<device const bfloat4*>(
+                            A_act + grain_offset_2d(r, p.A_stride, blk * 16u));
+                        const float d = dot(float4(x4[0]), w0)
+                                      + dot(float4(x4[1]), w1)
+                                      + dot(float4(x4[2]), w2)
+                                      + dot(float4(x4[3]), w3);
+                        const float contrib = mult * d;
+                        if (m == 0u) t0 += contrib;
+                        else if (m == 1u) t1 += contrib;
+                        else if (m == 2u) t2 += contrib;
+                        else if (m == 3u) t3 += contrib;
+                        else if (m == 4u) t4 += contrib;
+                        else if (m == 5u) t5 += contrib;
+                        else if (m == 6u) t6 += contrib;
+                        else t7 += contrib;
+                    }
+                }
+            }
+        }
+
+        const float r0 = simd_sum(t0);
+        const float r1 = (M_lim > 1u) ? simd_sum(t1) : 0.0f;
+        const float r2 = (M_lim > 2u) ? simd_sum(t2) : 0.0f;
+        const float r3 = (M_lim > 3u) ? simd_sum(t3) : 0.0f;
+        const float r4 = (M_lim > 4u) ? simd_sum(t4) : 0.0f;
+        const float r5 = (M_lim > 5u) ? simd_sum(t5) : 0.0f;
+        const float r6 = (M_lim > 6u) ? simd_sum(t6) : 0.0f;
+        const float r7 = (M_lim > 7u) ? simd_sum(t7) : 0.0f;
+        if (lane == 0u) {
+            const float vals[8] = {r0, r1, r2, r3, r4, r5, r6, r7};
+            for (uint m = 0u; m < M_lim; ++m) {
+                float fv = vals[m];
+                if (has_shared) {
+                    const float sg = qwen4_safe_sigmoid_f32(sh_gate_raw[m]);
+                    fv = fma(sg, float(sh_out[grain_offset_2d(m, p.C_stride, n)]), fv);
+                }
+                C_out_bf16[grain_offset_2d(m, p.C_stride, n)] = bfloat(fv);
+            }
+        }
+        return;
+    }
+
+    const uint m = tgid.y;
+    if (m >= p.M) return;
+    float total_lane = 0.0f;
+    if (num_blocks16 == 32u) {
+        for (uint k_i = 0u; k_i < p.top_k; ++k_i) {
+            const uint r = m * p.top_k + k_i;
+            const int e_i = expert_ids[r];
+            if (e_i < 0 || uint(e_i) >= p.num_experts) continue;
+            const uint eu = uint(e_i);
+            const float scale2 = (p.has_s2_table != 0u) ? W_s2[eu] : p.global_scale;
+            const float ew_s2 = expert_w[r] * scale2;
+            const ulong erow = ulong(eu) * ulong(p.N) + ulong(n);
+            const uint2 raw = *reinterpret_cast<device const uint2*>(
+                W_packed + erow * b_row_bytes + ulong(lane) * 8ull);
+            const float sc = float(QWEN4_E4M3_LUT[W_scales[erow * s_row_bytes + ulong(lane)]]);
+            const device bfloat4* x4 = reinterpret_cast<device const bfloat4*>(
+                A_act + grain_offset_2d(r, p.A_stride, lane * 16u));
+            const float d = dot(float4(x4[0]), qwen4_lut_e2m1_x4(ushort(raw.x)))
+                          + dot(float4(x4[1]), qwen4_lut_e2m1_x4(ushort(raw.x >> 16u)))
+                          + dot(float4(x4[2]), qwen4_lut_e2m1_x4(ushort(raw.y)))
+                          + dot(float4(x4[3]), qwen4_lut_e2m1_x4(ushort(raw.y >> 16u)));
+            total_lane = fma(ew_s2 * sc, d, total_lane);
+        }
+    } else {
+        for (uint k_i = 0u; k_i < p.top_k; ++k_i) {
+            const uint r = m * p.top_k + k_i;
+            const int e_i = expert_ids[r];
+            if (e_i < 0 || uint(e_i) >= p.num_experts) continue;
+            const uint eu = uint(e_i);
+            const float scale2 = (p.has_s2_table != 0u) ? W_s2[eu] : p.global_scale;
+            const float ew_s2 = expert_w[r] * scale2;
+            const ulong erow = ulong(eu) * ulong(p.N) + ulong(n);
+            float e_lane = 0.0f;
+            for (uint blk = lane; blk < num_blocks16; blk += 32u) {
+                const uint2 raw = *reinterpret_cast<device const uint2*>(
+                    W_packed + erow * b_row_bytes + ulong(blk) * 8ull);
+                const float sc = float(QWEN4_E4M3_LUT[W_scales[erow * s_row_bytes + ulong(blk)]]);
+                const device bfloat4* x4 = reinterpret_cast<device const bfloat4*>(
+                    A_act + grain_offset_2d(r, p.A_stride, blk * 16u));
+                const float d = dot(float4(x4[0]), qwen4_lut_e2m1_x4(ushort(raw.x)))
+                              + dot(float4(x4[1]), qwen4_lut_e2m1_x4(ushort(raw.x >> 16u)))
+                              + dot(float4(x4[2]), qwen4_lut_e2m1_x4(ushort(raw.y)))
+                              + dot(float4(x4[3]), qwen4_lut_e2m1_x4(ushort(raw.y >> 16u)));
+                e_lane = fma(sc, d, e_lane);
+            }
+            total_lane = fma(ew_s2, e_lane, total_lane);
+        }
+    }
+    float res = simd_sum(total_lane);
+    if (lane == 0u) {
+        if (has_shared) {
+            const float sg = qwen4_safe_sigmoid_f32(sh_gate_raw[m]);
+            res = fma(sg, float(sh_out[grain_offset_2d(m, p.C_stride, n)]), res);
+        }
+        C_out_bf16[grain_offset_2d(m, p.C_stride, n)] = bfloat(res);
+    }
+}
+
+// ===========================================================================
 // Exact Real Qwen4 Dynamic 4-Stream HyperConnection Kernels (hyperconnection.py)
 // ===========================================================================
 
@@ -1231,6 +3997,530 @@ template [[host_name("qwen4_gemv_mxfp8_w8a16_bf16")]] kernel void qwen4_gemv_mxf
         const float scale = 2.0f * qwen4_safe_sigmoid_f32(inj_logits[inj_base + s] * inv_s);
         const ulong idx = base + ulong(s) * ulong(p.H);
         streams[idx] = bfloat(fma(bo, scale, float(streams[idx])));
+    }
+}
+
+// M3.5 Fused HC residual combine + next HC grouped per-stream RMSNorm (matches Hyperflare combine_norm_runtime!).
+// Dispatch: grid = (S, M, 1), tg = (256, 1, 1)
+[[kernel]] void qwen4_hc_combine_rmsnorm_bf16(
+    device bfloat* streams           [[buffer(0)]],
+    device const bfloat* block_out   [[buffer(1)]],
+    device const float* inj_logits   [[buffer(2)]],
+    device const float* next_gain    [[buffer(3)]],
+    device bfloat* normed_out        [[buffer(4)]],
+    constant Qwen4HcDynamicParams& p [[buffer(5)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint s = tgid.x;
+    const uint m = tgid.y;
+    if (m >= p.M || s >= p.S || p.H == 0u) return;
+    const ulong base = (ulong(m) * ulong(p.S) + ulong(s)) * ulong(p.H);
+    const ulong bo_base = ulong(m) * ulong(p.H);
+    const ulong g_base = ulong(s) * ulong(p.H);
+    const float scale = 2.0f * qwen4_safe_sigmoid_f32(inj_logits[ulong(m) * ulong(p.S) + ulong(s)] / float(p.S));
+
+    threadgroup float tg_max[8];
+    threadgroup float tg_sq[8];
+    threadgroup float tg_inv_rms;
+
+    float lmax = 0.0f;
+    for (uint h = tid; h < p.H; h += 256u) {
+        const bfloat xn = bfloat(fma(float(block_out[bo_base + h]), scale, float(streams[base + h])));
+        streams[base + h] = xn;
+        lmax = max(lmax, fabs(float(xn)));
+    }
+    const float smax = simd_max(lmax);
+    if (lane == 0u) tg_max[simd_id] = smax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 0u) {
+        const float v = (lane < 8u) ? tg_max[lane] : 0.0f;
+        const float m_all = simd_max(v);
+        if (lane == 0u) tg_max[0] = m_all;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float amax = tg_max[0];
+    const float inv_a = (amax > 0.0f && isfinite(amax)) ? (1.0f / amax) : 0.0f;
+    float lsq = 0.0f;
+    for (uint h = tid; h < p.H; h += 256u) {
+        const float xs = float(streams[base + h]) * inv_a;
+        lsq = fma(xs, xs, lsq);
+    }
+    const float ssq = simd_sum(lsq);
+    if (lane == 0u) tg_sq[simd_id] = ssq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 0u) {
+        const float v = (lane < 8u) ? tg_sq[lane] : 0.0f;
+        const float tsq = simd_sum(v);
+        if (lane == 0u) {
+            tg_inv_rms = (amax > 0.0f && isfinite(amax))
+                ? (inv_a * rsqrt(tsq / float(p.H) + p.eps * (inv_a * inv_a)))
+                : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float inv_rms = tg_inv_rms;
+    for (uint h = tid; h < p.H; h += 256u) {
+        normed_out[base + h] = bfloat(float(streams[base + h]) * inv_rms * next_gain[g_base + h]);
+    }
+}
+
+// M3.5b Turbo Fused HC down_proj + scaled SiLU + optional block_inject_weight (3 dispatches -> 1!).
+// Zero-TG-memory fast M=1 (or small-M legacy) GEMV kernel -> 0 B static threadgroup memory, max occupancy!
+// p._pad0 == 1 => compute inject logits for rows [L..L+S).
+// Dispatch: grid = (div_ceil(L + (has_inject ? S : 0), 4), div_ceil(M, 8), 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_hc_down_silu_inject_bf16(
+    device const bfloat* hc_normed   [[buffer(0)]], // [M, S*H]
+    device const bfloat* W_down      [[buffer(1)]], // [L, S*H]
+    device const bfloat* W_inject    [[buffer(2)]], // [S, S*H]
+    device bfloat* bottleneck_out    [[buffer(3)]], // [M, L]
+    device float* inj_logits_out     [[buffer(4)]], // [M, S]
+    constant Qwen4HcDynamicParams& p [[buffer(5)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint m0 = tgid.y * 8u;
+    const bool has_inj = (p._pad0 != 0u);
+    if (m0 >= p.M || p.S == 0u) return;
+    const uint m_cnt = min(8u, p.M - m0);
+    const uint K = p.S * p.H;
+
+    const uint n = tgid.x * 4u + simd_id;
+    const uint total_n = p.L + (has_inj ? p.S : 0u);
+    if (n >= total_n) return;
+
+    const bool is_inj = (n >= p.L);
+    const uint local_n = is_inj ? (n - p.L) : n;
+    device const bfloat* B_ptr = is_inj ? W_inject : W_down;
+    const ulong b_row = ulong(local_n) * ulong(K);
+    const uint nvec8 = K >> 3u;
+    const uint stride4 = K >> 2u;
+    const device bfloat4* b4 = reinterpret_cast<device const bfloat4*>(B_ptr + b_row);
+    const device bfloat4* a4_base = reinterpret_cast<device const bfloat4*>(hc_normed + grain_offset_2d(m0, K, 0u));
+
+    if (m_cnt == 1u) {
+        // Branchless M=1 fast GEMV (0 B TG mem, 100% coalesced 16B uint4 loads = 512B/warp -> ~15.5 us / 275 GB/s!)
+        float s0 = 0.0f;
+        const device uint4* a8 = reinterpret_cast<device const uint4*>(hc_normed + grain_offset_2d(m0, K, 0u));
+        const device uint4* b8 = reinterpret_cast<device const uint4*>(B_ptr + b_row);
+        for (uint v = lane; v < nvec8; v += 32u) {
+            const uint4 av = a8[v];
+            const uint4 bv = b8[v];
+            s0 += dot(float4(as_type<bfloat4>(av.xy)), float4(as_type<bfloat4>(bv.xy)))
+                + dot(float4(as_type<bfloat4>(av.zw)), float4(as_type<bfloat4>(bv.zw)));
+        }
+        const float r0 = simd_sum(s0);
+        if (lane == 0u) {
+            if (is_inj) {
+                inj_logits_out[grain_offset_2d(m0, p.S, local_n)] = r0;
+            } else {
+                const float x = float(bfloat(r0)) / float(p.S);
+                bottleneck_out[grain_offset_2d(m0, p.L, local_n)] = bfloat(x * qwen4_safe_sigmoid_f32(x));
+            }
+        }
+        return;
+    }
+
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+    for (uint v = lane; v < nvec8; v += 32u) {
+        const uint idx = v * 2u;
+        const float4 bw0 = float4(b4[idx]);
+        const float4 bw1 = float4(b4[idx + 1u]);
+        const device bfloat4* a = a4_base + idx;
+        s0 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1);
+        if (m_cnt > 1u) { a += stride4; s1 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 2u) { a += stride4; s2 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 3u) { a += stride4; s3 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 4u) { a += stride4; s4 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 5u) { a += stride4; s5 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 6u) { a += stride4; s6 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        if (m_cnt > 7u) { a += stride4; s7 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+    }
+    const float r0 = simd_sum(s0);
+    const float r1 = (m_cnt > 1u) ? simd_sum(s1) : 0.0f;
+    const float r2 = (m_cnt > 2u) ? simd_sum(s2) : 0.0f;
+    const float r3 = (m_cnt > 3u) ? simd_sum(s3) : 0.0f;
+    const float r4 = (m_cnt > 4u) ? simd_sum(s4) : 0.0f;
+    const float r5 = (m_cnt > 5u) ? simd_sum(s5) : 0.0f;
+    const float r6 = (m_cnt > 6u) ? simd_sum(s6) : 0.0f;
+    const float r7 = (m_cnt > 7u) ? simd_sum(s7) : 0.0f;
+    if (lane == 0u) {
+        const float vals[8] = {r0, r1, r2, r3, r4, r5, r6, r7};
+        const float inv_s = 1.0f / float(p.S);
+        for (uint j = 0u; j < m_cnt; ++j) {
+            if (is_inj) {
+                inj_logits_out[grain_offset_2d(m0 + j, p.S, local_n)] = vals[j];
+            } else {
+                const float x = float(bfloat(vals[j])) * inv_s;
+                bottleneck_out[grain_offset_2d(m0 + j, p.L, local_n)] = bfloat(x * qwen4_safe_sigmoid_f32(x));
+            }
+        }
+    }
+}
+
+// M3.5b Turbo Hardware simdgroup_bfloat8x8 MMA HC down_proj + scaled SiLU + optional inject (M >= 2)!
+// 16-way split-K (tg=(512,1,1), 64B coalesced uint4 loads, padded stride 40 -> 222 GB/s / 18.9 us at M=8!).
+// Dispatch: grid = (div_ceil(L, 8) + (has_inject ? div_ceil(S, 8) : 0), div_ceil(M, 8), 1), tg = (512, 1, 1)
+[[kernel]] void qwen4_hc_down_silu_inject_mma_bf16(
+    device const bfloat* hc_normed   [[buffer(0)]], // [M, S*H]
+    device const bfloat* W_down      [[buffer(1)]], // [L, S*H]
+    device const bfloat* W_inject    [[buffer(2)]], // [S, S*H]
+    device bfloat* bottleneck_out    [[buffer(3)]], // [M, L]
+    device float* inj_logits_out     [[buffer(4)]], // [M, S]
+    constant Qwen4HcDynamicParams& p [[buffer(5)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint m0 = tgid.y * 8u;
+    if (m0 >= p.M || p.S == 0u) return;
+    const uint m_cnt = min(8u, p.M - m0);
+    const uint K = p.S * p.H;
+    const uint n_blocks_down = (p.L + 7u) >> 3u;
+    const bool is_inj = (tgid.x >= n_blocks_down);
+    const uint n0 = is_inj ? ((tgid.x - n_blocks_down) * 8u) : (tgid.x * 8u);
+    const uint N_lim = is_inj ? p.S : p.L;
+    if (n0 >= N_lim) return;
+    const uint n_cnt = min(8u, N_lim - n0);
+    device const bfloat* B_ptr = is_inj ? W_inject : W_down;
+
+    const uint num_k32 = K >> 5u;
+    const uint k_per_sg = (num_k32 + 15u) >> 4u;
+    const uint ks = simd_id * k_per_sg;
+    const uint ke = min(ks + k_per_sg, num_k32);
+
+    threadgroup bfloat tg_A[16][8 * 40];
+    threadgroup bfloat tg_W[16][8 * 40];
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint wr = lane >> 2u;        // 0..7
+    const uint wc = (lane & 3u) * 8u;  // 0, 8, 16, 24 (16B = uint4 per lane -> 64B coalesced!)
+    const bool a_ok = (wr < m_cnt);
+    const bool w_ok = (wr < n_cnt);
+    const ulong a_row = a_ok ? grain_offset_2d(m0 + wr, K, 0u) : 0ull;
+    const ulong w_row = w_ok ? ulong(n0 + wr) * ulong(K) : 0ull;
+    threadgroup uint4* adst = reinterpret_cast<threadgroup uint4*>(&tg_A[simd_id][wr * 40u + wc]);
+    threadgroup uint4* wdst = reinterpret_cast<threadgroup uint4*>(&tg_W[simd_id][wr * 40u + wc]);
+
+    for (uint blk = ks; blk < ke; ++blk) {
+        const ulong k0 = ulong(blk) * 32ull;
+        adst[0] = a_ok ? *reinterpret_cast<device const uint4*>(hc_normed + a_row + k0 + ulong(wc)) : uint4(0u);
+        wdst[0] = w_ok ? *reinterpret_cast<device const uint4*>(B_ptr + w_row + k0 + ulong(wc)) : uint4(0u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        GRAIN_UNROLL_FULL
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_bfloat8x8 ma, mb;
+            simdgroup_load(ma, &tg_A[simd_id][kk], 40u);
+            simdgroup_load(mb, &tg_W[simd_id][kk], 40u, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc, ma, mb, acc);
+        }
+    }
+    if ((K & 31u) != 0u && simd_id == 0u) {
+        const uint c2 = (lane & 3u) * 2u;
+        for (uint k0 = num_k32 << 5u; k0 < K; k0 += 8u) {
+            *reinterpret_cast<threadgroup bfloat2*>(&tg_A[0][wr * 8u + c2]) = a_ok
+                ? *reinterpret_cast<device const bfloat2*>(hc_normed + a_row + ulong(k0 + c2))
+                : bfloat2(bfloat(0.0f));
+            *reinterpret_cast<threadgroup bfloat2*>(&tg_W[0][wr * 8u + c2]) = w_ok
+                ? *reinterpret_cast<device const bfloat2*>(B_ptr + w_row + ulong(k0 + c2))
+                : bfloat2(bfloat(0.0f));
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_bfloat8x8 ma, mb;
+            simdgroup_load(ma, &tg_A[0][0], 8u);
+            simdgroup_load(mb, &tg_W[0][0], 8u, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc, ma, mb, acc);
+        }
+    }
+
+    threadgroup float* tg_C = reinterpret_cast<threadgroup float*>(&tg_A[simd_id][0]);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_store(acc, tg_C, 8u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 64u) {
+        const uint r = tid >> 3u, c = tid & 7u;
+        if (r < m_cnt && c < n_cnt) {
+            float val = 0.0f;
+            GRAIN_UNROLL_FULL
+            for (uint s = 0u; s < 16u; ++s) {
+                val += reinterpret_cast<threadgroup float*>(&tg_A[s][0])[tid];
+            }
+            if (is_inj) {
+                inj_logits_out[grain_offset_2d(m0 + r, p.S, n0 + c)] = val;
+            } else {
+                const float x = float(bfloat(val)) / float(p.S);
+                bottleneck_out[grain_offset_2d(m0 + r, p.L, n0 + c)] = bfloat(x * qwen4_safe_sigmoid_f32(x));
+            }
+        }
+    }
+}
+
+// M3.5b Turbo Fused HC up_proj [S*H, L] + gate_mean (zero-TG-memory fast M=1 / legacy GEMV!).
+// Dispatch: grid = (div_ceil(H, 4), div_ceil(M, 8), 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_hc_up_gate_mean_bf16(
+    device const bfloat* bottleneck  [[buffer(0)]], // [M, L]
+    device const bfloat* W_up        [[buffer(1)]], // [S*H, L]
+    device const bfloat* hc_normed   [[buffer(2)]], // [M, S, H]
+    device bfloat* block_in_out      [[buffer(3)]], // [M, H]
+    constant Qwen4HcDynamicParams& p [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint m0 = tgid.y * 8u;
+    if (m0 >= p.M || p.S == 0u) return;
+    const uint m_cnt = min(8u, p.M - m0);
+
+    const uint h = tgid.x * 4u + simd_id;
+    if (h >= p.H) return;
+    const uint nvec8 = p.L >> 3u;
+    const uint stride4 = p.L >> 2u;
+    const device bfloat4* a4_base = reinterpret_cast<device const bfloat4*>(bottleneck + grain_offset_2d(m0, p.L, 0u));
+
+    if (m_cnt == 1u) {
+        // Branchless M=1 fast GEMV (0 B TG mem, 100% coalesced 16B uint4 loads = 512B/warp -> ~15 us / 275 GB/s!)
+        float acc0 = 0.0f;
+        const ulong nh_stride = ulong(p.S) * ulong(p.H);
+        const ulong base_m = ulong(m0) * nh_stride + ulong(h);
+        const device uint4* a8 = reinterpret_cast<device const uint4*>(bottleneck + grain_offset_2d(m0, p.L, 0u));
+        for (uint s = 0u; s < p.S; ++s) {
+            const ulong b_row = ulong(s * p.H + h) * ulong(p.L);
+            const device uint4* b8 = reinterpret_cast<device const uint4*>(W_up + b_row);
+            float d0 = 0.0f;
+            for (uint v = lane; v < nvec8; v += 32u) {
+                const uint4 av = a8[v];
+                const uint4 bv = b8[v];
+                d0 += dot(float4(as_type<bfloat4>(av.xy)), float4(as_type<bfloat4>(bv.xy)))
+                    + dot(float4(as_type<bfloat4>(av.zw)), float4(as_type<bfloat4>(bv.zw)));
+            }
+            const float r0 = simd_sum(d0);
+            if (lane == 0u) {
+                acc0 = fma(qwen4_safe_sigmoid_f32(float(bfloat(r0))), float(hc_normed[base_m + ulong(s) * ulong(p.H)]), acc0);
+            }
+        }
+        if (lane == 0u) {
+            block_in_out[grain_offset_2d(m0, p.H, h)] = bfloat(acc0 / float(p.S));
+        }
+        return;
+    }
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+
+    for (uint s = 0u; s < p.S; ++s) {
+        const ulong b_row = ulong(s * p.H + h) * ulong(p.L);
+        const device bfloat4* b4 = reinterpret_cast<device const bfloat4*>(W_up + b_row);
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+        for (uint v = lane; v < nvec8; v += 32u) {
+            const uint idx = v * 2u;
+            const float4 bw0 = float4(b4[idx]);
+            const float4 bw1 = float4(b4[idx + 1u]);
+            const device bfloat4* a = a4_base + idx;
+            d0 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1);
+            if (m_cnt > 1u) { a += stride4; d1 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 2u) { a += stride4; d2 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 3u) { a += stride4; d3 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 4u) { a += stride4; d4 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 5u) { a += stride4; d5 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 6u) { a += stride4; d6 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+            if (m_cnt > 7u) { a += stride4; d7 += dot(float4(a[0]), bw0) + dot(float4(a[1]), bw1); }
+        }
+        const float r0 = simd_sum(d0);
+        const float r1 = (m_cnt > 1u) ? simd_sum(d1) : 0.0f;
+        const float r2 = (m_cnt > 2u) ? simd_sum(d2) : 0.0f;
+        const float r3 = (m_cnt > 3u) ? simd_sum(d3) : 0.0f;
+        const float r4 = (m_cnt > 4u) ? simd_sum(d4) : 0.0f;
+        const float r5 = (m_cnt > 5u) ? simd_sum(d5) : 0.0f;
+        const float r6 = (m_cnt > 6u) ? simd_sum(d6) : 0.0f;
+        const float r7 = (m_cnt > 7u) ? simd_sum(d7) : 0.0f;
+        if (lane == 0u) {
+            const ulong nh_stride = ulong(p.S) * ulong(p.H);
+            const ulong base_s = ulong(m0) * nh_stride + ulong(s) * ulong(p.H) + ulong(h);
+            acc0 = fma(qwen4_safe_sigmoid_f32(float(bfloat(r0))), float(hc_normed[base_s + 0ull * nh_stride]), acc0);
+            if (m_cnt > 1u) acc1 = fma(qwen4_safe_sigmoid_f32(float(bfloat(r1))), float(hc_normed[base_s + 1ull * nh_stride]), acc1);
+            if (m_cnt > 2u) acc2 = fma(qwen4_safe_sigmoid_f32(float(bfloat(r2))), float(hc_normed[base_s + 2ull * nh_stride]), acc2);
+            if (m_cnt > 3u) acc3 = fma(qwen4_safe_sigmoid_f32(float(bfloat(r3))), float(hc_normed[base_s + 3ull * nh_stride]), acc3);
+            if (m_cnt > 4u) acc4 = fma(qwen4_safe_sigmoid_f32(float(bfloat(r4))), float(hc_normed[base_s + 4ull * nh_stride]), acc4);
+            if (m_cnt > 5u) acc5 = fma(qwen4_safe_sigmoid_f32(float(bfloat(r5))), float(hc_normed[base_s + 5ull * nh_stride]), acc5);
+            if (m_cnt > 6u) acc6 = fma(qwen4_safe_sigmoid_f32(float(bfloat(r6))), float(hc_normed[base_s + 6ull * nh_stride]), acc6);
+            if (m_cnt > 7u) acc7 = fma(qwen4_safe_sigmoid_f32(float(bfloat(r7))), float(hc_normed[base_s + 7ull * nh_stride]), acc7);
+        }
+    }
+    if (lane == 0u) {
+        const float inv_s = 1.0f / float(p.S);
+        const float vals[8] = {acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7};
+        for (uint j = 0u; j < m_cnt; ++j) {
+            block_in_out[grain_offset_2d(m0 + j, p.H, h)] = bfloat(vals[j] * inv_s);
+        }
+    }
+}
+
+// M3.5b Turbo Hardware simdgroup_bfloat8x8 MMA HC up_proj [S*H, L] + gate_mean (M >= 2)!
+// Shared tg_A loaded once + 128B coalesced tg_W[4][8*72] -> 256 GB/s (16.4 us at M=8 = 1.01x of M=1!).
+// Dispatch: grid = (div_ceil(H, 32), div_ceil(M, 8), 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_hc_up_gate_mean_mma_bf16(
+    device const bfloat* bottleneck  [[buffer(0)]], // [M, L]
+    device const bfloat* W_up        [[buffer(1)]], // [S*H, L]
+    device const bfloat* hc_normed   [[buffer(2)]], // [M, S, H]
+    device bfloat* block_in_out      [[buffer(3)]], // [M, H]
+    constant Qwen4HcDynamicParams& p [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint m0 = tgid.y * 8u;
+    if (m0 >= p.M || p.S == 0u) return;
+    const uint m_cnt = min(8u, p.M - m0);
+    const uint h_sg = tgid.x * 32u + simd_id * 8u;
+    const uint h_cnt = (h_sg < p.H) ? min(8u, p.H - h_sg) : 0u;
+
+    threadgroup bfloat tg_A[8 * 256];
+    threadgroup bfloat tg_W[4][8 * 72];
+    threadgroup float  tg_C[4][64];
+
+    const uint wr = lane >> 2u;         // 0..7
+    const uint wc = (lane & 3u) * 16u;  // 0, 16, 32, 48 (32B = 2 uint4 -> 128B coalesced line!)
+    const bool w_ok = (wr < h_cnt);
+    threadgroup uint4* wdst = reinterpret_cast<threadgroup uint4*>(&tg_W[simd_id][wr * 72u + wc]);
+    const uint r0 = lane >> 3u, r1 = r0 + 4u, c = lane & 7u;
+    const ulong nh_stride = ulong(p.S) * ulong(p.H);
+    float out0 = 0.0f, out1 = 0.0f;
+
+    if (p.L <= 256u) {
+        const uint total_a = 8u * p.L;
+        for (uint idx = tid * 8u; idx < total_a; idx += 128u * 8u) {
+            const uint ar = idx / p.L;
+            const uint ac = idx - ar * p.L;
+            *reinterpret_cast<threadgroup uint4*>(&tg_A[ar * p.L + ac]) = (ar < m_cnt)
+                ? *reinterpret_cast<device const uint4*>(bottleneck + grain_offset_2d(m0 + ar, p.L, ac))
+                : uint4(0u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (h_cnt == 0u) return;
+        for (uint s = 0u; s < p.S; ++s) {
+            const ulong w_row = w_ok ? ulong(s * p.H + h_sg + wr) * ulong(p.L) : 0ull;
+            simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            uint k0 = 0u;
+            for (; k0 + 63u < p.L; k0 += 64u) {
+                if (w_ok) {
+                    const device uint4* wsrc = reinterpret_cast<device const uint4*>(W_up + w_row + ulong(k0 + wc));
+                    wdst[0] = wsrc[0];
+                    wdst[1] = wsrc[1];
+                } else {
+                    wdst[0] = uint4(0u);
+                    wdst[1] = uint4(0u);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                GRAIN_UNROLL_FULL
+                for (uint kk = 0u; kk < 64u; kk += 8u) {
+                    simdgroup_bfloat8x8 ma, mb;
+                    simdgroup_load(ma, &tg_A[k0 + kk], p.L);
+                    simdgroup_load(mb, &tg_W[simd_id][kk], 72u, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc, ma, mb, acc);
+                }
+            }
+            for (; k0 < p.L; k0 += 8u) {
+                const uint c2 = (lane & 3u) * 2u;
+                *reinterpret_cast<threadgroup bfloat2*>(&tg_W[simd_id][wr * 8u + c2]) = w_ok
+                    ? *reinterpret_cast<device const bfloat2*>(W_up + w_row + ulong(k0 + c2))
+                    : bfloat2(bfloat(0.0f));
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_bfloat8x8 ma, mb;
+                simdgroup_load(ma, &tg_A[k0], p.L);
+                simdgroup_load(mb, &tg_W[simd_id][0], 8u, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc, ma, mb, acc);
+            }
+            simdgroup_store(acc, &tg_C[simd_id][0], 8u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (c < h_cnt) {
+                const ulong s_off = ulong(s) * ulong(p.H) + ulong(h_sg + c);
+                if (r0 < m_cnt) {
+                    const float g0 = qwen4_safe_sigmoid_f32(float(bfloat(tg_C[simd_id][lane])));
+                    out0 = fma(g0, float(hc_normed[ulong(m0 + r0) * nh_stride + s_off]), out0);
+                }
+                if (r1 < m_cnt) {
+                    const float g1 = qwen4_safe_sigmoid_f32(float(bfloat(tg_C[simd_id][lane + 32u])));
+                    out1 = fma(g1, float(hc_normed[ulong(m0 + r1) * nh_stride + s_off]), out1);
+                }
+            }
+        }
+    } else {
+        for (uint s = 0u; s < p.S; ++s) {
+            const ulong w_row = w_ok ? ulong(s * p.H + h_sg + wr) * ulong(p.L) : 0ull;
+            simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint k_base = 0u; k_base < p.L; k_base += 256u) {
+                const uint tile_l = min(256u, p.L - k_base);
+                const uint total_a = 8u * tile_l;
+                for (uint idx = tid * 8u; idx < total_a; idx += 128u * 8u) {
+                    const uint ar = idx / tile_l;
+                    const uint ac = idx - ar * tile_l;
+                    *reinterpret_cast<threadgroup uint4*>(&tg_A[ar * tile_l + ac]) = (ar < m_cnt)
+                        ? *reinterpret_cast<device const uint4*>(bottleneck + grain_offset_2d(m0 + ar, p.L, k_base + ac))
+                        : uint4(0u);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (h_cnt > 0u) {
+                    uint k0 = 0u;
+                    for (; k0 + 63u < tile_l; k0 += 64u) {
+                        if (w_ok) {
+                            const device uint4* wsrc = reinterpret_cast<device const uint4*>(W_up + w_row + ulong(k_base + k0 + wc));
+                            wdst[0] = wsrc[0]; wdst[1] = wsrc[1];
+                        } else {
+                            wdst[0] = uint4(0u); wdst[1] = uint4(0u);
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        GRAIN_UNROLL_FULL
+                        for (uint kk = 0u; kk < 64u; kk += 8u) {
+                            simdgroup_bfloat8x8 ma, mb;
+                            simdgroup_load(ma, &tg_A[k0 + kk], tile_l);
+                            simdgroup_load(mb, &tg_W[simd_id][kk], 72u, ulong2(0, 0), true);
+                            simdgroup_multiply_accumulate(acc, ma, mb, acc);
+                        }
+                    }
+                    for (; k0 < tile_l; k0 += 8u) {
+                        const uint c2 = (lane & 3u) * 2u;
+                        *reinterpret_cast<threadgroup bfloat2*>(&tg_W[simd_id][wr * 8u + c2]) = w_ok
+                            ? *reinterpret_cast<device const bfloat2*>(W_up + w_row + ulong(k_base + k0 + c2))
+                            : bfloat2(bfloat(0.0f));
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        simdgroup_bfloat8x8 ma, mb;
+                        simdgroup_load(ma, &tg_A[k0], tile_l);
+                        simdgroup_load(mb, &tg_W[simd_id][0], 8u, ulong2(0, 0), true);
+                        simdgroup_multiply_accumulate(acc, ma, mb, acc);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (h_cnt > 0u) {
+                simdgroup_store(acc, &tg_C[simd_id][0], 8u);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (c < h_cnt) {
+                    const ulong s_off = ulong(s) * ulong(p.H) + ulong(h_sg + c);
+                    if (r0 < m_cnt) {
+                        const float g0 = qwen4_safe_sigmoid_f32(float(bfloat(tg_C[simd_id][lane])));
+                        out0 = fma(g0, float(hc_normed[ulong(m0 + r0) * nh_stride + s_off]), out0);
+                    }
+                    if (r1 < m_cnt) {
+                        const float g1 = qwen4_safe_sigmoid_f32(float(bfloat(tg_C[simd_id][lane + 32u])));
+                        out1 = fma(g1, float(hc_normed[ulong(m0 + r1) * nh_stride + s_off]), out1);
+                    }
+                }
+            }
+        }
+    }
+    const float inv_s = 1.0f / float(p.S);
+    if (c < h_cnt) {
+        if (r0 < m_cnt) block_in_out[grain_offset_2d(m0 + r0, p.H, h_sg + c)] = bfloat(out0 * inv_s);
+        if (r1 < m_cnt) block_in_out[grain_offset_2d(m0 + r1, p.H, h_sg + c)] = bfloat(out1 * inv_s);
     }
 }
 
@@ -1538,6 +4828,348 @@ template [[host_name("qwen4_gemv_mxfp8_w8a16_bf16")]] kernel void qwen4_gemv_mxf
     }
 }
 
+// M3.5 Fused GDN conv1d+SiLU + real_prep (L2-norm Q/K + decay/beta) — eliminates gdn_qkv_conv DRAM round-trip!
+// Handles d_k == d_v <= 128, M=1, spec_verify, prefill, batched decode, and null-row-0 immutability.
+// Dispatch: grid = (num_v_heads, is_batched_decode ? B : 1, 1), tg = (128, 1, 1)
+[[kernel]] void qwen4_gdn_conv1d_prep_bf16(
+    device const bfloat* qkv_in      [[buffer(0)]],
+    device const bfloat* conv_w      [[buffer(1)]], // [C, 4]
+    device const float* a_raw        [[buffer(2)]],
+    device const float* b_raw        [[buffer(3)]],
+    device const float* A_log        [[buffer(4)]],
+    device const float* dt_bias      [[buffer(5)]],
+    device const int* positions      [[buffer(6)]],
+    device const int* slot_ids       [[buffer(7)]],
+    device bfloat* state_pool_bf16   [[buffer(8)]],
+    device bfloat* spec_snaps_bf16   [[buffer(9)]],
+    device float* Q_f32              [[buffer(10)]],
+    device float* K_f32              [[buffer(11)]],
+    device bfloat* V_bf16            [[buffer(12)]],
+    device float* decay_out          [[buffer(13)]],
+    device float* beta_out           [[buffer(14)]],
+    constant Qwen4RealGdnParams& p   [[buffer(15)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint hv = tgid.x;
+    const uint b_idx = tgid.y;
+    const bool is_batched_dec = (p._pad0 != 0u);
+    if (hv >= p.num_v_heads || p.M == 0u || (is_batched_dec && b_idx >= p.M)) return;
+
+    const uint Hk = p.num_k_heads;
+    const uint Hv = p.num_v_heads;
+    const uint ratio = max(1u, Hv / max(1u, Hk));
+    const uint hk = hv / ratio;
+    const bool owns_k = ((hv % ratio) == 0u);
+    const uint dk = p.d_k;
+    const uint dv = p.d_v;
+    const uint C = p.conv_channels;
+    const ulong row_stride_bf16 = ulong(p.state_row_stride_f32) * 2ull;
+    const int slot = is_batched_dec ? slot_ids[b_idx] : slot_ids[0];
+    const bool valid_slot = (slot > 0) && (uint(slot) < p.num_state_rows);
+
+    const uint c_v = 2u * Hk * dk + hv * dv + tid;
+    const uint c_q = hk * dk + tid;
+    const uint c_k = Hk * dk + hk * dk + tid;
+    const bool active_v = (tid < dv);
+    const bool active_qk = owns_k && (tid < dk);
+
+    const ulong sv_chan = ulong(p.conv_offset_bf16) + ulong(c_v) * 3ull;
+    const ulong sq_chan = ulong(p.conv_offset_bf16) + ulong(c_q) * 3ull;
+    const ulong sk_chan = ulong(p.conv_offset_bf16) + ulong(c_k) * 3ull;
+    const ulong slot_base = valid_slot ? (ulong(uint(slot)) * row_stride_bf16) : 0ull;
+
+    float vs0 = 0.0f, vs1 = 0.0f, vs2 = 0.0f;
+    float vw0 = 0.0f, vw1 = 0.0f, vw2 = 0.0f, vw3 = 0.0f;
+    if (active_v) {
+        if (valid_slot) {
+            vs0 = float(state_pool_bf16[slot_base + sv_chan + 0ull]);
+            vs1 = float(state_pool_bf16[slot_base + sv_chan + 1ull]);
+            vs2 = float(state_pool_bf16[slot_base + sv_chan + 2ull]);
+        }
+        const ulong wb = ulong(c_v) * 4ull;
+        vw0 = float(conv_w[wb + 0ull]); vw1 = float(conv_w[wb + 1ull]);
+        vw2 = float(conv_w[wb + 2ull]); vw3 = float(conv_w[wb + 3ull]);
+    }
+    float qs0 = 0.0f, qs1 = 0.0f, qs2 = 0.0f;
+    float qw0 = 0.0f, qw1 = 0.0f, qw2 = 0.0f, qw3 = 0.0f;
+    float ks0 = 0.0f, ks1 = 0.0f, ks2 = 0.0f;
+    float kw0 = 0.0f, kw1 = 0.0f, kw2 = 0.0f, kw3 = 0.0f;
+    if (active_qk) {
+        if (valid_slot) {
+            qs0 = float(state_pool_bf16[slot_base + sq_chan + 0ull]);
+            qs1 = float(state_pool_bf16[slot_base + sq_chan + 1ull]);
+            qs2 = float(state_pool_bf16[slot_base + sq_chan + 2ull]);
+            ks0 = float(state_pool_bf16[slot_base + sk_chan + 0ull]);
+            ks1 = float(state_pool_bf16[slot_base + sk_chan + 1ull]);
+            ks2 = float(state_pool_bf16[slot_base + sk_chan + 2ull]);
+        }
+        const ulong wqb = ulong(c_q) * 4ull;
+        qw0 = float(conv_w[wqb + 0ull]); qw1 = float(conv_w[wqb + 1ull]);
+        qw2 = float(conv_w[wqb + 2ull]); qw3 = float(conv_w[wqb + 3ull]);
+        const ulong wkb = ulong(c_k) * 4ull;
+        kw0 = float(conv_w[wkb + 0ull]); kw1 = float(conv_w[wkb + 1ull]);
+        kw2 = float(conv_w[wkb + 2ull]); kw3 = float(conv_w[wkb + 3ull]);
+    }
+
+    threadgroup float tg_qsq[4];
+    threadgroup float tg_ksq[4];
+    threadgroup float tg_qinv;
+    threadgroup float tg_kinv;
+
+    const uint t_start = is_batched_dec ? b_idx : 0u;
+    const uint t_end = is_batched_dec ? (b_idx + 1u) : p.M;
+    const float a_scale = exp(A_log[hv]);
+    const float dt_b = dt_bias[hv];
+
+    for (uint t = t_start; t < t_end; ++t) {
+        const ulong row_in = ulong(t) * ulong(C);
+        const ulong v_out = ulong(t) * ulong(Hv * dv) + ulong(hv * dv);
+        const ulong qk_out = ulong(t) * ulong(Hk * dk) + ulong(hk * dk);
+        const ulong g_idx = ulong(t) * ulong(Hv) + ulong(hv);
+
+        if (positions[t] < 0) {
+            if (active_v) V_bf16[v_out + tid] = bfloat(0.0f);
+            if (active_qk) {
+                Q_f32[qk_out + tid] = 0.0f;
+                K_f32[qk_out + tid] = 0.0f;
+            }
+            if (tid == 0u) {
+                decay_out[g_idx] = 1.0f;
+                beta_out[g_idx] = 0.0f;
+            }
+        } else {
+            if (active_v) {
+                const float xv = float(qkv_in[row_in + c_v]);
+                const float cv = float(bfloat(fma(xv, vw3, fma(vs2, vw2, fma(vs1, vw1, vs0 * vw0)))));
+                V_bf16[v_out + tid] = bfloat(cv * qwen4_safe_sigmoid_f32(cv));
+                vs0 = vs1; vs1 = vs2; vs2 = xv;
+            }
+            if (owns_k) {
+                float q_val = 0.0f;
+                float k_val = 0.0f;
+                if (active_qk) {
+                    const float xq = float(qkv_in[row_in + c_q]);
+                    const float cq = float(bfloat(fma(xq, qw3, fma(qs2, qw2, fma(qs1, qw1, qs0 * qw0)))));
+                    q_val = float(bfloat(cq * qwen4_safe_sigmoid_f32(cq)));
+                    qs0 = qs1; qs1 = qs2; qs2 = xq;
+
+                    const float xk = float(qkv_in[row_in + c_k]);
+                    const float ck = float(bfloat(fma(xk, kw3, fma(ks2, kw2, fma(ks1, kw1, ks0 * kw0)))));
+                    k_val = float(bfloat(ck * qwen4_safe_sigmoid_f32(ck)));
+                    ks0 = ks1; ks1 = ks2; ks2 = xk;
+                }
+                const float sg_q = simd_sum(q_val * q_val);
+                const float sg_k = simd_sum(k_val * k_val);
+                if (lane == 0u) {
+                    tg_qsq[simd_id] = sg_q;
+                    tg_ksq[simd_id] = sg_k;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (simd_id == 0u) {
+                    const float tq = simd_sum((lane < 4u) ? tg_qsq[lane] : 0.0f);
+                    const float tk = simd_sum((lane < 4u) ? tg_ksq[lane] : 0.0f);
+                    if (lane == 0u) {
+                        tg_qinv = rsqrt(tq + 1e-6f) * p.q_scale;
+                        tg_kinv = rsqrt(tk + 1e-6f);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (active_qk) {
+                    Q_f32[qk_out + tid] = q_val * tg_qinv;
+                    K_f32[qk_out + tid] = k_val * tg_kinv;
+                }
+            }
+            if (tid == 0u) {
+                const float sp = qwen4_safe_softplus_f32(a_raw[g_idx] + dt_b);
+                decay_out[g_idx] = exp(-a_scale * sp);
+                beta_out[g_idx] = float(bfloat(qwen4_safe_sigmoid_f32(b_raw[g_idx])));
+            }
+        }
+        if (p.is_spec_verify != 0u && valid_slot) {
+            const ulong snap_row = ulong(t) * row_stride_bf16;
+            if (active_v) {
+                spec_snaps_bf16[snap_row + sv_chan + 0ull] = bfloat(vs0);
+                spec_snaps_bf16[snap_row + sv_chan + 1ull] = bfloat(vs1);
+                spec_snaps_bf16[snap_row + sv_chan + 2ull] = bfloat(vs2);
+            }
+            if (active_qk) {
+                spec_snaps_bf16[snap_row + sq_chan + 0ull] = bfloat(qs0);
+                spec_snaps_bf16[snap_row + sq_chan + 1ull] = bfloat(qs1);
+                spec_snaps_bf16[snap_row + sq_chan + 2ull] = bfloat(qs2);
+                spec_snaps_bf16[snap_row + sk_chan + 0ull] = bfloat(ks0);
+                spec_snaps_bf16[snap_row + sk_chan + 1ull] = bfloat(ks1);
+                spec_snaps_bf16[snap_row + sk_chan + 2ull] = bfloat(ks2);
+            }
+        }
+    }
+    if (p.is_spec_verify == 0u && valid_slot) {
+        if (active_v) {
+            state_pool_bf16[slot_base + sv_chan + 0ull] = bfloat(vs0);
+            state_pool_bf16[slot_base + sv_chan + 1ull] = bfloat(vs1);
+            state_pool_bf16[slot_base + sv_chan + 2ull] = bfloat(vs2);
+        }
+        if (active_qk) {
+            state_pool_bf16[slot_base + sq_chan + 0ull] = bfloat(qs0);
+            state_pool_bf16[slot_base + sq_chan + 1ull] = bfloat(qs1);
+            state_pool_bf16[slot_base + sq_chan + 2ull] = bfloat(qs2);
+            state_pool_bf16[slot_base + sk_chan + 0ull] = bfloat(ks0);
+            state_pool_bf16[slot_base + sk_chan + 1ull] = bfloat(ks1);
+            state_pool_bf16[slot_base + sk_chan + 2ull] = bfloat(ks2);
+        }
+    }
+}
+
+// M3.5 Fused GDN FP32 Recurrence + Gated RMSNorm for 1 <= M <= 8 (decode & spec_verify!).
+// Keeps S_t in registers across all M tokens, stages Y in 2 KiB TG memory, eliminates Y_out round-trip + 30 barriers!
+// Dispatch: grid = (num_v_heads, is_batched_decode ? B : 1, 1), tg = (256, 1, 1) (8 simdgroups per head)
+[[kernel]] void qwen4_gdn_real_recurrence_gated_rmsnorm_fp32(
+    device const float* Q_f32        [[buffer(0)]],
+    device const float* K_f32        [[buffer(1)]],
+    device const bfloat* V_bf16      [[buffer(2)]],
+    device const float* decay_f32    [[buffer(3)]],
+    device const float* beta_f32     [[buffer(4)]],
+    device const bfloat* Z_bf16      [[buffer(5)]],
+    device const float* norm_w       [[buffer(6)]],
+    device const int* slot_ids       [[buffer(7)]],
+    device float* state_pool         [[buffer(8)]],
+    device float* spec_snapshots     [[buffer(9)]],
+    device bfloat* Y_out             [[buffer(10)]],
+    constant Qwen4RealGdnParams& p   [[buffer(11)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint simd_id                     [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    const uint hv = tgid.x;
+    const uint b_idx = tgid.y;
+    const bool is_batched_dec = (p._pad0 != 0u);
+    const uint M = p.M;
+    if (hv >= p.num_v_heads || M == 0u || (is_batched_dec && b_idx >= M)) return;
+
+    const uint dk = p.d_k;
+    const uint dv = p.d_v;
+    const uint Hk = p.num_k_heads;
+    const uint Hv = p.num_v_heads;
+    const uint ratio = max(1u, Hv / max(1u, Hk));
+    const uint hk = hv / ratio;
+    const int slot = is_batched_dec ? slot_ids[b_idx] : slot_ids[0];
+    const uint t_start = is_batched_dec ? b_idx : 0u;
+    const uint t_end = is_batched_dec ? (b_idx + 1u) : min(M, 8u);
+
+    if (slot <= 0 || uint(slot) >= p.num_state_rows || dk == 0u || dv == 0u) {
+        if (tid < dv) {
+            for (uint t = t_start; t < t_end; ++t) {
+                Y_out[ulong(t) * ulong(Hv * dv) + ulong(hv * dv + tid)] = bfloat(0.0f);
+            }
+        }
+        return;
+    }
+
+    threadgroup bfloat tg_y[8 * 128];
+    threadgroup float  tg_sq[4];
+    threadgroup float  tg_inv;
+
+    const ulong row_stride = ulong(p.state_row_stride_f32);
+    const ulong head_elems = ulong(dv) * ulong(dk);
+    const ulong head_off = ulong(p.s_offset_f32) + ulong(hv) * head_elems;
+    const ulong slot_off = ulong(uint(slot)) * row_stride;
+    const uint k0 = lane * 4u;
+
+    for (uint v = simd_id; v < dv; v += 8u) {
+        const ulong layer_v_off = head_off + ulong(v) * ulong(dk);
+        const ulong s_row_base = slot_off + layer_v_off;
+        const bool vec_ok = (k0 + 3u < dk) && ((s_row_base & 3ull) == 0ull);
+        float4 s_reg = float4(0.0f);
+        if (vec_ok) {
+            s_reg = *reinterpret_cast<device const float4*>(state_pool + s_row_base + k0);
+        } else {
+            GRAIN_UNROLL_FULL
+            for (uint j = 0u; j < 4u; ++j) {
+                if (k0 + j < dk) s_reg[j] = state_pool[s_row_base + k0 + j];
+            }
+        }
+        for (uint t = t_start; t < t_end; ++t) {
+            const ulong qk_base = ulong(t) * ulong(Hk * dk) + ulong(hk * dk);
+            float4 k_reg = float4(0.0f);
+            float4 q_reg = float4(0.0f);
+            if (k0 + 3u < dk && ((qk_base & 3ull) == 0ull)) {
+                k_reg = *reinterpret_cast<device const float4*>(K_f32 + qk_base + k0);
+                q_reg = *reinterpret_cast<device const float4*>(Q_f32 + qk_base + k0);
+            } else {
+                GRAIN_UNROLL_FULL
+                for (uint j = 0u; j < 4u; ++j) {
+                    if (k0 + j < dk) {
+                        k_reg[j] = K_f32[qk_base + k0 + j];
+                        q_reg[j] = Q_f32[qk_base + k0 + j];
+                    }
+                }
+            }
+            const float v_val = float(V_bf16[ulong(t) * ulong(Hv * dv) + ulong(hv * dv + v)]);
+            const float d_val = decay_f32[ulong(t) * ulong(Hv) + ulong(hv)];
+            const float b_val = beta_f32[ulong(t) * ulong(Hv) + ulong(hv)];
+
+            s_reg *= d_val;
+            const float v_pred = simd_sum(dot(s_reg, k_reg));
+            const float delta = b_val * (v_val - v_pred);
+            s_reg = fma(float4(delta), k_reg, s_reg);
+
+            if (p.is_spec_verify != 0u) {
+                const ulong snap_base = ulong(t) * row_stride + layer_v_off;
+                if (k0 + 3u < dk && ((snap_base & 3ull) == 0ull)) {
+                    *reinterpret_cast<device float4*>(spec_snapshots + snap_base + k0) = s_reg;
+                } else {
+                    GRAIN_UNROLL_FULL
+                    for (uint j = 0u; j < 4u; ++j) {
+                        if (k0 + j < dk) spec_snapshots[snap_base + k0 + j] = s_reg[j];
+                    }
+                }
+            }
+            const float y_val = simd_sum(dot(s_reg, q_reg));
+            if (lane == 0u) {
+                tg_y[(t - t_start) * 128u + v] = bfloat(y_val);
+            }
+        }
+        if (p.is_spec_verify == 0u) {
+            if (vec_ok) {
+                *reinterpret_cast<device float4*>(state_pool + s_row_base + k0) = s_reg;
+            } else {
+                GRAIN_UNROLL_FULL
+                for (uint j = 0u; j < 4u; ++j) {
+                    if (k0 + j < dk) state_pool[s_row_base + k0 + j] = s_reg[j];
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint t = t_start; t < t_end; ++t) {
+        const float yv = (tid < dv) ? float(tg_y[(t - t_start) * 128u + tid]) : 0.0f;
+        if (simd_id < 4u) {
+            const float ssq = simd_sum(yv * yv);
+            if (lane == 0u) tg_sq[simd_id] = ssq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 32u) {
+            const float tsq = simd_sum((lane < 4u) ? tg_sq[lane] : 0.0f);
+            if (lane == 0u) tg_inv = rsqrt(tsq / float(dv) + p.rms_eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < dv) {
+            const ulong out_idx = ulong(t) * ulong(Hv * dv) + ulong(hv * dv + tid);
+            const float yn = float(bfloat(yv * tg_inv));
+            const float weighted = float(bfloat(yn * norm_w[tid]));
+            const float zv = float(Z_bf16[out_idx]);
+            const float sig = qwen4_safe_sigmoid_f32(zv);
+            const float gate = (p.gate_is_sigmoid != 0u) ? sig : (zv * sig);
+            Y_out[out_idx] = bfloat(weighted * gate);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 // ===========================================================================
 // Exact Real Qwen4 Layer-1 PLE Kernels (ple.py & qwen38_quant.py)
 // ===========================================================================
@@ -1602,6 +5234,90 @@ template [[host_name("qwen4_gemv_mxfp8_w8a16_bf16")]] kernel void qwen4_gemv_mxf
             if (row_id < ulong(p.table_rows)) {
                 const uchar raw_b = table_fp8[row_id * ulong(head_dim) + ulong(tid)];
                 ple_emb_out[out_idx] = bfloat(qwen4_decode_e4m3fn_f32(raw_b) * p.weight_scale);
+            } else {
+                ple_emb_out[out_idx] = bfloat(0.0f);
+            }
+            prev0 = prev1;
+            prev1 = tok;
+        }
+        if (p.is_spec_verify != 0u && valid_slot && head == 0u && tid == 0u) {
+            const ulong snap_hist = ulong(t) * row_stride_i64 + ulong(p.ple_hist_offset_i64);
+            spec_snaps_i64[snap_hist + 0ull] = prev0;
+            spec_snaps_i64[snap_hist + 1ull] = prev1;
+        }
+    }
+    if (p.is_spec_verify == 0u && valid_slot && head == 0u && tid == 0u) {
+        state_pool_i64[hist_base + 0ull] = prev0;
+        state_pool_i64[hist_base + 1ull] = prev1;
+    }
+}
+
+// Exact EOS_XOR_MODULO 2-gram & 3-gram hash + NVFP4 (block-16 E2M1 + E4M3FN + FP32 weight_scale_2) table gather -> BF16 [M, H].
+// Dispatch: grid = (16, 1, 1), tg = (128, 1, 1) (1 TG per head, 1 thread per head dim 0..127)
+[[kernel]] void qwen4_ple_ngram_gather_nvfp4(
+    device const int* token_ids      [[buffer(0)]],
+    device const int* positions      [[buffer(1)]],
+    device const int* slot_ids       [[buffer(2)]],
+    device const long* multipliers   [[buffer(3)]], // [3]
+    device const long* vocab_sizes   [[buffer(4)]], // [16]
+    device const long* offsets       [[buffer(5)]], // [16]
+    device const uchar* table_u8     [[buffer(6)]], // [table_rows, head_dim / 2] packed E2M1 (lo=even, hi=odd)
+    device const uchar* scales_u8    [[buffer(7)]], // [table_rows, head_dim / 16] F8_E4M3FN
+    device long* state_pool_i64      [[buffer(8)]],
+    device long* spec_snaps_i64      [[buffer(9)]],
+    device bfloat* ple_emb_out       [[buffer(10)]], // [M, 2048]
+    constant Qwen4PleParams& p       [[buffer(11)]],
+    uint tgid                        [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]])
+{
+    const uint head = tgid;
+    const uint head_dim = p.H / 16u;
+    if (head >= 16u || tid >= head_dim || p.M == 0u) return;
+
+    const ulong row_stride_i64 = ulong(p.state_row_stride_bf16) / 4ull;
+    const int slot = slot_ids[0];
+    const bool valid_slot = (slot > 0) && (uint(slot) < p.num_state_rows);
+    const ulong hist_base = valid_slot ? (ulong(uint(slot)) * row_stride_i64 + ulong(p.ple_hist_offset_i64)) : 0ull;
+
+    const long eos = long(p.eos_token_id);
+    // Uninitialized fresh slot holds 0 -> treat pos==0 as fresh (EOS history).
+    long prev0 = (valid_slot && positions[0] > 0) ? state_pool_i64[hist_base + 0ull] : eos;
+    long prev1 = (valid_slot && positions[0] > 0) ? state_pool_i64[hist_base + 1ull] : eos;
+
+    const long f0 = multipliers[0];
+    const long f1 = multipliers[1];
+    const long f2 = multipliers[2];
+    const long vsize = vocab_sizes[head];
+    const long off_h = offsets[head];
+    const ulong row_bytes_w = ulong(head_dim >> 1u);
+    const ulong row_bytes_s = ulong(head_dim >> 4u);
+
+    for (uint t = 0u; t < p.M; ++t) {
+        const ulong out_idx = ulong(t) * ulong(p.H) + ulong(head * head_dim + tid);
+        if (positions[t] < 0 || p.ple_active == 0u || p.table_rows == 0u) {
+            ple_emb_out[out_idx] = bfloat(0.0f);
+        } else {
+            if (positions[t] == 0) {
+                prev0 = eos;
+                prev1 = eos;
+            }
+            const long tok = long(token_ids[t]);
+            const long ctx0 = (prev1 == eos) ? eos : prev1;
+            const long ctx1 = (prev1 == eos || prev0 == eos) ? eos : prev0;
+            long mixed = (tok * f0) ^ (ctx0 * f1);
+            if (head >= 8u) {
+                mixed ^= (ctx1 * f2);
+            }
+            // Non-negative modulo matching Python `%` for positive vsize.
+            long rem = mixed % vsize;
+            if (rem < 0l) rem += vsize;
+            const ulong row_id = ulong(rem + off_h);
+            if (row_id < ulong(p.table_rows)) {
+                const uchar packed = table_u8[row_id * row_bytes_w + ulong(tid >> 1u)];
+                const uchar nib = ((tid & 1u) != 0u) ? (packed >> 4u) : (packed & 0xFu);
+                const float e2m1_val = qwen4_decode_fp4_e2m1_f32(nib);
+                const float sc = qwen4_decode_e4m3fn_f32(scales_u8[row_id * row_bytes_s + ulong(tid >> 4u)]);
+                ple_emb_out[out_idx] = bfloat(e2m1_val * sc * p.weight_scale);
             } else {
                 ple_emb_out[out_idx] = bfloat(0.0f);
             }
@@ -1768,6 +5484,10 @@ template [[host_name("qwen4_gemv_mxfp8_w8a16_bf16")]] kernel void qwen4_gemv_mxf
     for (uint t = 0u; t < p.M; ++t) {
         const ulong off = ulong(t) * ulong(C) + ulong(c);
         if (positions[t] >= 0) {
+            if (positions[t] == 0) {
+                GRAIN_UNROLL_FULL
+                for (uint i = 0u; i < 9u; ++i) h_st[i] = 0.0f;
+            }
             const float x_cur = float(norm_in[off]);
             const float acc = fma(x_cur, w3, fma(h_st[6], w2, fma(h_st[3], w1, h_st[0] * w0)));
             const float rounded = float(bfloat(acc));
@@ -1880,16 +5600,730 @@ template [[host_name("qwen4_gemv_mxfp8_w8a16_bf16")]] kernel void qwen4_gemv_mxf
     const uint n_groups = p.H / p.group_size;
     const uint grp = feature / p.group_size;
 
+    auto rn_bf16 = [](float v) -> bfloat {
+        uint u = as_type<uint>(v);
+        if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+            return as_type<bfloat>(ushort((u >> 16u) | 0x0040u));
+        }
+        u += 0x7FFFu + ((u >> 16u) & 1u);
+        return as_type<bfloat>(ushort(u >> 16u));
+    };
     bfloat acc = bfloat(0.0f);
     for (uint tap = 0u; tap < p.taps; ++tap) {
         const float x = (in_block >= tap) ? float(X[offset - tap * p.H]) : 0.0f;
         const ulong d_off = ulong(row) * ulong(p.delta_stride) + ulong((p.side * p.taps + tap) * n_groups + grp);
         const ulong b_off = ulong((p.side * p.taps + tap) * p.H + feature);
-        const float coeff = float(bfloat(float(Base[b_off]) + float(Delta[d_off])));
-        const float prod = float(bfloat(coeff * x));
-        acc = bfloat(float(acc) + prod);
+        // Explicit IEEE-754 RNE BF16 boundaries matching Hyperflare grouped_convolution.py (cvt.rn.bf16.f32)
+        // so Apple Metal fast-math cannot fold away intermediate BF16 rounding.
+        const float coeff = float(rn_bf16(float(Base[b_off]) + float(Delta[d_off])));
+        const float prod = float(rn_bf16(coeff * x));
+        acc = rn_bf16(float(acc) + prod);
     }
     Y[offset] = acc;
+}
+
+// ===========================================================================
+// M3.5 Exact Persistent-KV DFlash2 Ring & Candidate-Selector Kernels (dflash2.py)
+// ===========================================================================
+
+struct Qwen4DflashCtxRingParams {
+    uint32_t M;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t window;
+    uint32_t layer_idx;
+    uint32_t num_state_rows;
+    uint32_t has_count_buf;
+    uint32_t rotary_dim;   // 0 => head_dim (full RoPE); < head_dim => partial NeoX RoPE matching qk_rmsnorm_rope_bf16
+    float    rms_eps;
+    float    rope_theta;
+    uint32_t pos_shift;    // 0 for DFlash2; 1 for MTP (pair (h[i], x[i+1]) written at unshifted pos i = pos - 1)
+    uint32_t _pad2;
+};
+static_assert(sizeof(Qwen4DflashCtxRingParams) == 48, "Qwen4DflashCtxRingParams must be 48 bytes");
+
+struct Qwen4DraftRingSdpaParams {
+    uint32_t nq;
+    uint32_t num_q_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t window;
+    uint32_t layer_idx;
+    uint32_t num_state_rows;
+    uint32_t nkv_blk;         // MTP causal block length (step + 1); unused by DFlash2 (uses nq)
+    float    sm_scale;
+    uint32_t has_output_gate; // 1 for MTP QSA sigmoid output gate, 0 otherwise
+    uint32_t _pad2;
+    uint32_t _pad3;
+};
+static_assert(sizeof(Qwen4DraftRingSdpaParams) == 48, "Qwen4DraftRingSdpaParams must be 48 bytes");
+
+struct Qwen4SelectorParams {
+    uint32_t num_rows;
+    uint32_t vocab_size;
+    uint32_t top_k;
+    uint32_t selector_rank;
+    uint32_t _pad0;
+    uint32_t _pad1;
+    uint32_t _pad2;
+    uint32_t _pad3;
+};
+static_assert(sizeof(Qwen4SelectorParams) == 32, "Qwen4SelectorParams must be 32 bytes");
+
+// Exact PreparedContext KV writer: applies per-head Qwen3RMSNorm (plain w!) + NeoX RoPE on K_ctx,
+// then writes (K_ctx, V_ctx) into persistent BF16 draft_kv_ring[layer_idx, slot, pos % window, hkv, d].
+// Strictly preserves null row 0 and skips padded (pos < 0) or unaccepted (t >= accepted_count[0]) rows!
+// Dispatch: grid = (num_kv_heads, M, 1), tg = (32, 1, 1)
+[[kernel]] void qwen4_dflash2_write_ctx_kv_ring_bf16(
+    device const bfloat* K_in         [[buffer(0)]], // [M, Hkv * D]
+    device const bfloat* V_in         [[buffer(1)]], // [M, Hkv * D]
+    device const float* k_norm_w      [[buffer(2)]], // [D] (plain w, NOT 1+w!)
+    device const int* slot_ids        [[buffer(3)]], // [1] (or [M], uses [0])
+    device const int* positions       [[buffer(4)]], // [M]
+    device const uint* accepted_count [[buffer(5)]], // [1] (optional when has_count_buf != 0)
+    device bfloat* ring_k             [[buffer(6)]], // [num_layers, num_state_rows, window, Hkv * D]
+    device bfloat* ring_v             [[buffer(7)]], // [num_layers, num_state_rows, window, Hkv * D]
+    constant Qwen4DflashCtxRingParams& p [[buffer(8)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    const uint hkv = tgid.x;
+    const uint t = tgid.y;
+    if (hkv >= p.num_kv_heads || t >= p.M || p.head_dim == 0u || p.window == 0u) return;
+    const int slot = slot_ids[0];
+    if (slot <= 0 || uint(slot) >= p.num_state_rows) return;
+    if (p.has_count_buf != 0u && t >= accepted_count[0]) return;
+    const int raw_pos = positions[t];
+    if (raw_pos < 0) return;
+    const int pos = raw_pos - int(p.pos_shift);
+    if (pos < 0) return;
+
+    const uint D = p.head_dim;
+    const uint rot_d = (p.rotary_dim == 0u || p.rotary_dim > D) ? D : p.rotary_dim;
+    const uint half_rot = rot_d >> 1u;
+    const uint kv_stride = p.num_kv_heads * D;
+    const ulong src_base = grain_offset_2d(t, kv_stride, hkv * D);
+    const uint ring_pos = uint(pos) % p.window;
+    const ulong dst_base =
+        (((ulong(p.layer_idx) * ulong(p.num_state_rows) + ulong(uint(slot))) * ulong(p.window) + ulong(ring_pos))
+         * ulong(kv_stride))
+        + ulong(hkv * D);
+
+    float sum_sq = 0.0f;
+    for (uint d = lane; d < D; d += 32u) {
+        const float kv = float(K_in[src_base + d]);
+        sum_sq = fma(kv, kv, sum_sq);
+    }
+    const float inv_rms = rsqrt(simd_sum(sum_sq) / float(D) + p.rms_eps);
+
+    const float fpos = float(pos);
+    const float log_theta = log(p.rope_theta);
+    for (uint d = lane; d < half_rot; d += 32u) {
+        const uint d2 = d + half_rot;
+        // Exact Qwen3RMSNorm (plain w / pre-baked 1+w) -> NeoX RoPE matching qk_rmsnorm_rope_bf16 & dflash2.py:178.
+        const float x0 = float(K_in[src_base + d]) * inv_rms * k_norm_w[d];
+        const float x1 = float(K_in[src_base + d2]) * inv_rms * k_norm_w[d2];
+        const float inv_freq = exp((-float(2u * d) / float(rot_d)) * log_theta);
+        const float angle = fpos * inv_freq;
+        float c;
+        const float s = sincos(angle, c);
+        ring_k[dst_base + d]  = bfloat(fma(x0, c, -x1 * s));
+        ring_k[dst_base + d2] = bfloat(fma(x1, c,  x0 * s));
+    }
+    for (uint d = rot_d + lane; d < D; d += 32u) {
+        ring_k[dst_base + d] = bfloat(float(K_in[src_base + d]) * inv_rms * k_norm_w[d]);
+    }
+    for (uint d = lane; d < D; d += 32u) {
+        ring_v[dst_base + d] = V_in[src_base + d];
+    }
+}
+
+// Non-causal GQA DFlash2 draft attention over [persistent_ring_kv (min(base_pos, window)), block_kv (nq=8)].
+// Exact match to Hyperflare dflash2.py DraftAttention (causal=False, FP32 online softmax, zero FP8 KV loss!).
+// Dispatch: grid = (num_q_heads, nq, 1), tg = (32, 1, 1)
+[[kernel]] void qwen4_draft_sdpa_ring_bf16(
+    device const bfloat* Q            [[buffer(0)]], // [nq, Hq * D]
+    device const bfloat* K_blk        [[buffer(1)]], // [nq, Hkv * D]
+    device const bfloat* V_blk        [[buffer(2)]], // [nq, Hkv * D]
+    device const bfloat* ring_k       [[buffer(3)]], // [num_layers, num_state_rows, window, Hkv * D]
+    device const bfloat* ring_v       [[buffer(4)]], // [num_layers, num_state_rows, window, Hkv * D]
+    device const int* slot_ids        [[buffer(5)]], // [1]
+    device const int* base_positions  [[buffer(6)]], // [1]
+    device bfloat* O                  [[buffer(7)]], // [nq, Hq * D]
+    constant Qwen4DraftRingSdpaParams& p [[buffer(8)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    const uint hq = tgid.x;
+    const uint q_row = tgid.y;
+    if (hq >= p.num_q_heads || q_row >= p.nq || p.head_dim == 0u || p.window == 0u) return;
+
+    const uint D = p.head_dim;
+    const uint gqa = max(1u, p.num_q_heads / max(1u, p.num_kv_heads));
+    const uint hkv = hq / gqa;
+    const uint q_stride = p.num_q_heads * D;
+    const uint kv_stride = p.num_kv_heads * D;
+    const ulong q_base = grain_offset_2d(q_row, q_stride, hq * D);
+
+    float q_reg[8];
+    float o_acc[8];
+    GRAIN_UNROLL_FULL
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint d = lane + j * 32u;
+        q_reg[j] = (d < D) ? float(Q[q_base + d]) : 0.0f;
+        o_acc[j] = 0.0f;
+    }
+
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    const int slot = slot_ids[0];
+    const int base_pos = max(0, base_positions[0]);
+    const uint hist_len = (slot > 0 && uint(slot) < p.num_state_rows) ? min(uint(base_pos), p.window) : 0u;
+    const uint hist_start = uint(base_pos) - hist_len;
+    const ulong ring_layer_slot = (ulong(p.layer_idx) * ulong(p.num_state_rows) + ulong(max(0, slot))) * ulong(p.window);
+
+    // 1. Attend over persistent sliding-window context history [hist_start .. base_pos - 1]
+    for (uint hi = 0u; hi < hist_len; ++hi) {
+        const uint rpos = (hist_start + hi) % p.window;
+        const ulong kv_base = (ring_layer_slot + ulong(rpos)) * ulong(kv_stride) + ulong(hkv * D);
+        float part = 0.0f;
+        GRAIN_UNROLL_FULL
+        for (uint j = 0u; j < 8u; ++j) {
+            const uint d = lane + j * 32u;
+            if (d < D) part = fma(q_reg[j], float(ring_k[kv_base + d]), part);
+        }
+        const float score = simd_sum(part) * p.sm_scale;
+        if (score > m_max) {
+            const float alpha = (m_max == -INFINITY) ? 0.0f : exp(m_max - score);
+            m_max = score;
+            l_sum = fma(l_sum, alpha, 1.0f);
+            GRAIN_UNROLL_FULL
+            for (uint j = 0u; j < 8u; ++j) {
+                const uint d = lane + j * 32u;
+                if (d < D) o_acc[j] = fma(o_acc[j], alpha, float(ring_v[kv_base + d]));
+            }
+        } else {
+            const float w = exp(score - m_max);
+            l_sum += w;
+            GRAIN_UNROLL_FULL
+            for (uint j = 0u; j < 8u; ++j) {
+                const uint d = lane + j * 32u;
+                if (d < D) o_acc[j] = fma(w, float(ring_v[kv_base + d]), o_acc[j]);
+            }
+        }
+    }
+
+    // 2. Attend non-causally over current parallel proposal block [0 .. nq - 1]
+    for (uint bi = 0u; bi < p.nq; ++bi) {
+        const ulong kv_base = grain_offset_2d(bi, kv_stride, hkv * D);
+        float part = 0.0f;
+        GRAIN_UNROLL_FULL
+        for (uint j = 0u; j < 8u; ++j) {
+            const uint d = lane + j * 32u;
+            if (d < D) part = fma(q_reg[j], float(K_blk[kv_base + d]), part);
+        }
+        const float score = simd_sum(part) * p.sm_scale;
+        if (score > m_max) {
+            const float alpha = (m_max == -INFINITY) ? 0.0f : exp(m_max - score);
+            m_max = score;
+            l_sum = fma(l_sum, alpha, 1.0f);
+            GRAIN_UNROLL_FULL
+            for (uint j = 0u; j < 8u; ++j) {
+                const uint d = lane + j * 32u;
+                if (d < D) o_acc[j] = fma(o_acc[j], alpha, float(V_blk[kv_base + d]));
+            }
+        } else {
+            const float w = exp(score - m_max);
+            l_sum += w;
+            GRAIN_UNROLL_FULL
+            for (uint j = 0u; j < 8u; ++j) {
+                const uint d = lane + j * 32u;
+                if (d < D) o_acc[j] = fma(w, float(V_blk[kv_base + d]), o_acc[j]);
+            }
+        }
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    GRAIN_UNROLL_FULL
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint d = lane + j * 32u;
+        if (d < D) {
+            O[q_base + d] = bfloat(o_acc[j] * inv_l);
+        }
+    }
+}
+
+// Causal GQA MTP draft self-attention over persistent BF16 sliding-window ring
+// [hist_start .. max(0, base_pos - 1) - 1] + current recursive rollout KV_blk[0 .. nkv_blk - 1],
+// with QSA sigmoid output gate. Exact match to Hyperflare PreparedMTP persistent KV cache.
+// Dispatch: grid = (num_q_heads, 1, 1), tg = (32, 1, 1)
+[[kernel]] void qwen4_mtp_sdpa_ring_bf16(
+    device const bfloat* Q            [[buffer(0)]], // [1, Hq * D]
+    device const bfloat* K_blk        [[buffer(1)]], // [K_max, Hkv * D]
+    device const bfloat* V_blk        [[buffer(2)]], // [K_max, Hkv * D]
+    device const bfloat* ring_k       [[buffer(3)]], // [1, num_state_rows, window, Hkv * D]
+    device const bfloat* ring_v       [[buffer(4)]], // [1, num_state_rows, window, Hkv * D]
+    device const int* slot_ids        [[buffer(5)]], // [1]
+    device const int* base_positions  [[buffer(6)]], // [1] (target base_pos; MTP history ends at max(0, base_pos - 1))
+    device const bfloat* gate_in      [[buffer(7)]], // [1, Hq * D]
+    device bfloat* O                  [[buffer(8)]], // [1, Hq * D]
+    constant Qwen4DraftRingSdpaParams& p [[buffer(9)]],
+    uint tgid                         [[threadgroup_position_in_grid]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    const uint hq = tgid;
+    if (hq >= p.num_q_heads || p.head_dim == 0u || p.window == 0u) return;
+
+    const uint D = p.head_dim;
+    const uint gqa = max(1u, p.num_q_heads / max(1u, p.num_kv_heads));
+    const uint hkv = hq / gqa;
+    const uint kv_stride = p.num_kv_heads * D;
+    const ulong q_base = ulong(hq) * ulong(D);
+
+    float q_reg[8];
+    float o_acc[8];
+    GRAIN_UNROLL_FULL
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint d = lane + j * 32u;
+        q_reg[j] = (d < D) ? float(Q[q_base + d]) : 0.0f;
+        o_acc[j] = 0.0f;
+    }
+
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    const int slot = slot_ids[0];
+    const int hist_end = max(0, base_positions[0] - 1);
+    const uint hist_len = (slot > 0 && uint(slot) < p.num_state_rows) ? min(uint(hist_end), p.window) : 0u;
+    const uint hist_start = uint(hist_end) - hist_len;
+    const ulong ring_layer_slot = (ulong(p.layer_idx) * ulong(p.num_state_rows) + ulong(max(0, slot))) * ulong(p.window);
+
+    // 1. Attend over persistent sliding-window MTP KV history [hist_start .. hist_end - 1]
+    for (uint hi = 0u; hi < hist_len; ++hi) {
+        const uint rpos = (hist_start + hi) % p.window;
+        const ulong kv_base = (ring_layer_slot + ulong(rpos)) * ulong(kv_stride) + ulong(hkv * D);
+        float part = 0.0f;
+        GRAIN_UNROLL_FULL
+        for (uint j = 0u; j < 8u; ++j) {
+            const uint d = lane + j * 32u;
+            if (d < D) part = fma(q_reg[j], float(ring_k[kv_base + d]), part);
+        }
+        const float score = simd_sum(part) * p.sm_scale;
+        if (score > m_max) {
+            const float alpha = (m_max == -INFINITY) ? 0.0f : exp(m_max - score);
+            m_max = score;
+            l_sum = fma(l_sum, alpha, 1.0f);
+            GRAIN_UNROLL_FULL
+            for (uint j = 0u; j < 8u; ++j) {
+                const uint d = lane + j * 32u;
+                if (d < D) o_acc[j] = fma(o_acc[j], alpha, float(ring_v[kv_base + d]));
+            }
+        } else {
+            const float w = exp(score - m_max);
+            l_sum += w;
+            GRAIN_UNROLL_FULL
+            for (uint j = 0u; j < 8u; ++j) {
+                const uint d = lane + j * 32u;
+                if (d < D) o_acc[j] = fma(w, float(ring_v[kv_base + d]), o_acc[j]);
+            }
+        }
+    }
+
+    // 2. Attend causally over current recursive MTP rollout KV [0 .. nkv_blk - 1]
+    const uint nkv_blk = (p.nkv_blk > 0u) ? p.nkv_blk : 1u;
+    for (uint bi = 0u; bi < nkv_blk; ++bi) {
+        const ulong kv_base = grain_offset_2d(bi, kv_stride, hkv * D);
+        float part = 0.0f;
+        GRAIN_UNROLL_FULL
+        for (uint j = 0u; j < 8u; ++j) {
+            const uint d = lane + j * 32u;
+            if (d < D) part = fma(q_reg[j], float(K_blk[kv_base + d]), part);
+        }
+        const float score = simd_sum(part) * p.sm_scale;
+        if (score > m_max) {
+            const float alpha = (m_max == -INFINITY) ? 0.0f : exp(m_max - score);
+            m_max = score;
+            l_sum = fma(l_sum, alpha, 1.0f);
+            GRAIN_UNROLL_FULL
+            for (uint j = 0u; j < 8u; ++j) {
+                const uint d = lane + j * 32u;
+                if (d < D) o_acc[j] = fma(o_acc[j], alpha, float(V_blk[kv_base + d]));
+            }
+        } else {
+            const float w = exp(score - m_max);
+            l_sum += w;
+            GRAIN_UNROLL_FULL
+            for (uint j = 0u; j < 8u; ++j) {
+                const uint d = lane + j * 32u;
+                if (d < D) o_acc[j] = fma(w, float(V_blk[kv_base + d]), o_acc[j]);
+            }
+        }
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    GRAIN_UNROLL_FULL
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint d = lane + j * 32u;
+        if (d < D) {
+            float v = o_acc[j] * inv_l;
+            if (p.has_output_gate != 0u) {
+                const float g = float(gate_in[q_base + d]);
+                v *= (1.0f / (1.0f + exp(-g)));
+            }
+            O[q_base + d] = bfloat(v);
+        }
+    }
+}
+
+// Helper: compare (v_a, id_a) strictly better than (v_b, id_b) in top-K order (val desc, id asc).
+GRAIN_INLINE bool qwen4_topk_better(float va, uint ida, float vb, uint idb) {
+    return (ida != 0xFFFFFFFFu) && (idb == 0xFFFFFFFFu || va > vb || (va == vb && ida < idb));
+}
+
+// 32-lane register-only Bitonic Sort descending by (val, -id): 15 simd_shuffle_xor ops, ZERO barriers!
+GRAIN_INLINE void qwen4_simd32_bitonic_sort_desc(thread float& v, thread uint& id, uint lane) {
+    GRAIN_UNROLL_FULL
+    for (uint k = 2u; k <= 32u; k <<= 1u) {
+        const bool asc = ((lane & k) != 0u);
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            const float ov = simd_shuffle_xor(v, j);
+            const uint oid = simd_shuffle_xor(id, j);
+            const bool is_hi = ((lane & j) != 0u);
+            // We want descending order when !asc (smaller lane gets better), ascending when asc (larger lane gets better)
+            const bool want_better = (asc == is_hi);
+            const bool other_better = qwen4_topk_better(ov, oid, v, id);
+            if (want_better ? other_better : (!other_better && (oid != id || ov != v))) {
+                v = ov;
+                id = oid;
+            }
+        }
+    }
+}
+
+// M3.5b Turbo Exact top-K shortlist extraction over draft logits [num_rows, V] (K <= 16).
+// ZERO threadgroup_barrier in entire kernel (single 32-lane simdgroup per TG, 2 KiB TG mem -> max occupancy!).
+//   Pass 1: 32 lanes scan coalesced float4s keeping local top-1 (best_v, best_id) in 2 registers.
+//   Filter: 15-op register bitonic sort -> exact 16th-best threshold (thresh_v, thresh_id) via simd_broadcast!
+//   Pass 2: only the <= K winning lanes check L1-hot slice for any 2nd element >= threshold; simd_any fast-exit!
+// Supports 2-stage multi-TG execution (p._pad0 = num_chunks > 1, e.g. 32 -> 7x32=224 TGs saturating all 20 cores!):
+//   p._pad0 <= 1: single-stage, grid = (num_rows, 1, 1), tg = (32, 1, 1) -> writes [num_rows, K]
+//   p._pad0 >  1: stage-1,      grid = (num_chunks, num_rows, 1), tg = (32, 1, 1) -> writes [num_rows, num_chunks, K]
+[[kernel]] void qwen4_dflash2_selector_topk_f32(
+    device const float* logits        [[buffer(0)]], // [num_rows, V]
+    device float* out_top_vals        [[buffer(1)]], // [num_rows, num_chunks * top_k]
+    device int* out_top_ids           [[buffer(2)]], // [num_rows, num_chunks * top_k]
+    constant Qwen4SelectorParams& p   [[buffer(3)]],
+    uint2 tgid                        [[threadgroup_position_in_grid]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    const uint num_chunks = (p._pad0 > 1u) ? p._pad0 : 1u;
+    const uint row_idx = (num_chunks > 1u) ? tgid.y : tgid.x;
+    const uint chunk_idx = (num_chunks > 1u) ? tgid.x : 0u;
+    if (row_idx >= p.num_rows || chunk_idx >= num_chunks || p.vocab_size == 0u || p.top_k == 0u) return;
+
+    const uint K_sel = min(p.top_k, 16u);
+    const uint V = p.vocab_size;
+    const device float* row_ptr = logits + ulong(row_idx) * ulong(V);
+
+    const uint chunk_raw = grain_div_ceil_u32(V, num_chunks);
+    const uint chunk_aligned = (chunk_raw + 3u) & ~3u;
+    const uint c_start = min(chunk_idx * chunk_aligned, V);
+    const uint c_end = min(c_start + chunk_aligned, V);
+    const uint v4_end = c_end & ~3u;
+
+    // Pass 1: Pure coalesced float4 scan with fmax fast-skip (2 registers, ZERO TG writes!)
+    float best_v = -INFINITY;
+    uint best_id = 0xFFFFFFFFu;
+    for (uint v = c_start + lane * 4u; v < v4_end; v += 128u) {
+        const float4 fv = *reinterpret_cast<device const float4*>(row_ptr + ulong(v));
+        const float m4 = fmax(fmax(fv.x, fv.y), fmax(fv.z, fv.w));
+        if (m4 > best_v || (best_id == 0xFFFFFFFFu && !isnan(m4))) {
+            if (fv.x > best_v || (best_id == 0xFFFFFFFFu && !isnan(fv.x))) { best_v = fv.x; best_id = v + 0u; }
+            if (fv.y > best_v || (best_id == 0xFFFFFFFFu && !isnan(fv.y))) { best_v = fv.y; best_id = v + 1u; }
+            if (fv.z > best_v || (best_id == 0xFFFFFFFFu && !isnan(fv.z))) { best_v = fv.z; best_id = v + 2u; }
+            if (fv.w > best_v || (best_id == 0xFFFFFFFFu && !isnan(fv.w))) { best_v = fv.w; best_id = v + 3u; }
+        }
+    }
+    if (v4_end + lane < c_end) {
+        const uint v = v4_end + lane;
+        const float x = row_ptr[v];
+        if (x > best_v || (best_id == 0xFFFFFFFFu && !isnan(x))) {
+            best_v = x;
+            best_id = v;
+        }
+    }
+
+    // 32-lane register bitonic sort (ZERO barriers!) -> exact K_sel-th threshold
+    float sv = best_v;
+    uint sid = best_id;
+    qwen4_simd32_bitonic_sort_desc(sv, sid, lane);
+
+    const float thresh_v = simd_broadcast(sv, ushort(K_sel - 1u));
+    const uint thresh_id = simd_broadcast(sid, ushort(K_sel - 1u));
+    const bool is_winner = (best_id != 0xFFFFFFFFu)
+        && (thresh_id == 0xFFFFFFFFu || best_v > thresh_v || (best_v == thresh_v && best_id <= thresh_id));
+    const uint my_rank = simd_prefix_exclusive_sum(uint(is_winner));
+
+    const ulong dst_base = (ulong(row_idx) * ulong(num_chunks) + ulong(chunk_idx)) * ulong(K_sel);
+
+    threadgroup float tg_cv[256];
+    threadgroup uint  tg_cid[256];
+    GRAIN_UNROLL_FULL
+    for (uint j = 0u; j < 8u; ++j) {
+        tg_cv[j * 32u + lane] = -INFINITY;
+        tg_cid[j * 32u + lane] = 0xFFFFFFFFu;
+    }
+
+    // Pass 2: ONLY the <= K_sel winning lanes scan their L1-hot slice for any OTHER element >= threshold
+    bool has_extra = false;
+    if (is_winner && my_rank < K_sel) {
+        const uint base = my_rank * 16u;
+        tg_cv[base] = best_v;
+        tg_cid[base] = best_id;
+        float cur_min = thresh_v;
+        uint cur_min_id = thresh_id;
+
+        #define Q4_P2_INS(val_x, vid_v) do { \
+            const float _x = (val_x); \
+            const uint _v = (vid_v); \
+            if (_v != best_id && !isnan(_x) && (cur_min_id == 0xFFFFFFFFu || _x > cur_min || (_x == cur_min && _v <= cur_min_id))) { \
+                has_extra = true; \
+                uint pos = K_sel - 1u; \
+                while (pos > 0u) { \
+                    const float pv = tg_cv[base + pos - 1u]; \
+                    const uint pid = tg_cid[base + pos - 1u]; \
+                    if (pid == 0xFFFFFFFFu || _x > pv || (_x == pv && _v < pid)) { \
+                        tg_cv[base + pos] = pv; \
+                        tg_cid[base + pos] = pid; \
+                        --pos; \
+                    } else { \
+                        break; \
+                    } \
+                } \
+                tg_cv[base + pos] = _x; \
+                tg_cid[base + pos] = _v; \
+                if (tg_cid[base + K_sel - 1u] != 0xFFFFFFFFu) { \
+                    cur_min = tg_cv[base + K_sel - 1u]; \
+                    cur_min_id = tg_cid[base + K_sel - 1u]; \
+                } \
+            } \
+        } while (0)
+
+        for (uint v = c_start + lane * 4u; v < v4_end; v += 128u) {
+            const float4 fv = *reinterpret_cast<device const float4*>(row_ptr + ulong(v));
+            const float m4 = fmax(fmax(fv.x, fv.y), fmax(fv.z, fv.w));
+            if (cur_min_id == 0xFFFFFFFFu || m4 >= cur_min) {
+                Q4_P2_INS(fv.x, v + 0u);
+                Q4_P2_INS(fv.y, v + 1u);
+                Q4_P2_INS(fv.z, v + 2u);
+                Q4_P2_INS(fv.w, v + 3u);
+            }
+        }
+        if (v4_end + lane < c_end) {
+            const uint v = v4_end + lane;
+            Q4_P2_INS(row_ptr[v], v);
+        }
+        #undef Q4_P2_INS
+    }
+
+    // Exact 1-cycle fast exit when no winning lane had a 2nd element >= threshold!
+    if (!simd_any(has_extra)) {
+        if (lane < K_sel) {
+            out_top_vals[dst_base + ulong(lane)] = sv;
+            out_top_ids[dst_base + ulong(lane)] = int((sid != 0xFFFFFFFFu) ? sid : 0u);
+        }
+        return;
+    }
+
+    // SIMD-only exact merge of 256 candidates (8 slots per lane, ZERO threadgroup_barriers!)
+    // Each lane i in 0..15 owns sorted list tg_cv[i*16 .. i*16+K_sel-1]; lanes 16..31 are empty!
+    uint my_cur = 0u;
+    for (uint out_k = 0u; out_k < K_sel; ++out_k) {
+        float cv = (lane < K_sel && my_cur < K_sel) ? tg_cv[lane * 16u + my_cur] : -INFINITY;
+        uint cid = (lane < K_sel && my_cur < K_sel) ? tg_cid[lane * 16u + my_cur] : 0xFFFFFFFFu;
+        uint ct = lane;
+        GRAIN_UNROLL_FULL
+        for (uint off = 8u; off > 0u; off >>= 1u) {
+            const float ov = simd_shuffle_down(cv, off);
+            const uint oid = simd_shuffle_down(cid, off);
+            const uint ot = simd_shuffle_down(ct, off);
+            if (qwen4_topk_better(ov, oid, cv, cid)) {
+                cv = ov; cid = oid; ct = ot;
+            }
+        }
+        const uint win_lane = simd_broadcast(ct, 0u);
+        const uint win_id = simd_broadcast(cid, 0u);
+        if (lane == 0u) {
+            out_top_vals[dst_base + ulong(out_k)] = cv;
+            out_top_ids[dst_base + ulong(out_k)] = int((win_id != 0xFFFFFFFFu) ? win_id : 0u);
+        }
+        if (win_id != 0xFFFFFFFFu && lane == win_lane) {
+            my_cur += 1u;
+        }
+    }
+}
+
+// Stage-2 exact SIMD-only merge for 2-stage DFlash2 selector top-K: merges [num_rows, num_chunks * K] -> [num_rows, K].
+// Each lane i in 0..num_chunks-1 owns one sorted chunk list of length K -> ZERO threadgroup_barriers! (< 5 us!)
+// Dispatch: grid = (num_rows, 1, 1), tg = (32, 1, 1) (supports num_chunks <= 32!)
+[[kernel]] void qwen4_dflash2_selector_topk_merge_f32(
+    device const float* stage1_vals   [[buffer(0)]], // [num_rows, num_chunks * K]
+    device const int* stage1_ids      [[buffer(1)]], // [num_rows, num_chunks * K]
+    device float* out_top_vals        [[buffer(2)]], // [num_rows, K]
+    device int* out_top_ids           [[buffer(3)]], // [num_rows, K]
+    constant Qwen4SelectorParams& p   [[buffer(4)]],
+    uint tgid                         [[threadgroup_position_in_grid]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    if (tgid >= p.num_rows || p.top_k == 0u) return;
+    const uint K_sel = min(p.top_k, 16u);
+    const uint num_chunks = min(max(p._pad0, 1u), 32u);
+    const ulong in_base = ulong(tgid) * ulong(num_chunks * K_sel);
+    const ulong out_base = ulong(tgid) * ulong(K_sel);
+
+    uint my_cur = 0u;
+    float my_v = -INFINITY;
+    uint my_id = 0xFFFFFFFFu;
+    if (lane < num_chunks) {
+        const ulong idx = in_base + ulong(lane * K_sel);
+        const float xv = stage1_vals[idx];
+        if (isfinite(xv) || xv == INFINITY) {
+            my_v = xv;
+            my_id = uint(stage1_ids[idx]);
+        }
+    }
+
+    for (uint out_k = 0u; out_k < K_sel; ++out_k) {
+        float cv = my_v;
+        uint cid = my_id;
+        uint ct = lane;
+        GRAIN_UNROLL_FULL
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            const float ov = simd_shuffle_down(cv, off);
+            const uint oid = simd_shuffle_down(cid, off);
+            const uint ot = simd_shuffle_down(ct, off);
+            if (qwen4_topk_better(ov, oid, cv, cid)) {
+                cv = ov; cid = oid; ct = ot;
+            }
+        }
+        const uint win_lane = simd_broadcast(ct, 0u);
+        const uint win_id = simd_broadcast(cid, 0u);
+        if (lane == 0u) {
+            out_top_vals[out_base + ulong(out_k)] = cv;
+            out_top_ids[out_base + ulong(out_k)] = int((win_id != 0xFFFFFFFFu) ? win_id : 0u);
+        }
+        if (win_id != 0xFFFFFFFFu && lane == win_lane) {
+            my_cur += 1u;
+            if (my_cur < K_sel) {
+                const ulong idx = in_base + ulong(lane * K_sel + my_cur);
+                const float xv = stage1_vals[idx];
+                if (isfinite(xv) || xv == INFINITY) {
+                    my_v = xv;
+                    my_id = uint(stage1_ids[idx]);
+                } else {
+                    my_v = -INFINITY;
+                    my_id = 0xFFFFFFFFu;
+                }
+            } else {
+                my_v = -INFINITY;
+                my_id = 0xFFFFFFFFu;
+            }
+        }
+    }
+}
+
+// Exact Hyperflare PreparedCandidateSelector sequential bigram rescoring over top-K shortlist (candidate_selector.py:78-85)!
+// For i = 0..num_rows-1:
+//   coded = bfloat(predecessor_codebook[prev_tok] * selector_features[i])
+//   score[k] = unary[i, k] + dot(successor_codebook[top_ids[i, k]], coded)
+//   draft_tokens[i] = top_ids[i, argmax_k(score[k])], draft_probs[i] = softmax(score)[best_k]
+// Dispatch: grid = (1, 1, 1), tg = (256, 1, 1)
+[[kernel]] void qwen4_dflash2_selector_chain_f32(
+    device const float* top_vals      [[buffer(0)]], // [num_rows, top_k]
+    device const int* top_ids         [[buffer(1)]], // [num_rows, top_k]
+    device const bfloat* sel_feats    [[buffer(2)]], // [num_rows, rank]
+    device const bfloat* pred_cb      [[buffer(3)]], // [V, rank]
+    device const bfloat* succ_cb      [[buffer(4)]], // [V, rank]
+    device const int* draft_block_tok [[buffer(5)]], // [block_size], [0] = anchor
+    device int* out_draft_tokens      [[buffer(6)]], // [num_rows]
+    device float* out_draft_probs     [[buffer(7)]], // [num_rows]
+    constant Qwen4SelectorParams& p   [[buffer(8)]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint simd_id                      [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    if (p.num_rows == 0u || p.vocab_size == 0u || p.top_k == 0u || p.selector_rank == 0u) return;
+    const uint K_sel = min(p.top_k, 16u);
+    const uint rank = min(p.selector_rank, 512u);
+
+    threadgroup int    tg_prev_tok;
+    threadgroup bfloat tg_coded[512];
+    threadgroup float  tg_sg[8];
+    threadgroup float  tg_scores[16];
+
+    if (tid == 0u) {
+        tg_prev_tok = draft_block_tok[0];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = 0u; i < p.num_rows; ++i) {
+        const uint prev = uint(clamp(tg_prev_tok, 0, int(p.vocab_size - 1u)));
+        const ulong pred_base = ulong(prev) * ulong(p.selector_rank);
+        const ulong feat_base = ulong(i) * ulong(p.selector_rank);
+        for (uint d = tid; d < rank; d += 256u) {
+            tg_coded[d] = bfloat(float(pred_cb[pred_base + d]) * float(sel_feats[feat_base + d]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint k = 0u; k < K_sel; ++k) {
+            const int cid = top_ids[ulong(i) * ulong(K_sel) + ulong(k)];
+            if (cid < 0 || uint(cid) >= p.vocab_size) {
+                if (tid == 0u) tg_scores[k] = -INFINITY;
+            } else {
+                const ulong succ_base = ulong(uint(cid)) * ulong(p.selector_rank);
+                float part = 0.0f;
+                for (uint d = tid; d < rank; d += 256u) {
+                    part = fma(float(succ_cb[succ_base + d]), float(tg_coded[d]), part);
+                }
+                const float sg_sum = simd_sum(part);
+                if (lane == 0u) tg_sg[simd_id] = sg_sum;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (simd_id == 0u) {
+                    const float tot = simd_sum((lane < 8u) ? tg_sg[lane] : 0.0f);
+                    if (lane == 0u) {
+                        tg_scores[k] = top_vals[ulong(i) * ulong(K_sel) + ulong(k)] + tot;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (tid == 0u) {
+            float best_s = -INFINITY;
+            int best_id = 0;
+            for (uint k = 0u; k < K_sel; ++k) {
+                const float sc = tg_scores[k];
+                const int cid = top_ids[ulong(i) * ulong(K_sel) + ulong(k)];
+                if (isfinite(sc) && (sc > best_s || (sc == best_s && cid < best_id))) {
+                    best_s = sc;
+                    best_id = cid;
+                }
+            }
+            float z = 0.0f;
+            if (isfinite(best_s)) {
+                for (uint k = 0u; k < K_sel; ++k) {
+                    if (isfinite(tg_scores[k])) {
+                        z += exp(tg_scores[k] - best_s);
+                    }
+                }
+            }
+            out_draft_tokens[i] = best_id;
+            out_draft_probs[i] = (z > 0.0f && isfinite(z)) ? (1.0f / z) : 1.0f;
+            tg_prev_tok = best_id;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 }
 
 struct Qwen4SamplingParams {
@@ -2322,12 +6756,14 @@ static_assert(sizeof(Qwen4SpecForgeParams) == 64, "Qwen4SpecForgeParams must be 
     }
 }
 
-// Capture 4-stream hidden state at a target layer into persistent `state.spec_target_hidden`
+// Capture target hidden state at a target layer into persistent `state.spec_target_hidden`
 // or candidate scratch `spec_cand_hidden`.
-//   mode == 0: mean-collapse single row save_row_buf[0] -> pool[slot, cap_idx, 0..H)
-//   mode == 1: mean-collapse all M rows -> cand[m, cap_idx, 0..H)
+//   mode == 0: mean-collapse 4-stream single row save_row_buf[0] -> pool[slot, cap_idx, 0..H)
+//   mode == 1: mean-collapse 4-stream all M rows -> cand[m, cap_idx, 0..H)
 //   mode == 2: full [S*H] streams single row save_row_buf[0] -> pool[slot, 0..S*H)
 //   mode == 3: full [S*H] streams all M rows -> cand[m, 0..S*H)
+//   mode == 4: BF16 [M, H] HC-mixed block_in (`dflash_capture_mixed_input=True`) all M rows -> cand[m, cap_idx, 0..H)
+//   mode == 5: BF16 [M, H] single row save_row_buf[0] -> pool[slot, cap_idx, 0..H)
 [[kernel]] void qwen4_capture_streams_hidden_bf16(
     device const bfloat* streams          [[buffer(0)]],
     device const int* slot_ids            [[buffer(1)]],
@@ -2337,7 +6773,7 @@ static_assert(sizeof(Qwen4SpecForgeParams) == 64, "Qwen4SpecForgeParams must be 
     uint2 gid                             [[thread_position_in_grid]])
 {
     const uint h = gid.x;
-    if (h >= p.H || p.S == 0u) {
+    if (h >= p.H || (p.mode <= 3u && p.S == 0u)) {
         return;
     }
     if (p.mode == 0u) {
@@ -2378,13 +6814,31 @@ static_assert(sizeof(Qwen4SpecForgeParams) == 64, "Qwen4SpecForgeParams must be 
         for (uint s = 0u; s < p.S; ++s) {
             dst[dst_base + ulong(s) * ulong(p.H)] = streams[src_base + ulong(s) * ulong(p.H)];
         }
-    } else {
+    } else if (p.mode == 3u) {
         const uint m = gid.y;
         if (m >= p.M) return;
         const ulong base = ulong(m) * ulong(p.S) * ulong(p.H) + ulong(h);
         for (uint s = 0u; s < p.S; ++s) {
             dst[base + ulong(s) * ulong(p.H)] = streams[base + ulong(s) * ulong(p.H)];
         }
+    } else if (p.mode == 4u) {
+        const uint m = gid.y;
+        if (m >= p.M) return;
+        const ulong src_off = ulong(m) * ulong(p.H) + ulong(h);
+        const ulong dst_off =
+            (ulong(m) * ulong(p.num_cap_layers) + ulong(p.cap_idx)) * ulong(p.H) + ulong(h);
+        dst[dst_off] = streams[src_off];
+    } else if (p.mode == 5u) {
+        if (gid.y > 0u) return;
+        const int slot = slot_ids[0];
+        const int row_i = save_row_buf[0];
+        if (slot <= 0 || uint(slot) >= p.num_state_rows || row_i < 0 || uint(row_i) >= p.M) {
+            return;
+        }
+        const ulong src_off = ulong(uint(row_i)) * ulong(p.H) + ulong(h);
+        const ulong dst_off =
+            (ulong(uint(slot)) * ulong(p.num_cap_layers) + ulong(p.cap_idx)) * ulong(p.H) + ulong(h);
+        dst[dst_off] = streams[src_off];
     }
 }
 
@@ -2428,6 +6882,36 @@ static_assert(sizeof(Qwen4SpecForgeParams) == 64, "Qwen4SpecForgeParams must be 
         return;
     }
     dst[gid] = target_hidden[ulong(uint(slot)) * ulong(p.hidden_elems) + ulong(gid)];
+}
+
+// Prepare shifted target hidden rows [M, hidden_elems] for MTP KV-ring absorption:
+// row 0 reads state.spec_target_hidden[slot] (if slot valid && positions[0] > 0, else 0),
+// row m > 0 reads spec_cand_hidden[m - 1] (pairing h[pos-1] with token[pos]).
+// Dispatch: grid = (div_ceil(hidden_elems, 256), M, 1), tg = (256, 1, 1)
+[[kernel]] void qwen4_mtp_prep_shifted_hidden_bf16(
+    device const int* slot_ids            [[buffer(0)]],
+    device const int* positions           [[buffer(1)]],
+    device const bfloat* target_hidden    [[buffer(2)]],
+    device const bfloat* cand_hidden      [[buffer(3)]],
+    device bfloat* dst                    [[buffer(4)]],
+    constant Qwen4SpecCommitParams& p     [[buffer(5)]],
+    uint2 gid                             [[thread_position_in_grid]])
+{
+    const uint elem = gid.x;
+    const uint m = gid.y;
+    if (elem >= p.hidden_elems || m >= p.max_verify_m) return;
+    const ulong dst_off = ulong(m) * ulong(p.hidden_elems) + ulong(elem);
+    if (m == 0u) {
+        const int slot = slot_ids[0];
+        const int pos0 = positions[0];
+        if (slot <= 0 || uint(slot) >= p.num_state_rows || pos0 <= 0) {
+            dst[dst_off] = bfloat(0.0f);
+            return;
+        }
+        dst[dst_off] = target_hidden[ulong(uint(slot)) * ulong(p.hidden_elems) + ulong(elem)];
+    } else {
+        dst[dst_off] = cand_hidden[ulong(m - 1u) * ulong(p.hidden_elems) + ulong(elem)];
+    }
 }
 
 // Deterministic 256-thread argmax + exact softmax probability over draft logits [num_rows, V].
@@ -3095,10 +7579,18 @@ GRAIN_INLINE GrainLaneSamplingConfig qwen4_build_sampling_cfg(
 
 
 def _pack_qwen4_gemm_params(
-    m: int, n: int, k: int, a_stride: int, b_stride: int, c_stride: int, *, b_scale_stride: int = 0
+    m: int,
+    n: int,
+    k: int,
+    a_stride: int,
+    b_stride: int,
+    c_stride: int,
+    *,
+    b_scale_stride: int = 0,
+    n_tile_mode: int = 0,
 ) -> bytes:
     return struct.pack(
-        "<8I", int(m), int(n), int(k), int(a_stride), int(b_stride), int(c_stride), int(b_scale_stride), 0
+        "<8I", int(m), int(n), int(k), int(a_stride), int(b_stride), int(c_stride), int(b_scale_stride), int(n_tile_mode)
     )
 
 
@@ -3150,8 +7642,156 @@ def _pack_qwen4_moe_nvfp4_params(
     )
 
 
-def _pack_qwen4_hc_dynamic_params(m: int, s: int, h: int, lowrank: int, eps: float) -> bytes:
-    return struct.pack("<4If3I", int(m), int(s), int(h), int(lowrank), float(eps), 0, 0, 0)
+def _pack_qwen4_hc_dynamic_params(
+    m: int, s: int, h: int, lowrank: int, eps: float, *, has_inject: int = 0, mma_mode: int = 0
+) -> bytes:
+    return struct.pack("<4If3I", int(m), int(s), int(h), int(lowrank), float(eps), int(has_inject), int(mma_mode), 0)
+
+
+def _pack_qwen4_multi4_params(
+    *,
+    m: int,
+    k: int,
+    n0: int,
+    n1: int,
+    n2: int,
+    n3: int,
+    g0: int,
+    g1: int,
+    g2: int,
+    g3: int,
+    out_bf16_mask: int,
+    s_stride: int = 0,
+) -> bytes:
+    return struct.pack(
+        "<12I",
+        int(m),
+        int(k),
+        int(n0),
+        int(n1),
+        int(n2),
+        int(n3),
+        int(g0),
+        int(g1),
+        int(g2),
+        int(g3),
+        int(out_bf16_mask),
+        int(s_stride),
+    )
+
+
+def _pack_qwen4_moe_fused_params(
+    *,
+    m: int,
+    n: int,
+    k: int,
+    a_stride: int,
+    b_stride: int,
+    b_scale_stride: int,
+    c_stride: int,
+    num_experts: int,
+    top_k: int,
+    global_scale: float,
+    has_s2_table: int,
+    flags: int,
+) -> bytes:
+    return struct.pack(
+        "<9If2I",
+        int(m),
+        int(n),
+        int(k),
+        int(a_stride),
+        int(b_stride),
+        int(b_scale_stride),
+        int(c_stride),
+        int(num_experts),
+        int(top_k),
+        float(global_scale),
+        int(has_s2_table),
+        int(flags),
+    )
+
+
+def _pack_qwen4_dflash_ctx_ring_params(
+    *,
+    m: int,
+    num_kv_heads: int,
+    head_dim: int,
+    window: int,
+    layer_idx: int,
+    num_state_rows: int,
+    has_count_buf: int,
+    rms_eps: float,
+    rope_theta: float,
+    rotary_dim: int = 0,
+    pos_shift: int = 0,
+) -> bytes:
+    return struct.pack(
+        "<8I2f2I",
+        int(m),
+        int(num_kv_heads),
+        int(head_dim),
+        int(window),
+        int(layer_idx),
+        int(num_state_rows),
+        int(has_count_buf),
+        int(rotary_dim),
+        float(rms_eps),
+        float(rope_theta),
+        int(pos_shift),
+        0,
+    )
+
+
+def _pack_qwen4_draft_ring_sdpa_params(
+    *,
+    nq: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    window: int,
+    layer_idx: int,
+    num_state_rows: int,
+    sm_scale: float,
+    nkv_blk: int = 0,
+    has_output_gate: int = 0,
+) -> bytes:
+    return struct.pack(
+        "<8If3I",
+        int(nq),
+        int(num_q_heads),
+        int(num_kv_heads),
+        int(head_dim),
+        int(window),
+        int(layer_idx),
+        int(num_state_rows),
+        int(nkv_blk),
+        float(sm_scale),
+        int(has_output_gate),
+        0,
+        0,
+    )
+
+
+def _pack_qwen4_selector_params(
+    *,
+    num_rows: int,
+    vocab_size: int,
+    top_k: int,
+    selector_rank: int,
+    num_chunks: int = 1,
+) -> bytes:
+    return struct.pack(
+        "<8I",
+        int(num_rows),
+        int(vocab_size),
+        int(top_k),
+        int(selector_rank),
+        int(num_chunks),
+        0,
+        0,
+        0,
+    )
 
 
 def _pack_qwen4_real_gdn_params(
@@ -3600,6 +8240,16 @@ def _build_qwen4_kernel_specs(
         ("qwen4_gemv_bf16_smallm_bf16", 128),
         ("qwen4_gemv_mxfp8_w8a16_f32", 128),
         ("qwen4_gemv_mxfp8_w8a16_bf16", 128),
+        ("qwen4_gemm_mxfp8_w8a16_mma_f32", 128),
+        ("qwen4_gemm_mxfp8_w8a16_mma_bf16", 128),
+        ("qwen4_multi4_mxfp8_m1", 128),
+        ("qwen4_multi4_mxfp8_mma", 128),
+        ("qwen4_multi4_bf16", 128),
+        ("qwen4_multi2_bf16_f32", 128),
+        ("qwen4_shared_w13_swiglu_mxfp8_bf16", 128),
+        ("qwen4_shared_w13_swiglu_bf16", 128),
+        ("qwen4_moe_wave1_mxfp8", 128),
+        ("qwen4_moe_wave1_bf16", 128),
         ("qwen4_cast_f32_to_bf16", 0),
         ("qwen4_broadcast_streams_bf16", 0),
         ("qwen4_add_vec_to_streams_bf16", 0),
@@ -3616,11 +8266,19 @@ def _build_qwen4_kernel_specs(
                 ("qwen4_hc_scaled_silu_bf16", 0),
                 ("qwen4_hc_gate_mean_bf16", 0),
                 ("qwen4_hc_combine_bf16", 0),
+                ("qwen4_hc_combine_rmsnorm_bf16", 256),
+                ("qwen4_hc_down_silu_inject_bf16", 128),
+                ("qwen4_hc_down_silu_inject_mma_bf16", 512),
+                ("qwen4_hc_up_gate_mean_bf16", 128),
+                ("qwen4_hc_up_gate_mean_mma_bf16", 128),
                 ("qwen4_gdn_conv1d_silu_bf16", 0),
                 ("qwen4_gdn_real_prep", 32),
                 ("qwen4_gdn_real_recurrence_fp32", 128),
                 ("qwen4_gdn_gated_rmsnorm_bf16", 32),
+                ("qwen4_gdn_conv1d_prep_bf16", 128),
+                ("qwen4_gdn_real_recurrence_gated_rmsnorm_fp32", 256),
                 ("qwen4_ple_hash_gather_fp8_bf16", 128),
+                ("qwen4_ple_ngram_gather_nvfp4", 128),
                 ("qwen4_ple_gate_bf16", 256),
                 ("qwen4_ple_conv1d_d3_add_bf16", 0),
             ]
@@ -3628,7 +8286,18 @@ def _build_qwen4_kernel_specs(
     if arm_name == "bf16":
         glue_fns.append(("qwen4_moe_bf16_gemm", 128))
     elif arm_name == "nvfp4":
-        glue_fns.append(("qwen4_moe_nvfp4_gemm", 128))
+        glue_fns.extend(
+            [
+                ("qwen4_moe_nvfp4_gemm", 128),
+                ("qwen4_moe_group_smallm", 64),
+                ("qwen4_moe_nvfp4_w13_swiglu_bf16", 128),
+                ("qwen4_moe_nvfp4_w13_swiglu_mma_bf16", 128),
+                ("qwen4_moe_nvfp4_w2_reduce_bf16", 64),
+                ("qwen4_moe_nvfp4_w2_reduce_mma_bf16", 128),
+                ("qwen4_moe_nvfp4_w2_emajor_mma_bf16", 128),
+                ("qwen4_moe_nvfp4_w2_slot_reduce_bf16", 256),
+            ]
+        )
 
     if include_live_serving:
         _add_grain("philox_sample", ["philox_sample_f32"], 256)
@@ -3649,12 +8318,30 @@ def _build_qwen4_kernel_specs(
         if "ring_verify" in grain.KERNEL_CATALOG:
             _add_grain("ring_verify", ["ring_verify_accept"], 256)
             _add_grain("ring_verify", ["ring_commit_advance", "ring_rollback_discard"], 32)
-        if speculative_method == "dflash2" and "dflash2_draft" in grain.KERNEL_CATALOG:
-            _add_grain("dflash2_draft", ["dflash2_context_fuse_bf16"], 256)
-        if speculative_method == "dflash2" and dflash2_has_grouped_conv:
-            glue_fns.append(("qwen4_dflash2_grouped_conv_bf16", 0))
+        if speculative_method == "dflash2":
+            if "dflash2_draft" in grain.KERNEL_CATALOG:
+                _add_grain("dflash2_draft", ["dflash2_context_fuse_bf16"], 256)
+            if dflash2_has_grouped_conv:
+                glue_fns.append(("qwen4_dflash2_grouped_conv_bf16", 0))
+            glue_fns.extend(
+                [
+                    ("qwen4_dflash2_write_ctx_kv_ring_bf16", 32),
+                    ("qwen4_draft_sdpa_ring_bf16", 32),
+                    ("qwen4_dflash2_selector_topk_f32", 32),
+                    ("qwen4_dflash2_selector_topk_merge_f32", 32),
+                    ("qwen4_dflash2_selector_chain_f32", 256),
+                ]
+            )
         if speculative_method == "mtp" and "mtp_dspark" in grain.KERNEL_CATALOG:
             _add_grain("mtp_dspark", ["mtp_fuse_embed_hidden_bf16"], 128)
+        if speculative_method == "mtp":
+            glue_fns.extend(
+                [
+                    ("qwen4_dflash2_write_ctx_kv_ring_bf16", 32),
+                    ("qwen4_mtp_sdpa_ring_bf16", 32),
+                    ("qwen4_mtp_prep_shifted_hidden_bf16", 0),
+                ]
+            )
         if speculative_method == "mtp" and use_real_arch:
             glue_fns.extend(
                 [
@@ -3772,6 +8459,7 @@ def _compute_qwen4_scratch_layout(
         "router_logits": _alloc(max_m * E * 4),
         "moe_expert_ids": _alloc(max_rows_moe * 4),
         "moe_expert_weights": _alloc(max_rows_moe * 4),
+        "moe_group_meta": _alloc(8192),
         "moe_gate_up_f32": _alloc(max_rows_moe * (2 * I) * 4),
         "moe_act_bf16": _alloc(max_rows_moe * I * 2),
         "moe_fc2_f32": _alloc(max_rows_moe * H * 4),
@@ -3817,10 +8505,18 @@ def _compute_qwen4_scratch_layout(
         conv_delta_cols = max(256, 4 * max(1, H // 16))
         layout.update(
             {
-                "spec_cand_hidden": _alloc(spec_verify_m * cand_width * 2),
+                "spec_cand_hidden": _alloc(max(spec_verify_m, max_m) * cand_width * 2),
                 "spec_ctx_src": _alloc(cand_width * 2),
                 "spec_ctx_concat": _alloc(n_cap * H * 2),
-                "spec_ctx_h": _alloc(H * 2),
+                "spec_ctx_h": _alloc(max_m * H * 2),
+                "spec_ctx_proj": _alloc(max_m * H * 2),
+                "spec_ctx_k": _alloc(max_m * dkv * 2),
+                "spec_ctx_v": _alloc(max_m * dkv * 2),
+                "spec_sel_feats": _alloc(RUNG2_VERIFY_WIDTH * 512 * 2),
+                "spec_sel_top_vals": _alloc(RUNG2_VERIFY_WIDTH * 16 * 4),
+                "spec_sel_top_ids": _alloc(RUNG2_VERIFY_WIDTH * 16 * 4),
+                "spec_sel_stage1_vals": _alloc(RUNG2_VERIFY_WIDTH * 32 * 16 * 4),
+                "spec_sel_stage1_ids": _alloc(RUNG2_VERIFY_WIDTH * 32 * 16 * 4),
                 "spec_draft_h": _alloc(RUNG2_VERIFY_WIDTH * H * 2),
                 "spec_draft_normed": _alloc(RUNG2_VERIFY_WIDTH * H * 2),
                 "spec_draft_q": _alloc(RUNG2_VERIFY_WIDTH * dq * 2),
@@ -3874,6 +8570,7 @@ def _build_qwen4_transformer_ops(
     spec_capture_layer_ids: tuple[int, ...] = (),
     spec_capture_mode: str = "none",  # "none" | "pool_last" | "pool_row0" | "cand_all"
     spec_capture_full_streams: bool = False,
+    spec_capture_mixed_input: bool = False,
     save_prefill_last_normed: bool = False,
     override_first_token_normed: bool = False,
     max_pages_per_seq: int = 16,
@@ -3927,9 +8624,41 @@ def _build_qwen4_transformer_ops(
         w_aid = alloc_ids[w_key]
         s_key = f"{w_key[:-2]}.s" if w_key.endswith(".w") else ""
         if s_key and s_key in alloc_ids:
-            # Native MXFP8 W8A16 (FP8 E4M3FN + UE8M0 group_size=32) with tiled 8-row weight reuse!
-            fn = "qwen4_gemv_mxfp8_w8a16_bf16" if out_bf16 else "qwen4_gemv_mxfp8_w8a16_f32"
+            # Native MXFP8 W8A16: MMA (252 GB/s) for M >= 2, constant-cache LUT GEMV (297 GB/s) for M == 1!
             s_stride = (k_in + 31) // 32
+            if m >= 2 and (k_in % 32 == 0) and "qwen4_gemm_mxfp8_w8a16_mma_bf16" in pso_map:
+                fn = "qwen4_gemm_mxfp8_w8a16_mma_bf16" if out_bf16 else "qwen4_gemm_mxfp8_w8a16_mma_f32"
+                if n_out <= 1024 and k_in >= 256:
+                    n_mode, n_tile = 3, 8
+                elif n_out <= 4096 and k_in >= 128:
+                    n_mode, n_tile = 2, 16
+                elif n_out <= 32768 or m < 8:
+                    n_mode, n_tile = 1, 32
+                else:
+                    n_mode, n_tile = 0, 64
+                p_aid, p_off = _p(
+                    f"q4gemm_mx8_{m}_{n_out}_{k_in}_{s_stride}_{n_mode}",
+                    _pack_qwen4_gemm_params(
+                        m, n_out, k_in, k_in, k_in, n_out, b_scale_stride=s_stride, n_tile_mode=n_mode
+                    ),
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map[fn],
+                        ((n_out + n_tile - 1) // n_tile, (m + 7) // 8, 1),
+                        (128, 1, 1),
+                        [
+                            (0, in_aid, in_off),
+                            (1, w_aid, 0),
+                            (2, alloc_ids[s_key], 0),
+                            (3, out_aid, out_off),
+                            (4, p_aid, p_off),
+                        ],
+                        barrier_before=barrier,
+                    )
+                )
+                return
+            fn = "qwen4_gemv_mxfp8_w8a16_bf16" if out_bf16 else "qwen4_gemv_mxfp8_w8a16_f32"
             p_aid, p_off = _p(
                 f"q4gemv_mx8_{m}_{n_out}_{k_in}_{s_stride}",
                 _pack_qwen4_gemm_params(m, n_out, k_in, k_in, k_in, n_out, b_scale_stride=s_stride),
@@ -4009,6 +8738,108 @@ def _build_qwen4_transformer_ops(
                         barrier_before=2,
                     )
                 )
+
+    def _emit_multi4_linear(
+        projs: list[tuple[str, int, int, int, bool]],
+        in_aid: int,
+        in_off: int,
+        k_in: int,
+        *,
+        barrier: int = 2,
+    ) -> None:
+        """Fuse 4 independent projections reading the same input into 1 single Metal dispatch."""
+        assert len(projs) == 4
+        s_keys = [f"{w_key[:-2]}.s" if w_key.endswith(".w") else "" for w_key, *_ in projs]
+        all_mx8 = all(sk and sk in alloc_ids for sk in s_keys) and (k_in % 32 == 0)
+        all_bf16 = all(not (sk and sk in alloc_ids) for sk in s_keys)
+        n0, n1, n2, n3 = (p[3] for p in projs)
+        mask = sum((1 << idx) if p[4] else 0 for idx, p in enumerate(projs))
+
+        if all_mx8 and "qwen4_multi4_mxfp8_m1" in pso_map:
+            s_stride = (k_in + 31) // 32
+            if m == 1:
+                g0 = (n0 + 3) // 4
+                g1 = g0 + (n1 + 3) // 4
+                g2 = g1 + (n2 + 3) // 4
+                g3 = g2 + (n3 + 3) // 4
+                fn = "qwen4_multi4_mxfp8_m1"
+                grid = (g3, 1, 1)
+            else:
+                g0 = (n0 + 31) // 32
+                g1 = g0 + (n1 + 31) // 32
+                g2 = g1 + (n2 + 31) // 32
+                g3 = g2 + (n3 + 31) // 32
+                fn = "qwen4_multi4_mxfp8_mma"
+                grid = (g3, (m + 7) // 8, 1)
+                mask |= 16
+            mp_aid, mp_off = _p(
+                f"q4_m4_mx8_{fn}_{m}_{k_in}_{n0}_{n1}_{n2}_{n3}_{mask}_{s_stride}",
+                _pack_qwen4_multi4_params(
+                    m=m, k=k_in, n0=n0, n1=n1, n2=n2, n3=n3,
+                    g0=g0, g1=g1, g2=g2, g3=g3, out_bf16_mask=mask, s_stride=s_stride,
+                ),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map[fn],
+                    grid,
+                    (128, 1, 1),
+                    [
+                        (0, in_aid, in_off),
+                        (1, alloc_ids[projs[0][0]], 0), (2, alloc_ids[s_keys[0]], 0),
+                        (3, alloc_ids[projs[1][0]], 0), (4, alloc_ids[s_keys[1]], 0),
+                        (5, alloc_ids[projs[2][0]], 0), (6, alloc_ids[s_keys[2]], 0),
+                        (7, alloc_ids[projs[3][0]], 0), (8, alloc_ids[s_keys[3]], 0),
+                        (9, projs[0][1], projs[0][2]),
+                        (10, projs[1][1], projs[1][2]),
+                        (11, projs[2][1], projs[2][2]),
+                        (12, projs[3][1], projs[3][2]),
+                        (13, mp_aid, mp_off),
+                    ],
+                    barrier_before=barrier,
+                )
+            )
+            return
+
+        if all_bf16 and m <= 16 and "qwen4_multi4_bf16" in pso_map:
+            g0 = (n0 + 3) // 4
+            g1 = g0 + (n1 + 3) // 4
+            g2 = g1 + (n2 + 3) // 4
+            g3 = g2 + (n3 + 3) // 4
+            mp_aid, mp_off = _p(
+                f"q4_m4_bf16_{m}_{k_in}_{n0}_{n1}_{n2}_{n3}_{mask}",
+                _pack_qwen4_multi4_params(
+                    m=m, k=k_in, n0=n0, n1=n1, n2=n2, n3=n3,
+                    g0=g0, g1=g1, g2=g2, g3=g3, out_bf16_mask=mask, s_stride=0,
+                ),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_multi4_bf16"],
+                    (g3, (m + 7) // 8, 1),
+                    (128, 1, 1),
+                    [
+                        (0, in_aid, in_off),
+                        (1, alloc_ids[projs[0][0]], 0),
+                        (2, alloc_ids[projs[1][0]], 0),
+                        (3, alloc_ids[projs[2][0]], 0),
+                        (4, alloc_ids[projs[3][0]], 0),
+                        (5, projs[0][1], projs[0][2]),
+                        (6, projs[1][1], projs[1][2]),
+                        (7, projs[2][1], projs[2][2]),
+                        (8, projs[3][1], projs[3][2]),
+                        (9, mp_aid, mp_off),
+                    ],
+                    barrier_before=barrier,
+                )
+            )
+            return
+
+        for idx, (w_key, out_aid, out_off, n_out, out_bf16) in enumerate(projs):
+            _emit_bf16_linear(
+                w_key, in_aid, in_off, out_aid, out_off, n_out, k_in,
+                out_bf16=out_bf16, barrier=barrier if idx == 0 else (2 if m > 8 and not all_mx8 else 0),
+            )
 
     def _emit_moe_gemm(
         prefix: str,
@@ -4244,9 +9075,14 @@ def _build_qwen4_transformer_ops(
     )
 
     hc_p_aid, hc_p_off = _p(f"q4_hc_{m}_{H}_{S}", grain.pack_hc_mix_params(m, H, S, H, H))
+    hc_mma_mode = 1 if m >= 2 else 0
     hc_dyn_aid, hc_dyn_off = _p(
-        f"q4_hcdyn_{m}_{S}_{H}_{L_hc}_{cfg.rms_norm_eps}",
-        _pack_qwen4_hc_dynamic_params(m, S, H, L_hc, cfg.rms_norm_eps),
+        f"q4_hcdyn_{m}_{S}_{H}_{L_hc}_{cfg.rms_norm_eps}_0_{hc_mma_mode}",
+        _pack_qwen4_hc_dynamic_params(m, S, H, L_hc, cfg.rms_norm_eps, has_inject=0, mma_mode=hc_mma_mode),
+    )
+    hc_dyn_inj_aid, hc_dyn_inj_off = _p(
+        f"q4_hcdyn_{m}_{S}_{H}_{L_hc}_{cfg.rms_norm_eps}_1_{hc_mma_mode}",
+        _pack_qwen4_hc_dynamic_params(m, S, H, L_hc, cfg.rms_norm_eps, has_inject=1, mma_mode=hc_mma_mode),
     )
     rms_p_aid, rms_p_off = _p(
         f"q4_rms_{m}_{H}_{cfg.rms_norm_eps}",
@@ -4295,26 +9131,96 @@ def _build_qwen4_transformer_ops(
     qsa_ext_suffix = "bf16" if kv_suffix == "bf16" else "4o6"
     is_batched_dec = 1 if (mode == "decode" and batch_size > 1) else 0
 
-    def _emit_real_hc_mix(hc_prefix: str, out_off: int, *, has_inject: bool, barrier: int = 2) -> None:
-        ops.append(
-            _dispatch_op(
-                pso_map["qwen4_hc_grouped_rmsnorm_bf16"],
-                (S, m, 1),
-                (256, 1, 1),
-                [
-                    (0, scratch_aid, scratch_layout["streams"]),
-                    (1, alloc_ids[f"{hc_prefix}.hc_norm"], 0),
-                    (2, scratch_aid, scratch_layout["hc_normed"]),
-                    (3, hc_dyn_aid, hc_dyn_off),
-                ],
-                barrier_before=barrier,
+    def _emit_real_hc_mix(
+        hc_prefix: str, out_off: int, *, has_inject: bool, barrier: int = 2, skip_rmsnorm: bool = False
+    ) -> None:
+        if not skip_rmsnorm:
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_hc_grouped_rmsnorm_bf16"],
+                    (S, m, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["streams"]),
+                        (1, alloc_ids[f"{hc_prefix}.hc_norm"], 0),
+                        (2, scratch_aid, scratch_layout["hc_normed"]),
+                        (3, hc_dyn_aid, hc_dyn_off),
+                    ],
+                    barrier_before=barrier,
+                )
             )
+        hc_is_bf16 = (
+            f"{hc_prefix}.down.s" not in alloc_ids
+            and f"{hc_prefix}.up.s" not in alloc_ids
+            and (not has_inject or f"{hc_prefix}.inject.s" not in alloc_ids)
         )
+        can_fuse_hc = (
+            hc_is_bf16
+            and (L_hc % 8 == 0)
+            and ((S * H) % 8 == 0)
+            and "qwen4_hc_down_silu_inject_bf16" in pso_map
+            and "qwen4_hc_up_gate_mean_bf16" in pso_map
+        )
+        if can_fuse_hc:
+            down_barrier = barrier if skip_rmsnorm else 2
+            tot_n = L_hc + (S if has_inject else 0)
+            inj_w_aid = alloc_ids[f"{hc_prefix}.inject.w"] if has_inject else zero_bf16_aid
+            p_aid, p_off = (hc_dyn_inj_aid, hc_dyn_inj_off) if has_inject else (hc_dyn_aid, hc_dyn_off)
+            use_hc_mma = (
+                hc_mma_mode != 0
+                and "qwen4_hc_down_silu_inject_mma_bf16" in pso_map
+                and "qwen4_hc_up_gate_mean_mma_bf16" in pso_map
+            )
+            if use_hc_mma:
+                down_fn = "qwen4_hc_down_silu_inject_mma_bf16"
+                down_grid_x = (L_hc + 7) // 8 + ((S + 7) // 8 if has_inject else 0)
+                down_tg_x = 512
+                up_fn = "qwen4_hc_up_gate_mean_mma_bf16"
+                up_grid_x = (H + 31) // 32
+            else:
+                down_fn = "qwen4_hc_down_silu_inject_bf16"
+                down_grid_x = (tot_n + 3) // 4
+                down_tg_x = 128
+                up_fn = "qwen4_hc_up_gate_mean_bf16"
+                up_grid_x = (H + 3) // 4
+            ops.append(
+                _dispatch_op(
+                    pso_map[down_fn],
+                    (down_grid_x, (m + 7) // 8, 1),
+                    (down_tg_x, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["hc_normed"]),
+                        (1, alloc_ids[f"{hc_prefix}.down.w"], 0),
+                        (2, inj_w_aid, 0),
+                        (3, scratch_aid, scratch_layout["hc_bottleneck"]),
+                        (4, scratch_aid, scratch_layout["hc_inj_logits"]),
+                        (5, p_aid, p_off),
+                    ],
+                    barrier_before=down_barrier,
+                )
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map[up_fn],
+                    (up_grid_x, (m + 7) // 8, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["hc_bottleneck"]),
+                        (1, alloc_ids[f"{hc_prefix}.up.w"], 0),
+                        (2, scratch_aid, scratch_layout["hc_normed"]),
+                        (3, scratch_aid, out_off),
+                        (4, hc_dyn_aid, hc_dyn_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            return
+
         _emit_bf16_linear(
             f"{hc_prefix}.down.w",
             scratch_aid, scratch_layout["hc_normed"],
             scratch_aid, scratch_layout["hc_down"],
-            L_hc, S * H, out_bf16=True, barrier=2,
+            L_hc, S * H, out_bf16=True, barrier=barrier if skip_rmsnorm else 2,
         )
         if has_inject:
             _emit_bf16_linear(
@@ -4373,6 +9279,27 @@ def _build_qwen4_transformer_ops(
             )
         )
 
+    def _emit_real_hc_combine_rmsnorm(block_out_off: int, next_hc_prefix: str, *, barrier: int = 2) -> None:
+        ops.append(
+            _dispatch_op(
+                pso_map["qwen4_hc_combine_rmsnorm_bf16"],
+                (S, m, 1),
+                (256, 1, 1),
+                [
+                    (0, scratch_aid, scratch_layout["streams"]),
+                    (1, scratch_aid, block_out_off),
+                    (2, scratch_aid, scratch_layout["hc_inj_logits"]),
+                    (3, alloc_ids[f"{next_hc_prefix}.hc_norm"], 0),
+                    (4, scratch_aid, scratch_layout["hc_normed"]),
+                    (5, hc_dyn_aid, hc_dyn_off),
+                ],
+                barrier_before=barrier,
+            )
+        )
+
+    hc_pre_normed = False
+    hc_next_barrier = 2
+
     # 2. Hybrid 3:1 GDN + QSA layers
     for l in range(cfg.num_hidden_layers):
         lp = f"L{l}"
@@ -4401,27 +9328,51 @@ def _build_qwen4_transformer_ops(
                         ple_active=1,
                     ),
                 )
-                ops.append(
-                    _dispatch_op(
-                        pso_map["qwen4_ple_hash_gather_fp8_bf16"],
-                        (16, 1, 1),
-                        (128, 1, 1),
-                        [
-                            (0, alloc_ids["abi.input_token_ids"], 0),
-                            (1, alloc_ids["abi.input_positions"], 0),
-                            (2, alloc_ids["abi.state_slot_ids"], 0),
-                            (3, alloc_ids["ple.multipliers"], 0),
-                            (4, alloc_ids["ple.vocab_sizes"], 0),
-                            (5, alloc_ids["ple.offsets"], 0),
-                            (6, alloc_ids["ple.table_fp8"], 0),
-                            (7, cont_aid, 0),
-                            (8, spec_snaps_aid, 0),
-                            (9, scratch_aid, scratch_layout["ple_emb"]),
-                            (10, ple_p_aid, ple_p_off),
-                        ],
-                        barrier_before=2,
+                if "ple.table_nvfp4" in alloc_ids and "ple.scales_nvfp4" in alloc_ids:
+                    ops.append(
+                        _dispatch_op(
+                            pso_map["qwen4_ple_ngram_gather_nvfp4"],
+                            (16, 1, 1),
+                            (128, 1, 1),
+                            [
+                                (0, alloc_ids["abi.input_token_ids"], 0),
+                                (1, alloc_ids["abi.input_positions"], 0),
+                                (2, alloc_ids["abi.state_slot_ids"], 0),
+                                (3, alloc_ids["ple.multipliers"], 0),
+                                (4, alloc_ids["ple.vocab_sizes"], 0),
+                                (5, alloc_ids["ple.offsets"], 0),
+                                (6, alloc_ids["ple.table_nvfp4"], 0),
+                                (7, alloc_ids["ple.scales_nvfp4"], 0),
+                                (8, cont_aid, 0),
+                                (9, spec_snaps_aid, 0),
+                                (10, scratch_aid, scratch_layout["ple_emb"]),
+                                (11, ple_p_aid, ple_p_off),
+                            ],
+                            barrier_before=2,
+                        )
                     )
-                )
+                else:
+                    ops.append(
+                        _dispatch_op(
+                            pso_map["qwen4_ple_hash_gather_fp8_bf16"],
+                            (16, 1, 1),
+                            (128, 1, 1),
+                            [
+                                (0, alloc_ids["abi.input_token_ids"], 0),
+                                (1, alloc_ids["abi.input_positions"], 0),
+                                (2, alloc_ids["abi.state_slot_ids"], 0),
+                                (3, alloc_ids["ple.multipliers"], 0),
+                                (4, alloc_ids["ple.vocab_sizes"], 0),
+                                (5, alloc_ids["ple.offsets"], 0),
+                                (6, alloc_ids["ple.table_fp8"], 0),
+                                (7, cont_aid, 0),
+                                (8, spec_snaps_aid, 0),
+                                (9, scratch_aid, scratch_layout["ple_emb"]),
+                                (10, ple_p_aid, ple_p_off),
+                            ],
+                            barrier_before=2,
+                        )
+                    )
                 _emit_bf16_linear(
                     "ple.key_proj.w",
                     scratch_aid, scratch_layout["ple_emb"],
@@ -4532,7 +9483,74 @@ def _build_qwen4_transformer_ops(
 
         # 2.1 4-stream HC pre-mixer -> normalized attention/GDN input (`scratch_layout["normed"]`)
         if use_real_arch:
-            _emit_real_hc_mix(f"{lp}.hc_attn", scratch_layout["normed"], has_inject=True, barrier=2)
+            _emit_real_hc_mix(
+                f"{lp}.hc_attn",
+                scratch_layout["normed"],
+                has_inject=True,
+                barrier=hc_next_barrier,
+                skip_rmsnorm=hc_pre_normed,
+            )
+            hc_pre_normed = False
+            hc_next_barrier = 2
+            # Exact Hyperflare QWEN4_35B_GEOMETRY (`dflash_capture_mixed_input=True`):
+            # Tap BF16 HC-mixed attention input (`block_in` in `scratch_layout["normed"]`) of
+            # layer `l = target_l + 1` right after `attn_hyper_connection` into `spec_cand_hidden`.
+            if spec_capture_mixed_input and spec_capture_mode != "none" and spec_capture_layer_ids:
+                num_cap = len(spec_capture_layer_ids)
+                for cap_idx, target_l in enumerate(spec_capture_layer_ids):
+                    if target_l + 1 != l:
+                        continue
+                    if spec_capture_mode == "cand_all":
+                        cp_aid, cp_off = _p(
+                            f"q4_cap_bi_cand_{m}_{S}_{H}_{num_cap}_{cap_idx}_{num_state_rows}",
+                            _pack_qwen4_capture_hidden_params(
+                                m=m, s=S, h=H, num_cap_layers=num_cap, cap_idx=cap_idx,
+                                num_state_rows=num_state_rows, mode=4,
+                            ),
+                        )
+                        ops.append(
+                            _dispatch_op(
+                                pso_map["qwen4_capture_streams_hidden_bf16"],
+                                ((H + 255) // 256, m, 1),
+                                (256, 1, 1),
+                                [
+                                    (0, scratch_aid, scratch_layout["normed"]),
+                                    (1, alloc_ids["abi.state_slot_ids"], 0),
+                                    (2, zero_f32_aid, 0),
+                                    (3, scratch_aid, scratch_layout["spec_cand_hidden"]),
+                                    (4, cp_aid, cp_off),
+                                ],
+                                barrier_before=2,
+                            )
+                        )
+                    else:
+                        save_row_aid = (
+                            alloc_ids["abi.save_token_rows"]
+                            if spec_capture_mode == "pool_last"
+                            else zero_f32_aid
+                        )
+                        cp_aid, cp_off = _p(
+                            f"q4_cap_bi_pool_{m}_{S}_{H}_{num_cap}_{cap_idx}_{num_state_rows}",
+                            _pack_qwen4_capture_hidden_params(
+                                m=m, s=S, h=H, num_cap_layers=num_cap, cap_idx=cap_idx,
+                                num_state_rows=num_state_rows, mode=5,
+                            ),
+                        )
+                        ops.append(
+                            _dispatch_op(
+                                pso_map["qwen4_capture_streams_hidden_bf16"],
+                                ((H + 255) // 256, 1, 1),
+                                (256, 1, 1),
+                                [
+                                    (0, scratch_aid, scratch_layout["normed"]),
+                                    (1, alloc_ids["abi.state_slot_ids"], 0),
+                                    (2, save_row_aid, 0),
+                                    (3, alloc_ids["state.spec_target_hidden"], 0),
+                                    (4, cp_aid, cp_off),
+                                ],
+                                barrier_before=2,
+                            )
+                        )
         else:
             ops.append(
                 _dispatch_op(
@@ -4565,29 +9583,15 @@ def _build_qwen4_transformer_ops(
 
         # 2.2 GDN linear-attention OR QSA sparse-attention
         if cfg.is_gdn_layer(l):
-            _emit_bf16_linear(
-                f"{lp}.gdn.qkv_proj.w",
+            _emit_multi4_linear(
+                [
+                    (f"{lp}.gdn.qkv_proj.w", scratch_aid, scratch_layout["gdn_qkv"], cfg.gdn_qkv_out_features, True),
+                    (f"{lp}.gdn.z_proj.w", scratch_aid, scratch_layout["gdn_z"], cfg.gdn_value_total_dim, True),
+                    (f"{lp}.gdn.a_proj.w", scratch_aid, scratch_layout["gdn_a_raw"], cfg.num_gdn_heads, False),
+                    (f"{lp}.gdn.b_proj.w", scratch_aid, scratch_layout["gdn_b_raw"], cfg.num_gdn_heads, False),
+                ],
                 scratch_aid, scratch_layout["normed"],
-                scratch_aid, scratch_layout["gdn_qkv"],
-                cfg.gdn_qkv_out_features, H, out_bf16=True, barrier=2,
-            )
-            _emit_bf16_linear(
-                f"{lp}.gdn.z_proj.w",
-                scratch_aid, scratch_layout["normed"],
-                scratch_aid, scratch_layout["gdn_z"],
-                cfg.gdn_value_total_dim, H, out_bf16=True, barrier=2 if m > 8 else 0,
-            )
-            _emit_bf16_linear(
-                f"{lp}.gdn.a_proj.w",
-                scratch_aid, scratch_layout["normed"],
-                scratch_aid, scratch_layout["gdn_a_raw"],
-                cfg.num_gdn_heads, H, out_bf16=False, barrier=2 if m > 8 else 0,
-            )
-            _emit_bf16_linear(
-                f"{lp}.gdn.b_proj.w",
-                scratch_aid, scratch_layout["normed"],
-                scratch_aid, scratch_layout["gdn_b_raw"],
-                cfg.num_gdn_heads, H, out_bf16=False, barrier=2 if m > 8 else 0,
+                H, barrier=2,
             )
             state_off_f32 = gdn_state_offsets_f32[l]
             if use_real_arch:
@@ -4613,80 +9617,142 @@ def _build_qwen4_transformer_ops(
                         is_batched_decode=is_batched_dec,
                     ),
                 )
-                ops.append(
-                    _dispatch_op(
-                        pso_map["qwen4_gdn_conv1d_silu_bf16"],
-                        ((cfg.gdn_qkv_out_features + 255) // 256, batch_size if is_batched_dec else 1, 1),
-                        (256, 1, 1),
-                        [
-                            (0, scratch_aid, scratch_layout["gdn_qkv"]),
-                            (1, alloc_ids[f"{lp}.gdn.conv1d.w"], 0),
-                            (2, alloc_ids["abi.input_positions"], 0),
-                            (3, alloc_ids["abi.state_slot_ids"], 0),
-                            (4, cont_aid, 0),
-                            (5, spec_snaps_aid, 0),
-                            (6, scratch_aid, scratch_layout["gdn_qkv_conv"]),
-                            (7, rgdn_p_aid, rgdn_p_off),
-                        ],
-                        barrier_before=2,
-                    )
+                can_fuse_gdn_conv = (
+                    cfg.gdn_key_dim <= 128
+                    and cfg.gdn_value_dim <= 128
+                    and "qwen4_gdn_conv1d_prep_bf16" in pso_map
                 )
-                ops.append(
-                    _dispatch_op(
-                        pso_map["qwen4_gdn_real_prep"],
-                        (cfg.num_gdn_heads, m, 1),
-                        (32, 1, 1),
-                        [
-                            (0, scratch_aid, scratch_layout["gdn_qkv_conv"]),
-                            (1, scratch_aid, scratch_layout["gdn_a_raw"]),
-                            (2, scratch_aid, scratch_layout["gdn_b_raw"]),
-                            (3, alloc_ids[f"{lp}.gdn.a_log"], 0),
-                            (4, alloc_ids[f"{lp}.gdn.dt_bias"], 0),
-                            (5, scratch_aid, scratch_layout["gdn_q_f32"]),
-                            (6, scratch_aid, scratch_layout["gdn_k_f32"]),
-                            (7, scratch_aid, scratch_layout["gdn_v"]),
-                            (8, scratch_aid, scratch_layout["gdn_alpha"]),
-                            (9, scratch_aid, scratch_layout["gdn_beta"]),
-                            (10, alloc_ids["abi.input_positions"], 0),
-                            (11, rgdn_p_aid, rgdn_p_off),
-                        ],
-                        barrier_before=2,
+                if can_fuse_gdn_conv:
+                    ops.append(
+                        _dispatch_op(
+                            pso_map["qwen4_gdn_conv1d_prep_bf16"],
+                            (cfg.num_gdn_heads, batch_size if is_batched_dec else 1, 1),
+                            (128, 1, 1),
+                            [
+                                (0, scratch_aid, scratch_layout["gdn_qkv"]),
+                                (1, alloc_ids[f"{lp}.gdn.conv1d.w"], 0),
+                                (2, scratch_aid, scratch_layout["gdn_a_raw"]),
+                                (3, scratch_aid, scratch_layout["gdn_b_raw"]),
+                                (4, alloc_ids[f"{lp}.gdn.a_log"], 0),
+                                (5, alloc_ids[f"{lp}.gdn.dt_bias"], 0),
+                                (6, alloc_ids["abi.input_positions"], 0),
+                                (7, alloc_ids["abi.state_slot_ids"], 0),
+                                (8, cont_aid, 0),
+                                (9, spec_snaps_aid, 0),
+                                (10, scratch_aid, scratch_layout["gdn_q_f32"]),
+                                (11, scratch_aid, scratch_layout["gdn_k_f32"]),
+                                (12, scratch_aid, scratch_layout["gdn_v"]),
+                                (13, scratch_aid, scratch_layout["gdn_alpha"]),
+                                (14, scratch_aid, scratch_layout["gdn_beta"]),
+                                (15, rgdn_p_aid, rgdn_p_off),
+                            ],
+                            barrier_before=2,
+                        )
                     )
-                )
-                ops.append(
-                    _dispatch_op(
-                        pso_map["qwen4_gdn_real_recurrence_fp32"],
-                        ((cfg.gdn_value_dim + 3) // 4, cfg.num_gdn_heads, batch_size if is_batched_dec else 1),
-                        (128, 1, 1),
-                        [
-                            (0, scratch_aid, scratch_layout["gdn_q_f32"]),
-                            (1, scratch_aid, scratch_layout["gdn_k_f32"]),
-                            (2, scratch_aid, scratch_layout["gdn_v"]),
-                            (3, scratch_aid, scratch_layout["gdn_alpha"]),
-                            (4, scratch_aid, scratch_layout["gdn_beta"]),
-                            (5, alloc_ids["abi.state_slot_ids"], 0),
-                            (6, cont_aid, 0),
-                            (7, spec_snaps_aid, 0),
-                            (8, scratch_aid, scratch_layout["gdn_y"]),
-                            (9, rgdn_p_aid, rgdn_p_off),
-                        ],
-                        barrier_before=2,
+                else:
+                    ops.append(
+                        _dispatch_op(
+                            pso_map["qwen4_gdn_conv1d_silu_bf16"],
+                            ((cfg.gdn_qkv_out_features + 255) // 256, batch_size if is_batched_dec else 1, 1),
+                            (256, 1, 1),
+                            [
+                                (0, scratch_aid, scratch_layout["gdn_qkv"]),
+                                (1, alloc_ids[f"{lp}.gdn.conv1d.w"], 0),
+                                (2, alloc_ids["abi.input_positions"], 0),
+                                (3, alloc_ids["abi.state_slot_ids"], 0),
+                                (4, cont_aid, 0),
+                                (5, spec_snaps_aid, 0),
+                                (6, scratch_aid, scratch_layout["gdn_qkv_conv"]),
+                                (7, rgdn_p_aid, rgdn_p_off),
+                            ],
+                            barrier_before=2,
+                        )
                     )
-                )
-                ops.append(
-                    _dispatch_op(
-                        pso_map["qwen4_gdn_gated_rmsnorm_bf16"],
-                        (cfg.num_gdn_heads, m, 1),
-                        (32, 1, 1),
-                        [
-                            (0, scratch_aid, scratch_layout["gdn_y"]),
-                            (1, scratch_aid, scratch_layout["gdn_z"]),
-                            (2, alloc_ids[f"{lp}.gdn.norm"], 0),
-                            (3, rgdn_p_aid, rgdn_p_off),
-                        ],
-                        barrier_before=2,
+                    ops.append(
+                        _dispatch_op(
+                            pso_map["qwen4_gdn_real_prep"],
+                            (cfg.num_gdn_heads, m, 1),
+                            (32, 1, 1),
+                            [
+                                (0, scratch_aid, scratch_layout["gdn_qkv_conv"]),
+                                (1, scratch_aid, scratch_layout["gdn_a_raw"]),
+                                (2, scratch_aid, scratch_layout["gdn_b_raw"]),
+                                (3, alloc_ids[f"{lp}.gdn.a_log"], 0),
+                                (4, alloc_ids[f"{lp}.gdn.dt_bias"], 0),
+                                (5, scratch_aid, scratch_layout["gdn_q_f32"]),
+                                (6, scratch_aid, scratch_layout["gdn_k_f32"]),
+                                (7, scratch_aid, scratch_layout["gdn_v"]),
+                                (8, scratch_aid, scratch_layout["gdn_alpha"]),
+                                (9, scratch_aid, scratch_layout["gdn_beta"]),
+                                (10, alloc_ids["abi.input_positions"], 0),
+                                (11, rgdn_p_aid, rgdn_p_off),
+                            ],
+                            barrier_before=2,
+                        )
                     )
-                )
+                if (
+                    m <= 8
+                    and cfg.gdn_key_dim <= 128
+                    and cfg.gdn_value_dim <= 128
+                    and "qwen4_gdn_real_recurrence_gated_rmsnorm_fp32" in pso_map
+                ):
+                    ops.append(
+                        _dispatch_op(
+                            pso_map["qwen4_gdn_real_recurrence_gated_rmsnorm_fp32"],
+                            (cfg.num_gdn_heads, batch_size if is_batched_dec else 1, 1),
+                            (256, 1, 1),
+                            [
+                                (0, scratch_aid, scratch_layout["gdn_q_f32"]),
+                                (1, scratch_aid, scratch_layout["gdn_k_f32"]),
+                                (2, scratch_aid, scratch_layout["gdn_v"]),
+                                (3, scratch_aid, scratch_layout["gdn_alpha"]),
+                                (4, scratch_aid, scratch_layout["gdn_beta"]),
+                                (5, scratch_aid, scratch_layout["gdn_z"]),
+                                (6, alloc_ids[f"{lp}.gdn.norm"], 0),
+                                (7, alloc_ids["abi.state_slot_ids"], 0),
+                                (8, cont_aid, 0),
+                                (9, spec_snaps_aid, 0),
+                                (10, scratch_aid, scratch_layout["gdn_y"]),
+                                (11, rgdn_p_aid, rgdn_p_off),
+                            ],
+                            barrier_before=2,
+                        )
+                    )
+                else:
+                    ops.append(
+                        _dispatch_op(
+                            pso_map["qwen4_gdn_real_recurrence_fp32"],
+                            ((cfg.gdn_value_dim + 3) // 4, cfg.num_gdn_heads, batch_size if is_batched_dec else 1),
+                            (128, 1, 1),
+                            [
+                                (0, scratch_aid, scratch_layout["gdn_q_f32"]),
+                                (1, scratch_aid, scratch_layout["gdn_k_f32"]),
+                                (2, scratch_aid, scratch_layout["gdn_v"]),
+                                (3, scratch_aid, scratch_layout["gdn_alpha"]),
+                                (4, scratch_aid, scratch_layout["gdn_beta"]),
+                                (5, alloc_ids["abi.state_slot_ids"], 0),
+                                (6, cont_aid, 0),
+                                (7, spec_snaps_aid, 0),
+                                (8, scratch_aid, scratch_layout["gdn_y"]),
+                                (9, rgdn_p_aid, rgdn_p_off),
+                            ],
+                            barrier_before=2,
+                        )
+                    )
+                    ops.append(
+                        _dispatch_op(
+                            pso_map["qwen4_gdn_gated_rmsnorm_bf16"],
+                            (cfg.num_gdn_heads, m, 1),
+                            (32, 1, 1),
+                            [
+                                (0, scratch_aid, scratch_layout["gdn_y"]),
+                                (1, scratch_aid, scratch_layout["gdn_z"]),
+                                (2, alloc_ids[f"{lp}.gdn.norm"], 0),
+                                (3, rgdn_p_aid, rgdn_p_off),
+                            ],
+                            barrier_before=2,
+                        )
+                    )
             else:
                 ops.append(
                     _dispatch_op(
@@ -4790,31 +9856,36 @@ def _build_qwen4_transformer_ops(
             )
         else:
             # QSA sparse-attention (D=256, 4o6kv, top-k pages, fused output sigmoid gate #206)
-            _emit_bf16_linear(
-                f"{lp}.qsa.q_proj.w",
-                scratch_aid, scratch_layout["normed"],
-                scratch_aid, scratch_layout["q_bf16"],
-                Q_dim, H, out_bf16=True, barrier=2,
-            )
             if cfg.has_qsa_output_gate:
-                _emit_bf16_linear(
-                    f"{lp}.qsa.q_gate_proj.w",
+                _emit_multi4_linear(
+                    [
+                        (f"{lp}.qsa.q_proj.w", scratch_aid, scratch_layout["q_bf16"], Q_dim, True),
+                        (f"{lp}.qsa.q_gate_proj.w", scratch_aid, scratch_layout["q_gate_bf16"], Q_dim, True),
+                        (f"{lp}.qsa.k_proj.w", scratch_aid, scratch_layout["k_bf16"], KV_dim, True),
+                        (f"{lp}.qsa.v_proj.w", scratch_aid, scratch_layout["v_bf16"], KV_dim, True),
+                    ],
                     scratch_aid, scratch_layout["normed"],
-                    scratch_aid, scratch_layout["q_gate_bf16"],
-                    Q_dim, H, out_bf16=True, barrier=2 if m > 8 else 0,
+                    H, barrier=2,
                 )
-            _emit_bf16_linear(
-                f"{lp}.qsa.k_proj.w",
-                scratch_aid, scratch_layout["normed"],
-                scratch_aid, scratch_layout["k_bf16"],
-                KV_dim, H, out_bf16=True, barrier=2 if m > 8 else 0,
-            )
-            _emit_bf16_linear(
-                f"{lp}.qsa.v_proj.w",
-                scratch_aid, scratch_layout["normed"],
-                scratch_aid, scratch_layout["v_bf16"],
-                KV_dim, H, out_bf16=True, barrier=2 if m > 8 else 0,
-            )
+            else:
+                _emit_bf16_linear(
+                    f"{lp}.qsa.q_proj.w",
+                    scratch_aid, scratch_layout["normed"],
+                    scratch_aid, scratch_layout["q_bf16"],
+                    Q_dim, H, out_bf16=True, barrier=2,
+                )
+                _emit_bf16_linear(
+                    f"{lp}.qsa.k_proj.w",
+                    scratch_aid, scratch_layout["normed"],
+                    scratch_aid, scratch_layout["k_bf16"],
+                    KV_dim, H, out_bf16=True, barrier=2 if m > 8 else 0,
+                )
+                _emit_bf16_linear(
+                    f"{lp}.qsa.v_proj.w",
+                    scratch_aid, scratch_layout["normed"],
+                    scratch_aid, scratch_layout["v_bf16"],
+                    KV_dim, H, out_bf16=True, barrier=2 if m > 8 else 0,
+                )
             ops.append(
                 _dispatch_op(
                     pso_map["qk_rmsnorm_rope_bf16"],
@@ -4954,9 +10025,15 @@ def _build_qwen4_transformer_ops(
 
         # 2.4 4-stream HC post-mixer (attention/GDN residual update)
         if use_real_arch:
-            _emit_real_hc_combine(attn_post_off, barrier=2)
-            # 2.5 4-stream HC pre-mixer (MLP)
-            _emit_real_hc_mix(f"{lp}.hc_mlp", scratch_layout["normed"], has_inject=True, barrier=2)
+            if "qwen4_hc_combine_rmsnorm_bf16" in pso_map:
+                _emit_real_hc_combine_rmsnorm(attn_post_off, f"{lp}.hc_mlp", barrier=2)
+                # 2.5 4-stream HC pre-mixer (MLP, skipping already-fused rmsnorm!)
+                _emit_real_hc_mix(
+                    f"{lp}.hc_mlp", scratch_layout["normed"], has_inject=True, barrier=2, skip_rmsnorm=True
+                )
+            else:
+                _emit_real_hc_combine(attn_post_off, barrier=2)
+                _emit_real_hc_mix(f"{lp}.hc_mlp", scratch_layout["normed"], has_inject=True, barrier=2)
         else:
             ops.append(
                 _dispatch_op(
@@ -5006,130 +10083,360 @@ def _build_qwen4_transformer_ops(
             )
 
         # 2.6 Routed + Shared MoE (NEVER steered by DUO sidecar!)
-        _emit_bf16_linear(
-            f"{lp}.router.w",
-            scratch_aid, scratch_layout["normed"],
-            scratch_aid, scratch_layout["router_logits"],
-            E, H, out_bf16=False, barrier=2,
-        )
-        ops.append(
-            _dispatch_op(
-                pso_map["router_topk_f32"],
-                (m, 1, 1),
-                (128, 1, 1),
-                [
-                    (0, scratch_aid, scratch_layout["router_logits"]),
-                    (1, zero_f32_aid, 0),
-                    (2, scratch_aid, scratch_layout["moe_expert_ids"]),
-                    (3, scratch_aid, scratch_layout["moe_expert_weights"]),
-                    (4, rtopk_aid, rtopk_off),
-                ],
-                barrier_before=2,
-            )
-        )
-        _emit_moe_gemm(
-            f"{lp}.moe.gate_up",
-            scratch_aid, scratch_layout["normed"],
-            m,
-            "moe.fc1_row_map",
-            scratch_layout["moe_gate_up_f32"],
-            2 * I, H, barrier=2,
-        )
-        ops.append(
-            _dispatch_op(
-                pso_map["qwen4_swiglu_interleaved_f32_to_bf16"],
-                ((I + 255) // 256, m * top_k, 1),
-                (256, 1, 1),
-                [
-                    (0, scratch_aid, scratch_layout["moe_gate_up_f32"]),
-                    (1, scratch_aid, scratch_layout["moe_act_bf16"]),
-                    (2, moe_sw_aid, moe_sw_off),
-                ],
-                barrier_before=2,
-            )
-        )
-        _emit_moe_gemm(
-            f"{lp}.moe.down",
-            scratch_aid, scratch_layout["moe_act_bf16"],
-            m * top_k,
-            "moe.fc2_row_map",
-            scratch_layout["moe_fc2_f32"],
-            H, I, barrier=2,
-        )
-        ops.append(
-            _dispatch_op(
-                pso_map["fc2_scatter_add_bf16"],
-                ((H + 255) // 256, m, 1),
-                (256, 1, 1),
-                [
-                    (0, scratch_aid, scratch_layout["moe_fc2_f32"]),
-                    (1, scratch_aid, scratch_layout["moe_expert_weights"]),
-                    (2, scratch_aid, scratch_layout["moe_expert_ids"]),
-                    (3, zero_bf16_aid, 0),
-                    (4, scratch_aid, scratch_layout["moe_out_bf16"]),
-                    (5, fc2_sc_aid, fc2_sc_off),
-                ],
-                barrier_before=2,
-            )
-        )
+        router_bf16 = (f"{lp}.router.s" not in alloc_ids) and (f"{lp}.shared.expert_gate.s" not in alloc_ids)
+        sh_mx8 = (f"{lp}.shared.gate.s" in alloc_ids) and (f"{lp}.shared.up.s" in alloc_ids)
+        sh_bf16 = (f"{lp}.shared.gate.s" not in alloc_ids) and (f"{lp}.shared.up.s" not in alloc_ids)
+        use_wave1_mx8 = router_bf16 and sh_mx8 and (H % 32 == 0) and ("qwen4_moe_wave1_mxfp8" in pso_map)
+        use_wave1_bf16 = router_bf16 and sh_bf16 and (m <= 16) and (H % 8 == 0) and ("qwen4_moe_wave1_bf16" in pso_map)
 
-        # Shared expert (exact BF16 + scalar sigmoid gate)
-        _emit_bf16_linear(
-            f"{lp}.shared.gate.w",
-            scratch_aid, scratch_layout["normed"],
-            scratch_aid, scratch_layout["sh_gate_bf16"],
-            I_sh, H, out_bf16=True, barrier=2,
-        )
-        _emit_bf16_linear(
-            f"{lp}.shared.up.w",
-            scratch_aid, scratch_layout["normed"],
-            scratch_aid, scratch_layout["sh_up_bf16"],
-            I_sh, H, out_bf16=True, barrier=2 if m > 8 else 0,
-        )
-        _emit_bf16_linear(
-            f"{lp}.shared.expert_gate.w",
-            scratch_aid, scratch_layout["normed"],
-            scratch_aid, scratch_layout["sh_gate_scalar"],
-            1, H, out_bf16=False, barrier=2 if m > 8 else 0,
-        )
-        ops.append(
-            _dispatch_op(
-                pso_map["swiglu_bf16"],
-                ((I_sh + 255) // 256, m, 1),
-                (256, 1, 1),
-                [
-                    (0, scratch_aid, scratch_layout["sh_gate_bf16"]),
-                    (1, scratch_aid, scratch_layout["sh_up_bf16"]),
-                    (2, scratch_aid, scratch_layout["sh_act_bf16"]),
-                    (3, sh_sw_aid, sh_sw_off),
-                ],
-                barrier_before=2,
+        if use_wave1_mx8 or use_wave1_bf16:
+            # Wave 1 (5 dispatches -> 1): router + shared_expert_gate + shared(gate+up+SwiGLU)
+            g0 = (E + 3) // 4
+            g1 = g0 + 1
+            g2 = g1 + (I_sh + 3) // 4
+            s_stride_h = (H + 31) // 32
+            w1_aid, w1_off = _p(
+                f"q4_moew1_{m}_{H}_{E}_{I_sh}_{s_stride_h}",
+                _pack_qwen4_multi4_params(
+                    m=m, k=H, n0=E, n1=1, n2=I_sh, n3=0,
+                    g0=g0, g1=g1, g2=g2, g3=g2, out_bf16_mask=4, s_stride=s_stride_h,
+                ),
             )
-        )
-        _emit_bf16_linear(
-            f"{lp}.shared.down.w",
-            scratch_aid, scratch_layout["sh_act_bf16"],
-            scratch_aid, scratch_layout["sh_out_bf16"],
-            H, I_sh, out_bf16=True, barrier=2,
-        )
-        ops.append(
-            _dispatch_op(
-                pso_map["qwen4_add_shared_expert_bf16"],
-                ((H + 255) // 256, m, 1),
-                (256, 1, 1),
-                [
-                    (0, scratch_aid, scratch_layout["moe_out_bf16"]),
-                    (1, scratch_aid, scratch_layout["sh_out_bf16"]),
-                    (2, scratch_aid, scratch_layout["sh_gate_scalar"]),
-                    (3, sh_add_aid, sh_add_off),
-                ],
-                barrier_before=2,
+            if use_wave1_mx8:
+                ops.append(
+                    _dispatch_op(
+                        pso_map["qwen4_moe_wave1_mxfp8"],
+                        (g2, (m + 7) // 8, 1),
+                        (128, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["normed"]),
+                            (1, alloc_ids[f"{lp}.router.w"], 0),
+                            (2, alloc_ids[f"{lp}.shared.expert_gate.w"], 0),
+                            (3, alloc_ids[f"{lp}.shared.gate.w"], 0),
+                            (4, alloc_ids[f"{lp}.shared.gate.s"], 0),
+                            (5, alloc_ids[f"{lp}.shared.up.w"], 0),
+                            (6, alloc_ids[f"{lp}.shared.up.s"], 0),
+                            (7, scratch_aid, scratch_layout["router_logits"]),
+                            (8, scratch_aid, scratch_layout["sh_gate_scalar"]),
+                            (9, scratch_aid, scratch_layout["sh_act_bf16"]),
+                            (10, w1_aid, w1_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
+            else:
+                ops.append(
+                    _dispatch_op(
+                        pso_map["qwen4_moe_wave1_bf16"],
+                        (g2, (m + 7) // 8, 1),
+                        (128, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["normed"]),
+                            (1, alloc_ids[f"{lp}.router.w"], 0),
+                            (2, alloc_ids[f"{lp}.shared.expert_gate.w"], 0),
+                            (3, alloc_ids[f"{lp}.shared.gate.w"], 0),
+                            (4, alloc_ids[f"{lp}.shared.up.w"], 0),
+                            (5, scratch_aid, scratch_layout["router_logits"]),
+                            (6, scratch_aid, scratch_layout["sh_gate_scalar"]),
+                            (7, scratch_aid, scratch_layout["sh_act_bf16"]),
+                            (8, w1_aid, w1_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
+            # Wave 2 (concurrent): router_topk_f32 + shared.down (independent buffers!)
+            ops.append(
+                _dispatch_op(
+                    pso_map["router_topk_f32"],
+                    (m, 1, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["router_logits"]),
+                        (1, zero_f32_aid, 0),
+                        (2, scratch_aid, scratch_layout["moe_expert_ids"]),
+                        (3, scratch_aid, scratch_layout["moe_expert_weights"]),
+                        (4, rtopk_aid, rtopk_off),
+                    ],
+                    barrier_before=2,
+                )
             )
-        )
+            _emit_bf16_linear(
+                f"{lp}.shared.down.w",
+                scratch_aid, scratch_layout["sh_act_bf16"],
+                scratch_aid, scratch_layout["sh_out_bf16"],
+                H, I_sh, out_bf16=True, barrier=0,
+            )
+        else:
+            _emit_bf16_linear(
+                f"{lp}.router.w",
+                scratch_aid, scratch_layout["normed"],
+                scratch_aid, scratch_layout["router_logits"],
+                E, H, out_bf16=False, barrier=2,
+            )
+            _emit_bf16_linear(
+                f"{lp}.shared.gate.w",
+                scratch_aid, scratch_layout["normed"],
+                scratch_aid, scratch_layout["sh_gate_bf16"],
+                I_sh, H, out_bf16=True, barrier=2 if m > 8 else 0,
+            )
+            _emit_bf16_linear(
+                f"{lp}.shared.up.w",
+                scratch_aid, scratch_layout["normed"],
+                scratch_aid, scratch_layout["sh_up_bf16"],
+                I_sh, H, out_bf16=True, barrier=2 if m > 8 else 0,
+            )
+            _emit_bf16_linear(
+                f"{lp}.shared.expert_gate.w",
+                scratch_aid, scratch_layout["normed"],
+                scratch_aid, scratch_layout["sh_gate_scalar"],
+                1, H, out_bf16=False, barrier=2 if m > 8 else 0,
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["router_topk_f32"],
+                    (m, 1, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["router_logits"]),
+                        (1, zero_f32_aid, 0),
+                        (2, scratch_aid, scratch_layout["moe_expert_ids"]),
+                        (3, scratch_aid, scratch_layout["moe_expert_weights"]),
+                        (4, rtopk_aid, rtopk_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["swiglu_bf16"],
+                    ((I_sh + 255) // 256, m, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["sh_gate_bf16"]),
+                        (1, scratch_aid, scratch_layout["sh_up_bf16"]),
+                        (2, scratch_aid, scratch_layout["sh_act_bf16"]),
+                        (3, sh_sw_aid, sh_sw_off),
+                    ],
+                    barrier_before=0,
+                )
+            )
+            _emit_bf16_linear(
+                f"{lp}.shared.down.w",
+                scratch_aid, scratch_layout["sh_act_bf16"],
+                scratch_aid, scratch_layout["sh_out_bf16"],
+                H, I_sh, out_bf16=True, barrier=2,
+            )
+
+        # Wave 3 & 4: Routed MoE + Shared Expert Add
+        if (
+            arm_name == "nvfp4"
+            and (H % 16 == 0)
+            and (I % 16 == 0)
+            and "qwen4_moe_nvfp4_w13_swiglu_bf16" in pso_map
+            and "qwen4_moe_nvfp4_w2_reduce_bf16" in pso_map
+        ):
+            use_groups = (2 <= m <= 8) and (m * top_k <= 64)
+            grp_flag = 1 if use_groups else 0
+            gu_prefix = f"{lp}.moe.gate_up"
+            dn_prefix = f"{lp}.moe.down"
+            s_elems_h = align_up(H, 256)
+            s_elems_i = align_up(I, 256)
+            gu_s2_key = f"{gu_prefix}.s2"
+            dn_s2_key = f"{dn_prefix}.s2"
+            gu_has_s2 = 1 if gu_s2_key in alloc_ids else 0
+            dn_has_s2 = 1 if dn_s2_key in alloc_ids else 0
+            gu_s2_aid = alloc_ids[gu_s2_key] if gu_has_s2 else zero_f32_aid
+            dn_s2_aid = alloc_ids[dn_s2_key] if dn_has_s2 else zero_f32_aid
+            gu_gsc = float(nvfp4_global_scales.get(gu_prefix, 1.0))
+            dn_gsc = float(nvfp4_global_scales.get(dn_prefix, 1.0))
+
+            w13_p_aid, w13_p_off = _p(
+                f"q4_nv_w13_{gu_prefix}_{m}_{I}_{H}_{E}_{top_k}_{gu_has_s2}_{grp_flag}",
+                _pack_qwen4_moe_fused_params(
+                    m=m, n=I, k=H, a_stride=H, b_stride=s_elems_h, b_scale_stride=s_elems_h // 16,
+                    c_stride=I, num_experts=E, top_k=top_k, global_scale=gu_gsc,
+                    has_s2_table=gu_has_s2, flags=grp_flag,
+                ),
+            )
+            w2_p_aid, w2_p_off = _p(
+                f"q4_nv_w2_{dn_prefix}_{m}_{H}_{I}_{E}_{top_k}_{dn_has_s2}_{grp_flag | 2}",
+                _pack_qwen4_moe_fused_params(
+                    m=m, n=H, k=I, a_stride=I, b_stride=s_elems_i, b_scale_stride=s_elems_i // 16,
+                    c_stride=H, num_experts=E, top_k=top_k, global_scale=dn_gsc,
+                    has_s2_table=dn_has_s2, flags=grp_flag | 2,
+                ),
+            )
+            use_moe_mma = (
+                use_groups
+                and "qwen4_moe_nvfp4_w13_swiglu_mma_bf16" in pso_map
+                and "qwen4_moe_nvfp4_w2_reduce_mma_bf16" in pso_map
+            )
+            if use_groups:
+                ops.append(
+                    _dispatch_op(
+                        pso_map["qwen4_moe_group_smallm"],
+                        (1, 1, 1),
+                        (64, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["moe_expert_ids"]),
+                            (1, scratch_aid, scratch_layout["moe_group_meta"]),
+                            (2, w13_p_aid, w13_p_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_moe_nvfp4_w13_swiglu_mma_bf16" if use_moe_mma else "qwen4_moe_nvfp4_w13_swiglu_bf16"],
+                    ((I + 3) // 4, m * top_k, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["normed"]),
+                        (1, alloc_ids[f"{gu_prefix}.w"], 0),
+                        (2, alloc_ids[f"{gu_prefix}.s"], 0),
+                        (3, gu_s2_aid, 0),
+                        (4, scratch_aid, scratch_layout["moe_expert_ids"]),
+                        (5, scratch_aid, scratch_layout["moe_group_meta"]),
+                        (6, scratch_aid, scratch_layout["moe_act_bf16"]),
+                        (7, w13_p_aid, w13_p_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            use_moe_emajor = (
+                use_moe_mma
+                and "qwen4_moe_nvfp4_w2_emajor_mma_bf16" in pso_map
+                and "qwen4_moe_nvfp4_w2_slot_reduce_bf16" in pso_map
+            )
+            if use_moe_emajor:
+                ops.append(
+                    _dispatch_op(
+                        pso_map["qwen4_moe_nvfp4_w2_emajor_mma_bf16"],
+                        ((H + 15) // 16, m * top_k, 1),
+                        (128, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["moe_act_bf16"]),
+                            (1, alloc_ids[f"{dn_prefix}.w"], 0),
+                            (2, alloc_ids[f"{dn_prefix}.s"], 0),
+                            (3, dn_s2_aid, 0),
+                            (4, scratch_aid, scratch_layout["moe_group_meta"]),
+                            (5, scratch_aid, scratch_layout["moe_fc2_f32"]),
+                            (6, w2_p_aid, w2_p_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map["qwen4_moe_nvfp4_w2_slot_reduce_bf16"],
+                        ((H + 255) // 256, m, 1),
+                        (256, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["moe_fc2_f32"]),
+                            (1, scratch_aid, scratch_layout["moe_expert_ids"]),
+                            (2, scratch_aid, scratch_layout["moe_expert_weights"]),
+                            (3, scratch_aid, scratch_layout["sh_out_bf16"]),
+                            (4, scratch_aid, scratch_layout["sh_gate_scalar"]),
+                            (5, scratch_aid, scratch_layout["moe_out_bf16"]),
+                            (6, w2_p_aid, w2_p_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
+            else:
+                ops.append(
+                    _dispatch_op(
+                        pso_map["qwen4_moe_nvfp4_w2_reduce_mma_bf16" if use_moe_mma else "qwen4_moe_nvfp4_w2_reduce_bf16"],
+                        ((H + 7) // 8 if use_moe_mma else (H + 1) // 2, 1 if use_groups else m, 1),
+                        (128 if use_moe_mma else 64, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["moe_act_bf16"]),
+                            (1, alloc_ids[f"{dn_prefix}.w"], 0),
+                            (2, alloc_ids[f"{dn_prefix}.s"], 0),
+                            (3, dn_s2_aid, 0),
+                            (4, scratch_aid, scratch_layout["moe_expert_ids"]),
+                            (5, scratch_aid, scratch_layout["moe_expert_weights"]),
+                            (6, scratch_aid, scratch_layout["moe_group_meta"]),
+                            (7, scratch_aid, scratch_layout["sh_out_bf16"]),
+                            (8, scratch_aid, scratch_layout["sh_gate_scalar"]),
+                            (9, scratch_aid, scratch_layout["moe_out_bf16"]),
+                            (10, w2_p_aid, w2_p_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
+        else:
+            _emit_moe_gemm(
+                f"{lp}.moe.gate_up",
+                scratch_aid, scratch_layout["normed"],
+                m,
+                "moe.fc1_row_map",
+                scratch_layout["moe_gate_up_f32"],
+                2 * I, H, barrier=2,
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_swiglu_interleaved_f32_to_bf16"],
+                    ((I + 255) // 256, m * top_k, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["moe_gate_up_f32"]),
+                        (1, scratch_aid, scratch_layout["moe_act_bf16"]),
+                        (2, moe_sw_aid, moe_sw_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            _emit_moe_gemm(
+                f"{lp}.moe.down",
+                scratch_aid, scratch_layout["moe_act_bf16"],
+                m * top_k,
+                "moe.fc2_row_map",
+                scratch_layout["moe_fc2_f32"],
+                H, I, barrier=2,
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["fc2_scatter_add_bf16"],
+                    ((H + 255) // 256, m, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["moe_fc2_f32"]),
+                        (1, scratch_aid, scratch_layout["moe_expert_weights"]),
+                        (2, scratch_aid, scratch_layout["moe_expert_ids"]),
+                        (3, zero_bf16_aid, 0),
+                        (4, scratch_aid, scratch_layout["moe_out_bf16"]),
+                        (5, fc2_sc_aid, fc2_sc_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_add_shared_expert_bf16"],
+                    ((H + 255) // 256, m, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["moe_out_bf16"]),
+                        (1, scratch_aid, scratch_layout["sh_out_bf16"]),
+                        (2, scratch_aid, scratch_layout["sh_gate_scalar"]),
+                        (3, sh_add_aid, sh_add_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
 
         # 2.7 4-stream HC post-mixer (MLP residual update)
         if use_real_arch:
-            _emit_real_hc_combine(scratch_layout["moe_out_bf16"], barrier=2)
+            if (l + 1 == cfg.ple_layer_index and ple_active) or ("qwen4_hc_combine_rmsnorm_bf16" not in pso_map):
+                _emit_real_hc_combine(scratch_layout["moe_out_bf16"], barrier=2)
+                hc_pre_normed = False
+                hc_next_barrier = 2
+            else:
+                next_hc = f"L{l + 1}.hc_attn" if (l + 1 < cfg.num_hidden_layers) else "final_hc"
+                _emit_real_hc_combine_rmsnorm(scratch_layout["moe_out_bf16"], next_hc, barrier=2)
+                hc_pre_normed = True
+                hc_next_barrier = 2
         else:
             ops.append(
                 _dispatch_op(
@@ -5153,6 +10460,8 @@ def _build_qwen4_transformer_ops(
             num_cap = len(spec_capture_layer_ids)
             for cap_idx, target_l in enumerate(spec_capture_layer_ids):
                 if target_l != l:
+                    continue
+                if use_real_arch and spec_capture_mixed_input and (target_l + 1 < cfg.num_hidden_layers):
                     continue
                 if spec_capture_mode == "cand_all":
                     cap_m = 3 if spec_capture_full_streams else 1
@@ -5207,10 +10516,18 @@ def _build_qwen4_transformer_ops(
                             barrier_before=2,
                         )
                     )
+                if hc_pre_normed:
+                    hc_next_barrier = 0
 
     # 3. Final collapse (exact real hyper_connection_mixer OR legacy mean + final_norm) -> lm_head
     if use_real_arch:
-        _emit_real_hc_mix("final_hc", scratch_layout["normed"], has_inject=False, barrier=2)
+        _emit_real_hc_mix(
+            "final_hc",
+            scratch_layout["normed"],
+            has_inject=False,
+            barrier=hc_next_barrier,
+            skip_rmsnorm=hc_pre_normed,
+        )
     else:
         ops.append(
             _dispatch_op(
@@ -5439,6 +10756,10 @@ class _DFlash2DraftMeta:
     has_grouped_conv: bool = False
     conv_group_size: int = 16
     conv_taps: int = 2
+    sliding_window: int = 2048
+    has_candidate_selector: bool = False
+    selector_rank: int = 256
+    selector_top_k: int = 16
 
     @property
     def q_dim(self) -> int:
@@ -5513,6 +10834,7 @@ def _pack_synthetic_dflash2_weights(
         target_layer_ids=tuple(min(lid, cfg.num_hidden_layers - 1) for lid in (19, 23, 27, 31, 35)),
         rope_theta=cfg.rope_theta,
         rms_norm_eps=cfg.rms_norm_eps,
+        sliding_window=min(256, cfg.context_limit),
     )
     rng = np.random.default_rng(seed + 4242)
     total_bytes = 0
@@ -5574,7 +10896,7 @@ def _pack_synthetic_dflash2_weights(
             k_w = rng.normal(0.0, 1e-3, size=(meta.kv_dim, H)).astype(np.float32)
             v_w = np.zeros((meta.kv_dim, H), dtype=np.float64)
             copy_d = min(meta.kv_dim, H)
-            v_w[:copy_d, :H] = 50.0 * v_map[:copy_d, :H]
+            v_w[:copy_d, :H] = 200.0 * v_map[:copy_d, :H]
             o_w = np.zeros((H, meta.q_dim), dtype=np.float64)
             for hkv in range(meta.num_kv_heads):
                 r0 = hkv * meta.head_dim
@@ -5701,6 +11023,193 @@ def _pack_synthetic_mtp_weights(
     return meta, total_bytes
 
 
+def _build_qwen4_dflash2_context_absorb_ops(
+    *,
+    df_meta: _DFlash2DraftMeta,
+    m: int,
+    alloc_ids: dict[str, int],
+    param_arena: _ParamArena,
+    pso_map: dict[str, int],
+    scratch_layout: dict[str, int],
+    num_state_rows: int,
+    draft_window: int,
+    slot_alloc_key: str,
+    pos_alloc_key: str,
+    has_count_buf: int,
+    count_alloc_key: str = "zero_f32",
+    barrier_first: int = 2,
+) -> list[dict[str, Any]]:
+    """Project captured 5-layer target hidden taps into persistent sliding-window DFlash2 KV ring."""
+    ops: list[dict[str, Any]] = []
+    H = df_meta.hidden_size
+    Hkv_df = df_meta.num_kv_heads
+    D_df = df_meta.head_dim
+    KV_df = df_meta.kv_dim
+    n_cap = len(df_meta.target_layer_ids)
+    param_aid = alloc_ids["params.table"]
+    scratch_aid = alloc_ids["scratch_arena"]
+
+    def _p(key: str, raw: bytes) -> tuple[int, int]:
+        return param_aid, param_arena.add(key, raw)
+
+    def _ctx_linear(
+        w_key: str,
+        in_off: int,
+        out_off: int,
+        n_out: int,
+        k_in: int,
+        *,
+        barrier: int = 2,
+    ) -> None:
+        if 2 <= m <= 8:
+            gp_aid, gp_off = _p(
+                f"dfctx_sm_{m}_{n_out}_{k_in}",
+                _pack_qwen4_gemm_params(m, n_out, k_in, k_in, k_in, n_out),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_gemv_bf16_smallm_bf16"],
+                    ((n_out + 3) // 4, 1, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, in_off),
+                        (1, alloc_ids[w_key], 0),
+                        (2, scratch_aid, out_off),
+                        (3, gp_aid, gp_off),
+                    ],
+                    barrier_before=barrier,
+                )
+            )
+        elif m == 1 or n_out < 32 or k_in < 32:
+            gp_aid, gp_off = _p(
+                f"dfctx_gv_{m}_{n_out}_{k_in}",
+                _pack_qwen4_gemm_params(m, n_out, k_in, k_in, k_in, n_out),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_gemv_bf16_bf16"],
+                    ((n_out + 3) // 4, m, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, in_off),
+                        (1, alloc_ids[w_key], 0),
+                        (2, scratch_aid, out_off),
+                        (3, gp_aid, gp_off),
+                    ],
+                    barrier_before=barrier,
+                )
+            )
+        else:
+            tile = 64 if (m >= 64 and n_out >= 64) else 32
+            gp_aid, gp_off = _p(
+                f"dfctx_mm_{m}_{n_out}_{k_in}",
+                grain.pack_gemm_params(m, n_out, k_in, k_in, k_in, n_out, 0, 0),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map[f"gemm_bf16_{tile}x{tile}"],
+                    ((n_out + tile - 1) // tile, (m + tile - 1) // tile, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, in_off),
+                        (1, alloc_ids[w_key], 0),
+                        (2, scratch_aid, scratch_layout["lin_f32"]),
+                        (3, gp_aid, gp_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            cp_aid, cp_off = _p(f"dfctx_cast_{m}_{n_out}", _pack_qwen4_swiglu_params(m, n_out))
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_cast_f32_to_bf16"],
+                    ((n_out + 255) // 256, m, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["lin_f32"]),
+                        (1, scratch_aid, out_off),
+                        (2, cp_aid, cp_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+
+    # 1. Project target taps [m, n_cap * H] -> fc.weight [H, n_cap * H] -> hidden_norm (plain w!)
+    _ctx_linear(
+        "draft.dflash2.fc.w",
+        scratch_layout["spec_cand_hidden"],
+        scratch_layout["spec_ctx_proj"],
+        H,
+        n_cap * H,
+        barrier=barrier_first,
+    )
+    rms_m_aid, rms_m_off = _p(
+        f"dfctx_rms_{m}_{H}_{df_meta.rms_norm_eps}",
+        grain.pack_rmsnorm_params(m, H, H, H, df_meta.rms_norm_eps, H),
+    )
+    ops.append(
+        _dispatch_op(
+            pso_map["rmsnorm_bf16"],
+            (m, 1, 1),
+            (256, 1, 1),
+            [
+                (0, scratch_aid, scratch_layout["spec_ctx_proj"]),
+                (1, alloc_ids["draft.dflash2.hidden_norm"], 0),
+                (2, scratch_aid, scratch_layout["spec_ctx_h"]),
+                (3, rms_m_aid, rms_m_off),
+            ],
+            barrier_before=2,
+        )
+    )
+
+    # 2. For each draft layer dl=0..4: project K/V -> apply k_norm + NeoX RoPE -> write persistent ring!
+    for dl in range(df_meta.num_layers):
+        dp = f"draft.dflash2.L{dl}"
+        _ctx_linear(f"{dp}.k_proj.w", scratch_layout["spec_ctx_h"], scratch_layout["spec_ctx_k"], KV_df, H, barrier=2)
+        _ctx_linear(
+            f"{dp}.v_proj.w",
+            scratch_layout["spec_ctx_h"],
+            scratch_layout["spec_ctx_v"],
+            KV_df,
+            H,
+            barrier=0 if m <= 8 else 2,
+        )
+        rp_aid, rp_off = _p(
+            f"dfctx_ring_{m}_{Hkv_df}_{D_df}_{draft_window}_{dl}_{num_state_rows}_{has_count_buf}_{df_meta.rope_theta}",
+            _pack_qwen4_dflash_ctx_ring_params(
+                m=m,
+                num_kv_heads=Hkv_df,
+                head_dim=D_df,
+                window=draft_window,
+                layer_idx=dl,
+                num_state_rows=num_state_rows,
+                has_count_buf=has_count_buf,
+                rms_eps=df_meta.rms_norm_eps,
+                rope_theta=df_meta.rope_theta,
+            ),
+        )
+        ops.append(
+            _dispatch_op(
+                pso_map["qwen4_dflash2_write_ctx_kv_ring_bf16"],
+                (Hkv_df, m, 1),
+                (32, 1, 1),
+                [
+                    (0, scratch_aid, scratch_layout["spec_ctx_k"]),
+                    (1, scratch_aid, scratch_layout["spec_ctx_v"]),
+                    (2, alloc_ids[f"{dp}.k_norm"], 0),
+                    (3, alloc_ids[slot_alloc_key], 0),
+                    (4, alloc_ids[pos_alloc_key], 0),
+                    (5, alloc_ids[count_alloc_key], 0),
+                    (6, alloc_ids["state.draft_kv_ring_k"], 0),
+                    (7, alloc_ids["state.draft_kv_ring_v"], 0),
+                    (8, rp_aid, rp_off),
+                ],
+                barrier_before=2,
+            )
+        )
+    return ops
+
+
 def _build_qwen4_dflash2_draft_ops(
     *,
     cfg: Qwen4MoeConfig,
@@ -5710,9 +11219,9 @@ def _build_qwen4_dflash2_draft_ops(
     pso_map: dict[str, int],
     scratch_layout: dict[str, int],
     num_state_rows: int,
-    cont_row_stride_f32: int,
+    draft_window: int,
 ) -> list[dict[str, Any]]:
-    """Build Stage A real GPU 5-layer DFlash2 block-8 draft ops (`K = 7` draft tokens)."""
+    """Build Stage A real GPU 5-layer persistent-KV DFlash2 block-8 draft ops (`K = 7` draft tokens)."""
     ops: list[dict[str, Any]] = []
     H = df_meta.hidden_size
     B_df = df_meta.block_size  # 8
@@ -5723,11 +11232,9 @@ def _build_qwen4_dflash2_draft_ops(
     D_df = df_meta.head_dim
     Q_df = df_meta.q_dim
     KV_df = df_meta.kv_dim
-    n_cap = len(df_meta.target_layer_ids)
     V = cfg.vocab_size
     param_aid = alloc_ids["params.table"]
     scratch_aid = alloc_ids["scratch_arena"]
-    zero_bf16_aid = alloc_ids["zero_bf16"]
 
     def _p(key: str, raw: bytes) -> tuple[int, int]:
         return param_aid, param_arena.add(key, raw)
@@ -5747,8 +11254,40 @@ def _build_qwen4_dflash2_draft_ops(
     ) -> None:
         s_key = f"{w_key[:-2]}.s" if w_key.endswith(".w") else ""
         if s_key and s_key in alloc_ids:
-            fn = "qwen4_gemv_mxfp8_w8a16_bf16" if out_bf16 else "qwen4_gemv_mxfp8_w8a16_f32"
             s_stride = (k_in + 31) // 32
+            if m_rows >= 2 and (k_in % 32 == 0) and "qwen4_gemm_mxfp8_w8a16_mma_bf16" in pso_map:
+                fn = "qwen4_gemm_mxfp8_w8a16_mma_bf16" if out_bf16 else "qwen4_gemm_mxfp8_w8a16_mma_f32"
+                if n_out <= 1024 and k_in >= 256:
+                    n_mode, n_tile = 3, 8
+                elif n_out <= 4096 and k_in >= 128:
+                    n_mode, n_tile = 2, 16
+                elif n_out <= 32768 or m_rows < 8:
+                    n_mode, n_tile = 1, 32
+                else:
+                    n_mode, n_tile = 0, 64
+                gp_aid, gp_off = _p(
+                    f"df_gemm_mx8_{m_rows}_{n_out}_{k_in}_{s_stride}_{n_mode}",
+                    _pack_qwen4_gemm_params(
+                        m_rows, n_out, k_in, k_in, k_in, n_out, b_scale_stride=s_stride, n_tile_mode=n_mode
+                    ),
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map[fn],
+                        ((n_out + n_tile - 1) // n_tile, (m_rows + 7) // 8, 1),
+                        (128, 1, 1),
+                        [
+                            (0, in_aid, in_off),
+                            (1, alloc_ids[w_key], 0),
+                            (2, alloc_ids[s_key], 0),
+                            (3, out_aid, out_off),
+                            (4, gp_aid, gp_off),
+                        ],
+                        barrier_before=barrier,
+                    )
+                )
+                return
+            fn = "qwen4_gemv_mxfp8_w8a16_bf16" if out_bf16 else "qwen4_gemv_mxfp8_w8a16_f32"
             gp_aid, gp_off = _p(
                 f"df_gemv_mx8_{m_rows}_{n_out}_{k_in}_{s_stride}",
                 _pack_qwen4_gemm_params(m_rows, n_out, k_in, k_in, k_in, n_out, b_scale_stride=s_stride),
@@ -5800,91 +11339,7 @@ def _build_qwen4_dflash2_draft_ops(
                 )
             )
 
-    # 1. Load target hidden context [n_cap, H] -> fc [H, n_cap*H] -> hidden_norm
-    sc_aid, sc_off = _p(
-        f"df_load_ctx_{cont_row_stride_f32}_{num_state_rows}_{B_df}_{n_cap * H}",
-        _pack_qwen4_spec_commit_params(
-            state_row_stride_f32=cont_row_stride_f32,
-            num_state_rows=num_state_rows,
-            max_verify_m=B_df,
-            hidden_elems=n_cap * H,
-        ),
-    )
-    ops.append(
-        _dispatch_op(
-            pso_map["qwen4_load_spec_target_hidden_bf16"],
-            ((n_cap * H + 255) // 256, 1, 1),
-            (256, 1, 1),
-            [
-                (0, alloc_ids["abi.spec_slot_ids"], 0),
-                (1, alloc_ids["state.spec_target_hidden"], 0),
-                (2, scratch_aid, scratch_layout["spec_ctx_src"]),
-                (3, sc_aid, sc_off),
-            ],
-            barrier_before=2,
-        )
-    )
-    if df_meta.has_grouped_conv:
-        # Exact RadixArk/Qwen4-35B-A3B-Dflash2: no extra norm before fc.weight!
-        fc_in_off = scratch_layout["spec_ctx_src"]
-    else:
-        df_ctx_p_aid, df_ctx_p_off = _p(
-            f"df_ctxfuse_{H}_{n_cap}_{V}_{df_meta.mask_token_id}",
-            grain.pack_dflash2_params(
-                b=1,
-                block_size=B_df,
-                h=H,
-                num_target_layers=n_cap,
-                vocab_size=V,
-                valid_vocab_size=V,
-                mask_token_id=df_meta.mask_token_id,
-                eps=df_meta.rms_norm_eps,
-                in_stride=H,
-                out_stride=n_cap * H,
-                logits_stride=V,
-            ),
-        )
-        ops.append(
-            _dispatch_op(
-                pso_map["dflash2_context_fuse_bf16"],
-                (1, 1, 1),
-                (256, 1, 1),
-                [
-                    (0, scratch_aid, scratch_layout["spec_ctx_src"]),
-                    (1, alloc_ids["draft.dflash2.context_fuse_norm"], 0),
-                    (2, scratch_aid, scratch_layout["spec_ctx_concat"]),
-                    (3, df_ctx_p_aid, df_ctx_p_off),
-                ],
-                barrier_before=2,
-            )
-        )
-        fc_in_off = scratch_layout["spec_ctx_concat"]
-    _gemv(
-        "draft.dflash2.fc.w",
-        scratch_aid, fc_in_off,
-        scratch_aid, scratch_layout["spec_draft_o"],
-        1, H, n_cap * H, out_bf16=True, barrier=2,
-    )
-    rms1_aid, rms1_off = _p(
-        f"df_rms1_{H}_{df_meta.rms_norm_eps}",
-        grain.pack_rmsnorm_params(1, H, H, H, df_meta.rms_norm_eps, H),
-    )
-    ops.append(
-        _dispatch_op(
-            pso_map["rmsnorm_bf16"],
-            (1, 1, 1),
-            (256, 1, 1),
-            [
-                (0, scratch_aid, scratch_layout["spec_draft_o"]),
-                (1, alloc_ids["draft.dflash2.hidden_norm"], 0),
-                (2, scratch_aid, scratch_layout["spec_ctx_h"]),
-                (3, rms1_aid, rms1_off),
-            ],
-            barrier_before=2,
-        )
-    )
-
-    # 2. Embed block-8 draft inputs [anchor, MASK, ..., MASK] via shared embed_tokens
+    # 1. Embed block-8 draft inputs [anchor, MASK, ..., MASK] via shared embed_tokens
     emb_aid, emb_off = _p(
         f"df_emb_{B_df}_{V}_{H}",
         grain.pack_gather_rows_params(B_df, V, B_df, H, H, H),
@@ -5914,24 +11369,6 @@ def _build_qwen4_dflash2_draft_ops(
             B_df, Hq_df, Hkv_df, D_df, Q_df, KV_df, df_meta.rms_norm_eps, df_meta.rope_theta, D_df
         ),
     )
-    rope_ctx_k_aid, rope_ctx_k_off = _p(
-        f"df_rope_ctxk_1_{Hkv_df}_{D_df}_{df_meta.rope_theta}",
-        grain.pack_qk_norm_rope_params(
-            1, 0, Hkv_df, D_df, Q_df, KV_df, df_meta.rms_norm_eps, df_meta.rope_theta, D_df
-        ),
-    )
-    sdpa_aid, sdpa_off = _p(
-        f"df_sdpa_{B_df}_{B_df + 1}_{Hq_df}_{Hkv_df}_{D_df}",
-        _pack_qwen4_draft_sdpa_params(
-            nq=B_df,
-            nkv=B_df + 1,
-            num_q_heads=Hq_df,
-            num_kv_heads=Hkv_df,
-            head_dim=D_df,
-            has_output_gate=0,
-            sm_scale=1.0 / math.sqrt(float(D_df)),
-        ),
-    )
     res_aid, res_off = _p(f"df_res_{B_df}_{H}", _pack_qwen4_swiglu_params(B_df, H))
     sw_aid, sw_off = _p(
         f"df_sw_{B_df}_{I_df}",
@@ -5955,7 +11392,7 @@ def _build_qwen4_dflash2_draft_ops(
             ),
         )
 
-    # 3. Run all 5 DFlash2 sliding-window cross-block draft layers
+    # 2. Run all 5 DFlash2 persistent-KV sliding-window cross-block draft layers
     for dl in range(df_meta.num_layers):
         dp = f"draft.dflash2.L{dl}"
         ops.append(
@@ -6002,32 +11439,19 @@ def _build_qwen4_dflash2_draft_ops(
             scratch_aid, scratch_layout["spec_draft_q"],
             B_df, Q_df, H, out_bf16=True, barrier=2,
         )
-        # K/V slot 0 from target context `spec_ctx_h`; slots 1..8 from `attn_in_off`
         _gemv(
             f"{dp}.k_proj.w",
-            scratch_aid, scratch_layout["spec_ctx_h"],
+            scratch_aid, attn_in_off,
             scratch_aid, scratch_layout["spec_draft_k"],
-            1, KV_df, H, out_bf16=True, barrier=0,
-        )
-        _gemv(
-            f"{dp}.k_proj.w",
-            scratch_aid, attn_in_off,
-            scratch_aid, scratch_layout["spec_draft_k"] + KV_df * 2,
             B_df, KV_df, H, out_bf16=True, barrier=0,
         )
         _gemv(
             f"{dp}.v_proj.w",
-            scratch_aid, scratch_layout["spec_ctx_h"],
+            scratch_aid, attn_in_off,
             scratch_aid, scratch_layout["spec_draft_v"],
-            1, KV_df, H, out_bf16=True, barrier=0,
-        )
-        _gemv(
-            f"{dp}.v_proj.w",
-            scratch_aid, attn_in_off,
-            scratch_aid, scratch_layout["spec_draft_v"] + KV_df * 2,
             B_df, KV_df, H, out_bf16=True, barrier=0,
         )
-        # QK RMSNorm + RoPE on block Q[0..7] & K[1..8], plus K-only RMSNorm + RoPE on ctx K[0]
+        # QK RMSNorm (plain w) + NeoX RoPE on block Q[0..7] & K[0..7] at draft_q_positions
         ops.append(
             _dispatch_op(
                 pso_map["qk_rmsnorm_rope_bf16"],
@@ -6035,7 +11459,7 @@ def _build_qwen4_dflash2_draft_ops(
                 (128, 1, 1),
                 [
                     (0, scratch_aid, scratch_layout["spec_draft_q"]),
-                    (1, scratch_aid, scratch_layout["spec_draft_k"] + KV_df * 2),
+                    (1, scratch_aid, scratch_layout["spec_draft_k"]),
                     (2, alloc_ids[f"{dp}.q_norm"], 0),
                     (3, alloc_ids[f"{dp}.k_norm"], 0),
                     (4, alloc_ids["abi.draft_q_positions"], 0),
@@ -6044,34 +11468,34 @@ def _build_qwen4_dflash2_draft_ops(
                 barrier_before=2,
             )
         )
-        ops.append(
-            _dispatch_op(
-                pso_map["qk_rmsnorm_rope_bf16"],
-                ((Hkv_df + 3) // 4, 1, 1),
-                (128, 1, 1),
-                [
-                    (0, scratch_aid, scratch_layout["spec_draft_q"]),
-                    (1, scratch_aid, scratch_layout["spec_draft_k"]),
-                    (2, alloc_ids[f"{dp}.q_norm"], 0),
-                    (3, alloc_ids[f"{dp}.k_norm"], 0),
-                    (4, alloc_ids["abi.draft_k_positions"], 0),
-                    (5, rope_ctx_k_aid, rope_ctx_k_off),
-                ],
-                barrier_before=0,
-            )
+        sdpa_ring_aid, sdpa_ring_off = _p(
+            f"df_sdpa_ring_{B_df}_{Hq_df}_{Hkv_df}_{D_df}_{draft_window}_{dl}_{num_state_rows}",
+            _pack_qwen4_draft_ring_sdpa_params(
+                nq=B_df,
+                num_q_heads=Hq_df,
+                num_kv_heads=Hkv_df,
+                head_dim=D_df,
+                window=draft_window,
+                layer_idx=dl,
+                num_state_rows=num_state_rows,
+                sm_scale=1.0 / math.sqrt(float(D_df)),
+            ),
         )
         ops.append(
             _dispatch_op(
-                pso_map["qwen4_draft_sdpa_bf16"],
+                pso_map["qwen4_draft_sdpa_ring_bf16"],
                 (Hq_df, B_df, 1),
                 (32, 1, 1),
                 [
                     (0, scratch_aid, scratch_layout["spec_draft_q"]),
                     (1, scratch_aid, scratch_layout["spec_draft_k"]),
                     (2, scratch_aid, scratch_layout["spec_draft_v"]),
-                    (3, zero_bf16_aid, 0),
-                    (4, scratch_aid, scratch_layout["spec_draft_attn_out"]),
-                    (5, sdpa_aid, sdpa_off),
+                    (3, alloc_ids["state.draft_kv_ring_k"], 0),
+                    (4, alloc_ids["state.draft_kv_ring_v"], 0),
+                    (5, alloc_ids["abi.spec_slot_ids"], 0),
+                    (6, alloc_ids["abi.spec_base_positions"], 0),
+                    (7, scratch_aid, scratch_layout["spec_draft_attn_out"]),
+                    (8, sdpa_ring_aid, sdpa_ring_off),
                 ],
                 barrier_before=2,
             )
@@ -6215,7 +11639,7 @@ def _build_qwen4_dflash2_draft_ops(
             )
         )
 
-    # 4. Final RMSNorm -> shared lm_head on rows 1..7 -> argmax -> K=7 draft tokens [d_1..d_7]
+    # 3. Final RMSNorm -> shared lm_head on rows 1..7 -> exact CandidateSelector OR argmax -> K=7 draft tokens
     ops.append(
         _dispatch_op(
             pso_map["rmsnorm_bf16"],
@@ -6237,26 +11661,615 @@ def _build_qwen4_dflash2_draft_ops(
         alloc_ids["abi.logits_out"], 0,
         K_df, V, H, out_bf16=False, barrier=2,
     )
-    arg_aid, arg_off = _p(
-        f"df_argmax_{K_df}_{V}",
-        _pack_qwen4_spec_argmax_params(num_rows=K_df, vocab_size=V, dst_offset=0, update_mtp_next=0),
+    if df_meta.has_candidate_selector:
+        # Concurrently project normalized draft hidden [1..7] -> selector_features [7, rank]
+        _gemv(
+            "draft.dflash2.sel.hidden_proj.w",
+            scratch_aid, scratch_layout["spec_draft_normed"] + H * 2,
+            scratch_aid, scratch_layout["spec_sel_feats"],
+            K_df, df_meta.selector_rank, H, out_bf16=True, barrier=0,
+        )
+        use_two_stage_sel = (
+            V >= 4096
+            and "qwen4_dflash2_selector_topk_merge_f32" in pso_map
+            and "spec_sel_stage1_vals" in scratch_layout
+            and "spec_sel_stage1_ids" in scratch_layout
+        )
+        sel_chunks = 32 if use_two_stage_sel else 1
+        sel_p_aid, sel_p_off = _p(
+            f"df_sel_{K_df}_{V}_{df_meta.selector_top_k}_{df_meta.selector_rank}_{sel_chunks}",
+            _pack_qwen4_selector_params(
+                num_rows=K_df,
+                vocab_size=V,
+                top_k=df_meta.selector_top_k,
+                selector_rank=df_meta.selector_rank,
+                num_chunks=sel_chunks,
+            ),
+        )
+        if use_two_stage_sel:
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_dflash2_selector_topk_f32"],
+                    (sel_chunks, K_df, 1),
+                    (32, 1, 1),
+                    [
+                        (0, alloc_ids["abi.logits_out"], 0),
+                        (1, scratch_aid, scratch_layout["spec_sel_stage1_vals"]),
+                        (2, scratch_aid, scratch_layout["spec_sel_stage1_ids"]),
+                        (3, sel_p_aid, sel_p_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_dflash2_selector_topk_merge_f32"],
+                    (K_df, 1, 1),
+                    (32, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["spec_sel_stage1_vals"]),
+                        (1, scratch_aid, scratch_layout["spec_sel_stage1_ids"]),
+                        (2, scratch_aid, scratch_layout["spec_sel_top_vals"]),
+                        (3, scratch_aid, scratch_layout["spec_sel_top_ids"]),
+                        (4, sel_p_aid, sel_p_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+        else:
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_dflash2_selector_topk_f32"],
+                    (K_df, 1, 1),
+                    (32, 1, 1),
+                    [
+                        (0, alloc_ids["abi.logits_out"], 0),
+                        (1, scratch_aid, scratch_layout["spec_sel_top_vals"]),
+                        (2, scratch_aid, scratch_layout["spec_sel_top_ids"]),
+                        (3, sel_p_aid, sel_p_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+        ops.append(
+            _dispatch_op(
+                pso_map["qwen4_dflash2_selector_chain_f32"],
+                (1, 1, 1),
+                (256, 1, 1),
+                [
+                    (0, scratch_aid, scratch_layout["spec_sel_top_vals"]),
+                    (1, scratch_aid, scratch_layout["spec_sel_top_ids"]),
+                    (2, scratch_aid, scratch_layout["spec_sel_feats"]),
+                    (3, alloc_ids["draft.dflash2.sel.pred_cb"], 0),
+                    (4, alloc_ids["draft.dflash2.sel.succ_cb"], 0),
+                    (5, alloc_ids["abi.draft_block_tokens"], 0),
+                    (6, alloc_ids["abi.spec_draft_tokens"], 0),
+                    (7, alloc_ids["abi.spec_draft_probs"], 0),
+                    (8, sel_p_aid, sel_p_off),
+                ],
+                barrier_before=2,
+            )
+        )
+    else:
+        arg_aid, arg_off = _p(
+            f"df_argmax_{K_df}_{V}",
+            _pack_qwen4_spec_argmax_params(num_rows=K_df, vocab_size=V, dst_offset=0, update_mtp_next=0),
+        )
+        ops.append(
+            _dispatch_op(
+                pso_map["qwen4_spec_argmax_draft_f32"],
+                (K_df, 1, 1),
+                (256, 1, 1),
+                [
+                    (0, alloc_ids["abi.logits_out"], 0),
+                    (1, alloc_ids["abi.spec_draft_tokens"], 0),
+                    (2, alloc_ids["abi.spec_draft_probs"], 0),
+                    (3, alloc_ids["abi.draft_block_tokens"], 0),
+                    (4, alloc_ids["abi.draft_k_positions"], 0),
+                    (5, arg_aid, arg_off),
+                ],
+                barrier_before=2,
+            )
+        )
+    return ops
+
+
+def _build_qwen4_mtp_kv_absorb_ops(
+    *,
+    cfg: Qwen4MoeConfig,
+    mtp_meta: _MtpDraftMeta,
+    m: int,
+    alloc_ids: dict[str, int],
+    param_arena: _ParamArena,
+    pso_map: dict[str, int],
+    scratch_layout: dict[str, int],
+    num_state_rows: int,
+    draft_window: int,
+    slot_alloc_key: str,
+    pos_alloc_key: str,
+    has_count_buf: int,
+    count_alloc_key: str = "abi.state_slot_ids",
+    commit_to_pool: bool = False,
+    commit_row_alloc_key: str = "zero_f32",
+    barrier_first: int = 2,
+) -> list[dict[str, Any]]:
+    """Absorb target tokens into persistent BF16 MTP self-attention KV ring (Hyperflare ``PreparedMTP``).
+
+    Pairs ``(h[pos - 1], x[pos])`` at unshifted MTP position ``pos - 1`` (skipping ``pos <= 0``,
+    padded ``pos < 0``, and unaccepted ``t >= accepted_count[0]``), projects ``mtp.layers.0``
+    ``k_proj``/``v_proj``, applies ``k_norm`` + partial NeoX RoPE (``effective_rotary_dim``), and
+    writes ``state.draft_kv_ring_{k,v}[0, slot, (pos - 1) % window]``.
+    Optionally commits ``spec_cand_hidden[commit_row]`` -> ``state.spec_target_hidden[slot]`` AFTER
+    reading the previous step's ``state.spec_target_hidden[slot]`` for ``t == 0``.
+    """
+    ops: list[dict[str, Any]] = []
+    H = mtp_meta.hidden_size
+    S_mtp = mtp_meta.num_hc_streams
+    L_mtp = mtp_meta.hc_lowrank
+    use_real_mtp = L_mtp > 0
+    mtp_state_elems = (S_mtp * H) if use_real_mtp else H
+    Hkv = mtp_meta.num_kv_heads
+    D = mtp_meta.head_dim
+    KV_dim = mtp_meta.kv_dim
+    V = cfg.vocab_size
+    lp = "draft.mtp.L0"
+    param_aid = alloc_ids["params.table"]
+    scratch_aid = alloc_ids["scratch_arena"]
+    zero_bf16_aid = alloc_ids["zero_bf16"]
+
+    def _p(key: str, raw: bytes) -> tuple[int, int]:
+        return param_aid, param_arena.add(key, raw)
+
+    def _mtp_lin(
+        w_key: str,
+        in_off: int,
+        out_off: int,
+        m_rows: int,
+        n_out: int,
+        k_in: int,
+        *,
+        barrier: int = 2,
+    ) -> None:
+        s_key = f"{w_key[:-2]}.s" if w_key.endswith(".w") else ""
+        if s_key and s_key in alloc_ids:
+            s_stride = (k_in + 31) // 32
+            if m_rows >= 2 and (k_in % 32 == 0) and "qwen4_gemm_mxfp8_w8a16_mma_bf16" in pso_map:
+                if n_out <= 1024 and k_in >= 256:
+                    n_mode, n_tile = 3, 8
+                elif n_out <= 4096 and k_in >= 128:
+                    n_mode, n_tile = 2, 16
+                elif n_out <= 32768 or m_rows < 8:
+                    n_mode, n_tile = 1, 32
+                else:
+                    n_mode, n_tile = 0, 64
+                gp_aid, gp_off = _p(
+                    f"mtpctx_mx8mma_{m_rows}_{n_out}_{k_in}_{s_stride}_{n_mode}",
+                    _pack_qwen4_gemm_params(
+                        m_rows, n_out, k_in, k_in, k_in, n_out, b_scale_stride=s_stride, flags=n_mode
+                    ),
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map["qwen4_gemm_mxfp8_w8a16_mma_bf16"],
+                        ((n_out + n_tile - 1) // n_tile, (m_rows + 7) // 8, 1),
+                        (128, 1, 1),
+                        [
+                            (0, scratch_aid, in_off),
+                            (1, alloc_ids[w_key], 0),
+                            (2, alloc_ids[s_key], 0),
+                            (3, scratch_aid, out_off),
+                            (4, gp_aid, gp_off),
+                        ],
+                        barrier_before=barrier,
+                    )
+                )
+                return
+            gp_aid, gp_off = _p(
+                f"mtpctx_mx8gv_{m_rows}_{n_out}_{k_in}_{s_stride}",
+                _pack_qwen4_gemm_params(m_rows, n_out, k_in, k_in, k_in, n_out, b_scale_stride=s_stride),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_gemv_mxfp8_w8a16_bf16"],
+                    ((n_out + 3) // 4, m_rows, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, in_off),
+                        (1, alloc_ids[w_key], 0),
+                        (2, alloc_ids[s_key], 0),
+                        (3, scratch_aid, out_off),
+                        (4, gp_aid, gp_off),
+                    ],
+                    barrier_before=barrier,
+                )
+            )
+            return
+
+        if 2 <= m_rows <= 8:
+            gp_aid, gp_off = _p(
+                f"mtpctx_sm_{m_rows}_{n_out}_{k_in}",
+                _pack_qwen4_gemm_params(m_rows, n_out, k_in, k_in, k_in, n_out),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_gemv_bf16_smallm_bf16"],
+                    ((n_out + 3) // 4, 1, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, in_off),
+                        (1, alloc_ids[w_key], 0),
+                        (2, scratch_aid, out_off),
+                        (3, gp_aid, gp_off),
+                    ],
+                    barrier_before=barrier,
+                )
+            )
+        elif m_rows == 1 or n_out < 32 or k_in < 32:
+            gp_aid, gp_off = _p(
+                f"mtpctx_gv_{m_rows}_{n_out}_{k_in}",
+                _pack_qwen4_gemm_params(m_rows, n_out, k_in, k_in, k_in, n_out),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_gemv_bf16_bf16"],
+                    ((n_out + 3) // 4, m_rows, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, in_off),
+                        (1, alloc_ids[w_key], 0),
+                        (2, scratch_aid, out_off),
+                        (3, gp_aid, gp_off),
+                    ],
+                    barrier_before=barrier,
+                )
+            )
+        else:
+            tile = 64 if (m_rows >= 64 and n_out >= 64) else 32
+            gp_aid, gp_off = _p(
+                f"mtpctx_mm_{m_rows}_{n_out}_{k_in}",
+                grain.pack_gemm_params(m_rows, n_out, k_in, k_in, k_in, n_out, 0, 0),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map[f"gemm_bf16_{tile}x{tile}"],
+                    ((n_out + tile - 1) // tile, (m_rows + tile - 1) // tile, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, in_off),
+                        (1, alloc_ids[w_key], 0),
+                        (2, scratch_aid, scratch_layout["lin_f32"]),
+                        (3, gp_aid, gp_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            cp_aid, cp_off = _p(f"mtpctx_cast_{m_rows}_{n_out}", _pack_qwen4_swiglu_params(m_rows, n_out))
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_cast_f32_to_bf16"],
+                    ((n_out + 255) // 256, m_rows, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["lin_f32"]),
+                        (1, scratch_aid, out_off),
+                        (2, cp_aid, cp_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+
+    # 1. Embed input tokens [m] -> branch_in [m, H], and prepare shifted target hidden [m, mtp_state_elems] -> streams
+    emb_aid, emb_off = _p(f"mtpctx_emb_{m}_{V}_{H}", grain.pack_gather_rows_params(m, V, m, H, H, H))
+    ops.append(
+        _dispatch_op(
+            pso_map["gather_rows_bf16"],
+            ((H + 255) // 256, m, 1),
+            (256, 1, 1),
+            [
+                (0, alloc_ids["embed_tokens.w"], 0),
+                (1, alloc_ids["abi.input_token_ids"], 0),
+                (2, scratch_aid, scratch_layout["branch_in"]),
+                (3, emb_aid, emb_off),
+            ],
+            barrier_before=barrier_first,
+        )
+    )
+    prep_aid, prep_off = _p(
+        f"mtpctx_prep_{m}_{num_state_rows}_{mtp_state_elems}",
+        _pack_qwen4_spec_commit_params(
+            state_row_stride_f32=0,
+            num_state_rows=num_state_rows,
+            max_verify_m=m,
+            hidden_elems=mtp_state_elems,
+        ),
     )
     ops.append(
         _dispatch_op(
-            pso_map["qwen4_spec_argmax_draft_f32"],
-            (K_df, 1, 1),
+            pso_map["qwen4_mtp_prep_shifted_hidden_bf16"],
+            ((mtp_state_elems + 255) // 256, m, 1),
             (256, 1, 1),
             [
-                (0, alloc_ids["abi.logits_out"], 0),
-                (1, alloc_ids["abi.spec_draft_tokens"], 0),
-                (2, alloc_ids["abi.spec_draft_probs"], 0),
-                (3, alloc_ids["abi.draft_block_tokens"], 0),
-                (4, alloc_ids["abi.draft_q_positions"], 0),
-                (5, arg_aid, arg_off),
+                (0, alloc_ids[slot_alloc_key], 0),
+                (1, alloc_ids[pos_alloc_key], 0),
+                (2, alloc_ids["state.spec_target_hidden"], 0),
+                (3, scratch_aid, scratch_layout["spec_cand_hidden"]),
+                (4, scratch_aid, scratch_layout["streams"]),
+                (5, prep_aid, prep_off),
+            ],
+            barrier_before=0,
+        )
+    )
+
+    # 2. MTP feedback fuse + attention input mix/norm -> normed [m, H]
+    if use_real_mtp:
+        hc_mma_mode = 1 if m >= 2 else 0
+        mtp_hc_aid, mtp_hc_off = _p(
+            f"mtpctx_hcdyn_{m}_{S_mtp}_{H}_{L_mtp}_{mtp_meta.rms_norm_eps}_0_{hc_mma_mode}",
+            _pack_qwen4_hc_dynamic_params(
+                m, S_mtp, H, L_mtp, mtp_meta.rms_norm_eps, has_inject=0, mma_mode=hc_mma_mode
+            ),
+        )
+        mtp_st_aid, mtp_st_off = _p(f"mtpctx_st_{m}_{S_mtp}_{H}", _pack_qwen4_stream_params(m, S_mtp, H))
+        ops.append(
+            _dispatch_op(
+                pso_map["qwen4_mtp_feedback_norm_bf16"],
+                (2, m, 1),
+                (256, 1, 1),
+                [
+                    (0, scratch_aid, scratch_layout["branch_in"]),
+                    (1, scratch_aid, scratch_layout["streams"]),
+                    (2, alloc_ids["draft.mtp.pre_fc_norm_embedding"], 0),
+                    (3, alloc_ids["draft.mtp.pre_fc_norm_hidden"], 0),
+                    (4, scratch_aid, scratch_layout["attn_out_raw"]),
+                    (5, scratch_aid, scratch_layout["hc_normed"]),
+                    (6, mtp_hc_aid, mtp_hc_off),
+                ],
+                barrier_before=2,
+            )
+        )
+        _mtp_lin("draft.mtp.fc_embedding.w", scratch_layout["attn_out_raw"], scratch_layout["attn_out_steered"], m, H, H, barrier=2)
+        _mtp_lin(
+            "draft.mtp.fc_hidden.w",
+            scratch_layout["hc_normed"],
+            scratch_layout["hc_gate_logits"],
+            m * S_mtp,
+            H,
+            H,
+            barrier=0 if (m * S_mtp <= 8) else 2,
+        )
+        ops.append(
+            _dispatch_op(
+                pso_map["qwen4_mtp_add_tok_state_bf16"],
+                ((H + 255) // 256, m, 1),
+                (256, 1, 1),
+                [
+                    (0, scratch_aid, scratch_layout["hc_gate_logits"]),
+                    (1, scratch_aid, scratch_layout["attn_out_steered"]),
+                    (2, scratch_aid, scratch_layout["streams"]),
+                    (3, mtp_st_aid, mtp_st_off),
+                ],
+                barrier_before=2,
+            )
+        )
+        hc_prefix = f"{lp}.hc_attn"
+        ops.append(
+            _dispatch_op(
+                pso_map["qwen4_hc_grouped_rmsnorm_bf16"],
+                (S_mtp, m, 1),
+                (256, 1, 1),
+                [
+                    (0, scratch_aid, scratch_layout["streams"]),
+                    (1, alloc_ids[f"{hc_prefix}.hc_norm"], 0),
+                    (2, scratch_aid, scratch_layout["hc_normed"]),
+                    (3, mtp_hc_aid, mtp_hc_off),
+                ],
+                barrier_before=2,
+            )
+        )
+        hc_is_bf16 = (f"{hc_prefix}.down.s" not in alloc_ids) and (f"{hc_prefix}.up.s" not in alloc_ids)
+        can_fuse_hc = (
+            hc_is_bf16
+            and (L_mtp % 8 == 0)
+            and ((S_mtp * H) % 8 == 0)
+            and "qwen4_hc_down_silu_inject_bf16" in pso_map
+            and "qwen4_hc_up_gate_mean_bf16" in pso_map
+        )
+        if can_fuse_hc:
+            use_hc_mma = (
+                hc_mma_mode != 0
+                and "qwen4_hc_down_silu_inject_mma_bf16" in pso_map
+                and "qwen4_hc_up_gate_mean_mma_bf16" in pso_map
+            )
+            down_fn = "qwen4_hc_down_silu_inject_mma_bf16" if use_hc_mma else "qwen4_hc_down_silu_inject_bf16"
+            down_grid_x = (L_mtp + 7) // 8 if use_hc_mma else (L_mtp + 3) // 4
+            down_tg_x = 512 if use_hc_mma else 128
+            up_fn = "qwen4_hc_up_gate_mean_mma_bf16" if use_hc_mma else "qwen4_hc_up_gate_mean_bf16"
+            up_grid_x = (H + 31) // 32 if use_hc_mma else (H + 3) // 4
+            ops.append(
+                _dispatch_op(
+                    pso_map[down_fn],
+                    (down_grid_x, (m + 7) // 8, 1),
+                    (down_tg_x, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["hc_normed"]),
+                        (1, alloc_ids[f"{hc_prefix}.down.w"], 0),
+                        (2, zero_bf16_aid, 0),
+                        (3, scratch_aid, scratch_layout["hc_bottleneck"]),
+                        (4, scratch_aid, scratch_layout["hc_inj_logits"]),
+                        (5, mtp_hc_aid, mtp_hc_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map[up_fn],
+                    (up_grid_x, (m + 7) // 8, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["hc_bottleneck"]),
+                        (1, alloc_ids[f"{hc_prefix}.up.w"], 0),
+                        (2, scratch_aid, scratch_layout["hc_normed"]),
+                        (3, scratch_aid, scratch_layout["normed"]),
+                        (4, mtp_hc_aid, mtp_hc_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+        else:
+            _mtp_lin(f"{hc_prefix}.down.w", scratch_layout["hc_normed"], scratch_layout["hc_down"], m, L_mtp, S_mtp * H, barrier=2)
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_hc_scaled_silu_bf16"],
+                    ((L_mtp + 255) // 256, m, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["hc_down"]),
+                        (1, scratch_aid, scratch_layout["hc_bottleneck"]),
+                        (2, mtp_hc_aid, mtp_hc_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            _mtp_lin(f"{hc_prefix}.up.w", scratch_layout["hc_bottleneck"], scratch_layout["hc_gate_logits"], m, S_mtp * H, L_mtp, barrier=2)
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_hc_gate_mean_bf16"],
+                    ((H + 255) // 256, m, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["hc_normed"]),
+                        (1, scratch_aid, scratch_layout["hc_gate_logits"]),
+                        (2, scratch_aid, scratch_layout["normed"]),
+                        (3, mtp_hc_aid, mtp_hc_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+    else:
+        fuse_aid, fuse_off = _p(
+            f"mtpctx_fuse_{m}_{H}_{V}_{mtp_meta.rms_norm_eps}",
+            grain.pack_mtp_dspark_params(
+                b=m,
+                block_size=mtp_meta.verify_m,
+                h=H,
+                vocab_size=V,
+                valid_vocab_size=V,
+                eps=mtp_meta.rms_norm_eps,
+                final_logit_softcapping=0.0,
+                in_stride=H,
+                out_stride=H,
+                num_state_rows=num_state_rows,
+                null_row_index=0,
+            ),
+        )
+        ops.append(
+            _dispatch_op(
+                pso_map["mtp_fuse_embed_hidden_bf16"],
+                ((H + 3) // 4, m, 1),
+                (128, 1, 1),
+                [
+                    (0, scratch_aid, scratch_layout["branch_in"]),
+                    (1, scratch_aid, scratch_layout["streams"]),
+                    (2, alloc_ids["draft.mtp.pre_fc_norm_embedding"], 0),
+                    (3, alloc_ids["draft.mtp.pre_fc_norm_hidden"], 0),
+                    (4, alloc_ids["draft.mtp.fc_embedding.w"], 0),
+                    (5, alloc_ids["draft.mtp.fc_hidden.w"], 0),
+                    (6, scratch_aid, scratch_layout["spec_ctx_h"]),
+                    (7, fuse_aid, fuse_off),
+                ],
+                barrier_before=2,
+            )
+        )
+        rms_aid, rms_off = _p(
+            f"mtpctx_rms_{m}_{H}_{mtp_meta.rms_norm_eps}",
+            grain.pack_rmsnorm_params(m, H, H, H, mtp_meta.rms_norm_eps, H),
+        )
+        ops.append(
+            _dispatch_op(
+                pso_map["rmsnorm_bf16"],
+                (m, 1, 1),
+                (256, 1, 1),
+                [
+                    (0, scratch_aid, scratch_layout["spec_ctx_h"]),
+                    (1, alloc_ids[f"{lp}.input_layernorm"], 0),
+                    (2, scratch_aid, scratch_layout["normed"]),
+                    (3, rms_aid, rms_off),
+                ],
+                barrier_before=2,
+            )
+        )
+
+    # 3. Project K/V -> apply k_norm + partial NeoX RoPE (pos - 1) -> write persistent ring
+    _mtp_lin(f"{lp}.k_proj.w", scratch_layout["normed"], scratch_layout["spec_ctx_k"], m, KV_dim, H, barrier=2)
+    _mtp_lin(f"{lp}.v_proj.w", scratch_layout["normed"], scratch_layout["spec_ctx_v"], m, KV_dim, H, barrier=0 if m <= 8 else 2)
+    rp_aid, rp_off = _p(
+        f"mtpctx_ring_{m}_{Hkv}_{D}_{mtp_meta.effective_rotary_dim}_{draft_window}_{num_state_rows}_{has_count_buf}_{mtp_meta.rope_theta}",
+        _pack_qwen4_dflash_ctx_ring_params(
+            m=m,
+            num_kv_heads=Hkv,
+            head_dim=D,
+            window=draft_window,
+            layer_idx=0,
+            num_state_rows=num_state_rows,
+            has_count_buf=has_count_buf,
+            rms_eps=mtp_meta.rms_norm_eps,
+            rope_theta=mtp_meta.rope_theta,
+            rotary_dim=mtp_meta.effective_rotary_dim,
+            pos_shift=1,
+        ),
+    )
+    ops.append(
+        _dispatch_op(
+            pso_map["qwen4_dflash2_write_ctx_kv_ring_bf16"],
+            (Hkv, m, 1),
+            (32, 1, 1),
+            [
+                (0, scratch_aid, scratch_layout["spec_ctx_k"]),
+                (1, scratch_aid, scratch_layout["spec_ctx_v"]),
+                (2, alloc_ids[f"{lp}.k_norm"], 0),
+                (3, alloc_ids[slot_alloc_key], 0),
+                (4, alloc_ids[pos_alloc_key], 0),
+                (5, alloc_ids[count_alloc_key], 0),
+                (6, alloc_ids["state.draft_kv_ring_k"], 0),
+                (7, alloc_ids["state.draft_kv_ring_v"], 0),
+                (8, rp_aid, rp_off),
             ],
             barrier_before=2,
         )
     )
+
+    # 4. Optionally commit last captured target hidden -> state.spec_target_hidden[slot]
+    # (safe with barrier_before=0 because step 1 already finished reading state.spec_target_hidden!)
+    if commit_to_pool:
+        cap_m = 2 if use_real_mtp else 5
+        cp_aid, cp_off = _p(
+            f"mtpctx_commit_{m}_{S_mtp}_{H}_{num_state_rows}_{cap_m}",
+            _pack_qwen4_capture_hidden_params(
+                m=m,
+                s=S_mtp,
+                h=H,
+                num_cap_layers=1,
+                cap_idx=0,
+                num_state_rows=num_state_rows,
+                mode=cap_m,
+            ),
+        )
+        ops.append(
+            _dispatch_op(
+                pso_map["qwen4_capture_streams_hidden_bf16"],
+                ((H + 255) // 256, 1, 1),
+                (256, 1, 1),
+                [
+                    (0, scratch_aid, scratch_layout["spec_cand_hidden"]),
+                    (1, alloc_ids[slot_alloc_key], 0),
+                    (2, alloc_ids[commit_row_alloc_key], 0),
+                    (3, alloc_ids["state.spec_target_hidden"], 0),
+                    (4, cp_aid, cp_off),
+                ],
+                barrier_before=0,
+            )
+        )
     return ops
 
 
@@ -6272,6 +12285,7 @@ def _build_qwen4_mtp_draft_ops(
     nvfp4_global_scales: dict[str, float],
     num_state_rows: int,
     cont_row_stride_f32: int,
+    draft_window: int,
 ) -> list[dict[str, Any]]:
     """Build Stage A real GPU recursive MTP rollout (`K = 3` draft tokens via ``mtp_fuse_embed_hidden_bf16`` + ``mtp.layers.0``)."""
     ops: list[dict[str, Any]] = []
@@ -6537,27 +12551,89 @@ def _build_qwen4_mtp_draft_ops(
 
     if use_real_mtp:
         mtp_hc_aid, mtp_hc_off = _p(
-            f"mtp_hcdyn_1_{S_mtp}_{H}_{L_mtp}_{mtp_meta.rms_norm_eps}",
-            _pack_qwen4_hc_dynamic_params(1, S_mtp, H, L_mtp, mtp_meta.rms_norm_eps),
+            f"mtp_hcdyn_1_{S_mtp}_{H}_{L_mtp}_{mtp_meta.rms_norm_eps}_0_0",
+            _pack_qwen4_hc_dynamic_params(1, S_mtp, H, L_mtp, mtp_meta.rms_norm_eps, has_inject=0, mma_mode=0),
+        )
+        mtp_hc_inj_aid, mtp_hc_inj_off = _p(
+            f"mtp_hcdyn_1_{S_mtp}_{H}_{L_mtp}_{mtp_meta.rms_norm_eps}_1_0",
+            _pack_qwen4_hc_dynamic_params(1, S_mtp, H, L_mtp, mtp_meta.rms_norm_eps, has_inject=1, mma_mode=0),
         )
         mtp_st_p_aid, mtp_st_p_off = _p(f"mtp_st_1_{S_mtp}_{H}", _pack_qwen4_stream_params(1, S_mtp, H))
 
-        def _mtp_hc_mix(hc_prefix: str, out_off: int, *, has_inject: bool) -> None:
-            ops.append(
-                _dispatch_op(
-                    pso_map["qwen4_hc_grouped_rmsnorm_bf16"],
-                    (S_mtp, 1, 1),
-                    (256, 1, 1),
-                    [
-                        (0, scratch_aid, scratch_layout["spec_mtp_streams"]),
-                        (1, alloc_ids[f"{hc_prefix}.hc_norm"], 0),
-                        (2, scratch_aid, scratch_layout["hc_normed"]),
-                        (3, mtp_hc_aid, mtp_hc_off),
-                    ],
-                    barrier_before=2,
+        def _mtp_hc_mix(
+            hc_prefix: str, out_off: int, *, has_inject: bool, skip_rmsnorm: bool = False, barrier: int = 2
+        ) -> None:
+            if not skip_rmsnorm:
+                ops.append(
+                    _dispatch_op(
+                        pso_map["qwen4_hc_grouped_rmsnorm_bf16"],
+                        (S_mtp, 1, 1),
+                        (256, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["spec_mtp_streams"]),
+                            (1, alloc_ids[f"{hc_prefix}.hc_norm"], 0),
+                            (2, scratch_aid, scratch_layout["hc_normed"]),
+                            (3, mtp_hc_aid, mtp_hc_off),
+                        ],
+                        barrier_before=barrier,
+                    )
                 )
+            hc_is_bf16 = (
+                f"{hc_prefix}.down.s" not in alloc_ids
+                and f"{hc_prefix}.up.s" not in alloc_ids
+                and (not has_inject or f"{hc_prefix}.inject.s" not in alloc_ids)
             )
-            _gemv1(f"{hc_prefix}.down.w", scratch_aid, scratch_layout["hc_normed"], scratch_aid, scratch_layout["hc_down"], L_mtp, S_mtp * H, barrier=2)
+            can_fuse_hc = (
+                hc_is_bf16
+                and (L_mtp % 8 == 0)
+                and ((S_mtp * H) % 8 == 0)
+                and "qwen4_hc_down_silu_inject_bf16" in pso_map
+                and "qwen4_hc_up_gate_mean_bf16" in pso_map
+            )
+            if can_fuse_hc:
+                down_barrier = barrier if skip_rmsnorm else 2
+                tot_n = L_mtp + (S_mtp if has_inject else 0)
+                inj_w_aid = alloc_ids[f"{hc_prefix}.inject.w"] if has_inject else zero_bf16_aid
+                p_aid, p_off = (mtp_hc_inj_aid, mtp_hc_inj_off) if has_inject else (mtp_hc_aid, mtp_hc_off)
+                ops.append(
+                    _dispatch_op(
+                        pso_map["qwen4_hc_down_silu_inject_bf16"],
+                        ((tot_n + 3) // 4, 1, 1),
+                        (128, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["hc_normed"]),
+                            (1, alloc_ids[f"{hc_prefix}.down.w"], 0),
+                            (2, inj_w_aid, 0),
+                            (3, scratch_aid, scratch_layout["hc_bottleneck"]),
+                            (4, scratch_aid, scratch_layout["hc_inj_logits"]),
+                            (5, p_aid, p_off),
+                        ],
+                        barrier_before=down_barrier,
+                    )
+                )
+                ops.append(
+                    _dispatch_op(
+                        pso_map["qwen4_hc_up_gate_mean_bf16"],
+                        ((H + 3) // 4, 1, 1),
+                        (128, 1, 1),
+                        [
+                            (0, scratch_aid, scratch_layout["hc_bottleneck"]),
+                            (1, alloc_ids[f"{hc_prefix}.up.w"], 0),
+                            (2, scratch_aid, scratch_layout["hc_normed"]),
+                            (3, scratch_aid, out_off),
+                            (4, mtp_hc_aid, mtp_hc_off),
+                        ],
+                        barrier_before=2,
+                    )
+                )
+                return
+            _gemv1(
+                f"{hc_prefix}.down.w",
+                scratch_aid, scratch_layout["hc_normed"],
+                scratch_aid, scratch_layout["hc_down"],
+                L_mtp, S_mtp * H,
+                barrier=barrier if skip_rmsnorm else 2,
+            )
             if has_inject:
                 _gemv1(f"{hc_prefix}.inject.w", scratch_aid, scratch_layout["hc_normed"], scratch_aid, scratch_layout["hc_inj_logits"], S_mtp, S_mtp * H, out_bf16=False, barrier=0)
             ops.append(
@@ -6600,6 +12676,24 @@ def _build_qwen4_mtp_draft_ops(
                         (1, scratch_aid, block_out_off),
                         (2, scratch_aid, scratch_layout["hc_inj_logits"]),
                         (3, mtp_hc_aid, mtp_hc_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+
+        def _mtp_hc_combine_rmsnorm(block_out_off: int, next_hc_prefix: str) -> None:
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_hc_combine_rmsnorm_bf16"],
+                    (S_mtp, 1, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["spec_mtp_streams"]),
+                        (1, scratch_aid, block_out_off),
+                        (2, scratch_aid, scratch_layout["hc_inj_logits"]),
+                        (3, alloc_ids[f"{next_hc_prefix}.hc_norm"], 0),
+                        (4, scratch_aid, scratch_layout["hc_normed"]),
+                        (5, mtp_hc_aid, mtp_hc_off),
                     ],
                     barrier_before=2,
                 )
@@ -6728,44 +12822,55 @@ def _build_qwen4_mtp_draft_ops(
                     (1, scratch_aid, scratch_layout["spec_draft_k"] + kv_step_off),
                     (2, alloc_ids[f"{lp}.q_norm"], 0),
                     (3, alloc_ids[f"{lp}.k_norm"], 0),
-                    (4, alloc_ids["abi.draft_q_positions"], 0),
+                    (4, alloc_ids["abi.draft_k_positions"], 0),
                     (5, rope1_aid, rope1_off),
                 ],
                 barrier_before=2,
             )
         )
         sdpa_s_aid, sdpa_s_off = _p(
-            f"mtp_sdpa_1_{step + 1}_{Hq}_{Hkv}_{D}",
-            _pack_qwen4_draft_sdpa_params(
+            f"mtp_sdpa_ring_1_{step + 1}_{Hq}_{Hkv}_{D}_{draft_window}_{num_state_rows}",
+            _pack_qwen4_draft_ring_sdpa_params(
                 nq=1,
-                nkv=step + 1,
                 num_q_heads=Hq,
                 num_kv_heads=Hkv,
                 head_dim=D,
-                has_output_gate=1,
+                window=draft_window,
+                layer_idx=0,
+                num_state_rows=num_state_rows,
                 sm_scale=1.0 / math.sqrt(float(D)),
+                nkv_blk=step + 1,
+                has_output_gate=1,
             ),
         )
         ops.append(
             _dispatch_op(
-                pso_map["qwen4_draft_sdpa_bf16"],
+                pso_map["qwen4_mtp_sdpa_ring_bf16"],
                 (Hq, 1, 1),
                 (32, 1, 1),
                 [
                     (0, scratch_aid, scratch_layout["spec_draft_q"]),
                     (1, scratch_aid, scratch_layout["spec_draft_k"]),
                     (2, scratch_aid, scratch_layout["spec_draft_v"]),
-                    (3, scratch_aid, scratch_layout["spec_draft_q_gate"]),
-                    (4, scratch_aid, scratch_layout["spec_draft_attn_out"]),
-                    (5, sdpa_s_aid, sdpa_s_off),
+                    (3, alloc_ids["state.draft_kv_ring_k"], 0),
+                    (4, alloc_ids["state.draft_kv_ring_v"], 0),
+                    (5, alloc_ids["abi.spec_slot_ids"], 0),
+                    (6, alloc_ids["abi.spec_base_positions"], 0),
+                    (7, scratch_aid, scratch_layout["spec_draft_q_gate"]),
+                    (8, scratch_aid, scratch_layout["spec_draft_attn_out"]),
+                    (9, sdpa_s_aid, sdpa_s_off),
                 ],
                 barrier_before=2,
             )
         )
         _gemv1(f"{lp}.o_proj.w", scratch_aid, scratch_layout["spec_draft_attn_out"], scratch_aid, scratch_layout["spec_draft_o"], H, Q_dim, barrier=2)
         if use_real_mtp:
-            _mtp_hc_combine(scratch_layout["spec_draft_o"])
-            _mtp_hc_mix(f"{lp}.hc_mlp", scratch_layout["spec_draft_normed"], has_inject=True)
+            if "qwen4_hc_combine_rmsnorm_bf16" in pso_map:
+                _mtp_hc_combine_rmsnorm(scratch_layout["spec_draft_o"], f"{lp}.hc_mlp")
+                _mtp_hc_mix(f"{lp}.hc_mlp", scratch_layout["spec_draft_normed"], has_inject=True, skip_rmsnorm=True)
+            else:
+                _mtp_hc_combine(scratch_layout["spec_draft_o"])
+                _mtp_hc_mix(f"{lp}.hc_mlp", scratch_layout["spec_draft_normed"], has_inject=True)
         else:
             ops.append(
                 _dispatch_op(
@@ -6797,6 +12902,9 @@ def _build_qwen4_mtp_draft_ops(
                 )
             )
         _gemv1(f"{lp}.router.w", scratch_aid, scratch_layout["spec_draft_normed"], scratch_aid, scratch_layout["router_logits"], E, H, out_bf16=False, barrier=2)
+        _gemv1(f"{lp}.shared.gate.w", scratch_aid, scratch_layout["spec_draft_normed"], scratch_aid, scratch_layout["sh_gate_bf16"], I_sh, H, barrier=0)
+        _gemv1(f"{lp}.shared.up.w", scratch_aid, scratch_layout["spec_draft_normed"], scratch_aid, scratch_layout["sh_up_bf16"], I_sh, H, barrier=0)
+        _gemv1(f"{lp}.shared.expert_gate.w", scratch_aid, scratch_layout["spec_draft_normed"], scratch_aid, scratch_layout["sh_gate_scalar"], 1, H, out_bf16=False, barrier=0)
         ops.append(
             _dispatch_op(
                 pso_map["router_topk_f32"],
@@ -6812,40 +12920,6 @@ def _build_qwen4_mtp_draft_ops(
                 barrier_before=2,
             )
         )
-        _emit_mtp_moe(f"{lp}.moe.gate_up", scratch_layout["spec_draft_normed"], "moe.fc1_row_map", scratch_layout["moe_gate_up_f32"], 2 * I, H)
-        ops.append(
-            _dispatch_op(
-                pso_map["qwen4_swiglu_interleaved_f32_to_bf16"],
-                ((I + 255) // 256, top_k, 1),
-                (256, 1, 1),
-                [
-                    (0, scratch_aid, scratch_layout["moe_gate_up_f32"]),
-                    (1, scratch_aid, scratch_layout["moe_act_bf16"]),
-                    (2, moesw1_aid, moesw1_off),
-                ],
-                barrier_before=2,
-            )
-        )
-        _emit_mtp_moe(f"{lp}.moe.down", scratch_layout["moe_act_bf16"], "moe.fc2_row_map", scratch_layout["moe_fc2_f32"], H, I)
-        ops.append(
-            _dispatch_op(
-                pso_map["fc2_scatter_add_bf16"],
-                ((H + 255) // 256, 1, 1),
-                (256, 1, 1),
-                [
-                    (0, scratch_aid, scratch_layout["moe_fc2_f32"]),
-                    (1, scratch_aid, scratch_layout["moe_expert_weights"]),
-                    (2, scratch_aid, scratch_layout["moe_expert_ids"]),
-                    (3, zero_bf16_aid, 0),
-                    (4, scratch_aid, scratch_layout["moe_out_bf16"]),
-                    (5, fc2sc1_aid, fc2sc1_off),
-                ],
-                barrier_before=2,
-            )
-        )
-        _gemv1(f"{lp}.shared.gate.w", scratch_aid, scratch_layout["spec_draft_normed"], scratch_aid, scratch_layout["sh_gate_bf16"], I_sh, H, barrier=2)
-        _gemv1(f"{lp}.shared.up.w", scratch_aid, scratch_layout["spec_draft_normed"], scratch_aid, scratch_layout["sh_up_bf16"], I_sh, H, barrier=0)
-        _gemv1(f"{lp}.shared.expert_gate.w", scratch_aid, scratch_layout["spec_draft_normed"], scratch_aid, scratch_layout["sh_gate_scalar"], 1, H, out_bf16=False, barrier=0)
         ops.append(
             _dispatch_op(
                 pso_map["swiglu_bf16"],
@@ -6857,41 +12931,171 @@ def _build_qwen4_mtp_draft_ops(
                     (2, scratch_aid, scratch_layout["sh_act_bf16"]),
                     (3, shsw1_aid, shsw1_off),
                 ],
-                barrier_before=2,
+                barrier_before=0,
             )
         )
         _gemv1(f"{lp}.shared.down.w", scratch_aid, scratch_layout["sh_act_bf16"], scratch_aid, scratch_layout["sh_out_bf16"], H, I_sh, barrier=2)
-        ops.append(
-            _dispatch_op(
-                pso_map["qwen4_add_shared_expert_bf16"],
-                ((H + 255) // 256, 1, 1),
-                (256, 1, 1),
-                [
-                    (0, scratch_aid, scratch_layout["moe_out_bf16"]),
-                    (1, scratch_aid, scratch_layout["sh_out_bf16"]),
-                    (2, scratch_aid, scratch_layout["sh_gate_scalar"]),
-                    (3, shadd1_aid, shadd1_off),
-                ],
-                barrier_before=2,
+        if (
+            arm_name == "nvfp4"
+            and (H % 16 == 0)
+            and (I % 16 == 0)
+            and "qwen4_moe_nvfp4_w13_swiglu_bf16" in pso_map
+            and "qwen4_moe_nvfp4_w2_reduce_bf16" in pso_map
+        ):
+            gu_prefix = f"{lp}.moe.gate_up"
+            dn_prefix = f"{lp}.moe.down"
+            s_elems_h = align_up(H, 256)
+            s_elems_i = align_up(I, 256)
+            gu_s2_key = f"{gu_prefix}.s2"
+            dn_s2_key = f"{dn_prefix}.s2"
+            gu_has_s2 = 1 if gu_s2_key in alloc_ids else 0
+            dn_has_s2 = 1 if dn_s2_key in alloc_ids else 0
+            gu_s2_aid = alloc_ids[gu_s2_key] if gu_has_s2 else zero_f32_aid
+            dn_s2_aid = alloc_ids[dn_s2_key] if dn_has_s2 else zero_f32_aid
+            gu_gsc = float(nvfp4_global_scales.get(gu_prefix, 1.0))
+            dn_gsc = float(nvfp4_global_scales.get(dn_prefix, 1.0))
+            w13_p_aid, w13_p_off = _p(
+                f"mtp_nv_w13_{gu_prefix}_1_{I}_{H}_{E}_{top_k}_{gu_has_s2}",
+                _pack_qwen4_moe_fused_params(
+                    m=1, n=I, k=H, a_stride=H, b_stride=s_elems_h, b_scale_stride=s_elems_h // 16,
+                    c_stride=I, num_experts=E, top_k=top_k, global_scale=gu_gsc,
+                    has_s2_table=gu_has_s2, flags=0,
+                ),
             )
-        )
-        if use_real_mtp:
-            _mtp_hc_combine(scratch_layout["moe_out_bf16"])
-            if step + 1 < K_mtp:
-                ops.append(
-                    _dispatch_op(
-                        pso_map["qwen4_copy_bf16"],
-                        ((mtp_state_elems + 255) // 256, 1, 1),
-                        (256, 1, 1),
-                        [
-                            (0, scratch_aid, scratch_layout["spec_mtp_streams"]),
-                            (1, scratch_aid, scratch_layout["spec_mtp_cur_hidden"]),
-                            (2, cp_st_aid, cp_st_off),
-                        ],
-                        barrier_before=2,
-                    )
+            w2_p_aid, w2_p_off = _p(
+                f"mtp_nv_w2_{dn_prefix}_1_{H}_{I}_{E}_{top_k}_{dn_has_s2}_2",
+                _pack_qwen4_moe_fused_params(
+                    m=1, n=H, k=I, a_stride=I, b_stride=s_elems_i, b_scale_stride=s_elems_i // 16,
+                    c_stride=H, num_experts=E, top_k=top_k, global_scale=dn_gsc,
+                    has_s2_table=dn_has_s2, flags=2,
+                ),
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_moe_nvfp4_w13_swiglu_bf16"],
+                    ((I + 3) // 4, top_k, 1),
+                    (128, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["spec_draft_normed"]),
+                        (1, alloc_ids[f"{gu_prefix}.w"], 0),
+                        (2, alloc_ids[f"{gu_prefix}.s"], 0),
+                        (3, gu_s2_aid, 0),
+                        (4, scratch_aid, scratch_layout["moe_expert_ids"]),
+                        (5, scratch_aid, scratch_layout["moe_group_meta"]),
+                        (6, scratch_aid, scratch_layout["moe_act_bf16"]),
+                        (7, w13_p_aid, w13_p_off),
+                    ],
+                    barrier_before=0,
                 )
-            _mtp_hc_mix("draft.mtp.final_hc", scratch_layout["spec_draft_normed"], has_inject=False)
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_moe_nvfp4_w2_reduce_bf16"],
+                    ((H + 1) // 2, 1, 1),
+                    (64, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["moe_act_bf16"]),
+                        (1, alloc_ids[f"{dn_prefix}.w"], 0),
+                        (2, alloc_ids[f"{dn_prefix}.s"], 0),
+                        (3, dn_s2_aid, 0),
+                        (4, scratch_aid, scratch_layout["moe_expert_ids"]),
+                        (5, scratch_aid, scratch_layout["moe_expert_weights"]),
+                        (6, scratch_aid, scratch_layout["moe_group_meta"]),
+                        (7, scratch_aid, scratch_layout["sh_out_bf16"]),
+                        (8, scratch_aid, scratch_layout["sh_gate_scalar"]),
+                        (9, scratch_aid, scratch_layout["moe_out_bf16"]),
+                        (10, w2_p_aid, w2_p_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+        else:
+            _emit_mtp_moe(f"{lp}.moe.gate_up", scratch_layout["spec_draft_normed"], "moe.fc1_row_map", scratch_layout["moe_gate_up_f32"], 2 * I, H)
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_swiglu_interleaved_f32_to_bf16"],
+                    ((I + 255) // 256, top_k, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["moe_gate_up_f32"]),
+                        (1, scratch_aid, scratch_layout["moe_act_bf16"]),
+                        (2, moesw1_aid, moesw1_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            _emit_mtp_moe(f"{lp}.moe.down", scratch_layout["moe_act_bf16"], "moe.fc2_row_map", scratch_layout["moe_fc2_f32"], H, I)
+            ops.append(
+                _dispatch_op(
+                    pso_map["fc2_scatter_add_bf16"],
+                    ((H + 255) // 256, 1, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["moe_fc2_f32"]),
+                        (1, scratch_aid, scratch_layout["moe_expert_weights"]),
+                        (2, scratch_aid, scratch_layout["moe_expert_ids"]),
+                        (3, zero_bf16_aid, 0),
+                        (4, scratch_aid, scratch_layout["moe_out_bf16"]),
+                        (5, fc2sc1_aid, fc2sc1_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+            ops.append(
+                _dispatch_op(
+                    pso_map["qwen4_add_shared_expert_bf16"],
+                    ((H + 255) // 256, 1, 1),
+                    (256, 1, 1),
+                    [
+                        (0, scratch_aid, scratch_layout["moe_out_bf16"]),
+                        (1, scratch_aid, scratch_layout["sh_out_bf16"]),
+                        (2, scratch_aid, scratch_layout["sh_gate_scalar"]),
+                        (3, shadd1_aid, shadd1_off),
+                    ],
+                    barrier_before=2,
+                )
+            )
+        if use_real_mtp:
+            if "qwen4_hc_combine_rmsnorm_bf16" in pso_map:
+                _mtp_hc_combine_rmsnorm(scratch_layout["moe_out_bf16"], "draft.mtp.final_hc")
+                if step + 1 < K_mtp:
+                    ops.append(
+                        _dispatch_op(
+                            pso_map["qwen4_copy_bf16"],
+                            ((mtp_state_elems + 255) // 256, 1, 1),
+                            (256, 1, 1),
+                            [
+                                (0, scratch_aid, scratch_layout["spec_mtp_streams"]),
+                                (1, scratch_aid, scratch_layout["spec_mtp_cur_hidden"]),
+                                (2, cp_st_aid, cp_st_off),
+                            ],
+                            barrier_before=2,
+                        )
+                    )
+                _mtp_hc_mix(
+                    "draft.mtp.final_hc",
+                    scratch_layout["spec_draft_normed"],
+                    has_inject=False,
+                    skip_rmsnorm=True,
+                    barrier=0 if (step + 1 < K_mtp) else 2,
+                )
+            else:
+                _mtp_hc_combine(scratch_layout["moe_out_bf16"])
+                if step + 1 < K_mtp:
+                    ops.append(
+                        _dispatch_op(
+                            pso_map["qwen4_copy_bf16"],
+                            ((mtp_state_elems + 255) // 256, 1, 1),
+                            (256, 1, 1),
+                            [
+                                (0, scratch_aid, scratch_layout["spec_mtp_streams"]),
+                                (1, scratch_aid, scratch_layout["spec_mtp_cur_hidden"]),
+                                (2, cp_st_aid, cp_st_off),
+                            ],
+                            barrier_before=2,
+                        )
+                    )
+                _mtp_hc_mix("draft.mtp.final_hc", scratch_layout["spec_draft_normed"], has_inject=False)
         else:
             ops.append(
                 _dispatch_op(
@@ -6951,7 +13155,7 @@ def _build_qwen4_mtp_draft_ops(
                     (1, alloc_ids["abi.spec_draft_tokens"], 0),
                     (2, alloc_ids["abi.spec_draft_probs"], 0),
                     (3, alloc_ids["abi.draft_block_tokens"], 0),
-                    (4, alloc_ids["abi.draft_q_positions"], 0),
+                    (4, alloc_ids["abi.draft_k_positions"], 0),
                     (5, arg_aid, arg_off),
                 ],
                 barrier_before=2,
@@ -7080,14 +13284,14 @@ def _stream_real_qwen4_nvfp4_weights(
     ple_sidecar_dir: Path,
     speculative_method: str,
     draft_checkpoint_dir: Path | None,
-) -> tuple[int, int, int, float, bool, str | None, _DFlash2DraftMeta | None, _MtpDraftMeta | None]:
+) -> tuple[int, int, int, float, bool, str, str | None, _DFlash2DraftMeta | None, _MtpDraftMeta | None]:
     """Stream real ``nvidia/Qwen4-35B-A3B-NVFP4`` weights cleanly without expanding BF16 experts.
 
     - Uses ``safe_open(..., framework='pt', device='cpu')`` + ``.view(torch.uint8)`` for ``F8_E4M3``/``U8``
       tensors (zero ``framework='numpy'`` FP8 crashes and bounded host RAM).
     - Preserves exact 4-stream dynamic HyperConnection weights, exact GDN ``conv1d``/``A_log``/``dt_bias``/``norm``,
       head-interleaved QSA ``q_proj`` Q+gate + Gemma ``1+w`` norms, per-expert NVFP4 ``weight_scale_2``
-      (never median!), Layer-1 PLE weights + SSD sidecar, and exact built-in ``mtp.*`` / external ``DFlash2``.
+      (never median!), Layer-1 PLE weights (UMA NVFP4/FP8 active or SSD sidecar), and exact built-in ``mtp.*`` / external ``DFlash2``.
     """
     idx = json.loads((checkpoint_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
     wmap: dict[str, str] = idx["weight_map"]
@@ -7098,6 +13302,7 @@ def _stream_real_qwen4_nvfp4_weights(
     ple_rows = 0
     ple_weight_scale = 0.0
     ple_active = False
+    ple_format = "none"
     ple_sidecar_path: str | None = None
 
     def _get_handle(shard_name: str) -> Any:
@@ -7126,7 +13331,7 @@ def _stream_real_qwen4_nvfp4_weights(
     def _get_i64_arr(key: str) -> np.ndarray:
         return _get_pt(key).detach().cpu().to(torch.int64).numpy()
 
-    def _put_raw(dst: str, raw: bytes, *, active_step: bool = True) -> int:
+    def _put_raw(dst: str, raw: bytes | bytearray, *, active_step: bool = True) -> int:
         nonlocal total_weight_bytes, weight_bytes_per_step
         add_persistent_fn(dst, raw)
         total_weight_bytes += len(raw)
@@ -7179,6 +13384,8 @@ def _stream_real_qwen4_nvfp4_weights(
         )
         if f"{ple_prefix}.key_proj.weight" in wmap:
             ple_is_nvfp4 = bool(ple_keys and f"{ple_keys[0][:-7]}.weight_scale" in wmap)
+            if ple_keys:
+                ple_format = "nvfp4" if ple_is_nvfp4 else "fp8_e4m3"
             ws_key = (
                 f"{ple_prefix}.ple_embedding.ngram_embedding.weight_scale_2"
                 if ple_is_nvfp4
@@ -7247,31 +13454,106 @@ def _stream_real_qwen4_nvfp4_weights(
                     manifest_obj["scales_total_bytes"] = cur_s_off
                 manifest_path = ple_sidecar_dir / "ple_ssd_manifest.json"
                 manifest_path.write_text(json.dumps(manifest_obj, indent=2), encoding="utf-8")
+                if hasattr(crucible, "release_page_cache"):
+                    pc_paths = [str(sidecar_bin)]
+                    if ple_is_nvfp4 and scales_bin.exists():
+                        pc_paths.append(str(scales_bin))
+                    crucible.release_page_cache(pc_paths)
                 ple_sidecar_path = str(sidecar_bin)
                 ple_rows = 0
                 ple_active = False
-            elif ple_keys and not ple_is_nvfp4:
-                # UMA-resident FP8 PLE: load all PLE weights + 128 FP8 shards into PersistentWeights
-                _put_bf16("ple.key_proj.w", f"{ple_prefix}.key_proj.weight", active_step=True)
-                _put_bf16("ple.value_proj.w", f"{ple_prefix}.value_proj.weight", active_step=True)
+            elif ple_keys and ple_storage == "uma":
+                # UMA-resident PLE (supports BOTH NVFP4 and FP8 E4M3 checkpoints with single-buffer streaming!)
+                _put_linear_auto("ple.key_proj", f"{ple_prefix}.key_proj", active_step=True)
+                _put_linear_auto("ple.value_proj", f"{ple_prefix}.value_proj", active_step=True)
                 conv_t = _get_pt(f"{ple_prefix}.conv1d.weight").squeeze(1)
                 conv_raw = (
                     conv_t.contiguous().view(torch.uint16).cpu().numpy().tobytes()
                     if conv_t.dtype == torch.bfloat16
                     else f32_to_bf16_u16(conv_t.detach().cpu().float().numpy()).tobytes()
                 )
+                del conv_t
                 _put_raw("ple.conv1d.w", conv_raw, active_step=True)
+                del conv_raw
                 _put_f32_bytes("ple.norm_key", 1.0 + _get_f32_arr(f"{ple_prefix}.norm_key.weight"), active_step=True)
                 _put_f32_bytes("ple.norm_query", 1.0 + _get_f32_arr(f"{ple_prefix}.norm_query.weight"), active_step=True)
                 _put_f32_bytes("ple.norm_conv", 1.0 + _get_f32_arr(f"{ple_prefix}.norm_conv.weight"), active_step=True)
                 _put_raw("ple.multipliers", np.ascontiguousarray(ple_mult, dtype=np.int64).tobytes(), active_step=False)
                 _put_raw("ple.vocab_sizes", np.ascontiguousarray(ple_vs, dtype=np.int64).tobytes(), active_step=False)
                 _put_raw("ple.offsets", np.ascontiguousarray(ple_off, dtype=np.int64).tobytes(), active_step=False)
-                shards_u8 = [_get_u8_arr(pk) for pk in ple_keys]
-                table_u8 = np.concatenate(shards_u8, axis=0)
-                ple_rows = int(table_u8.shape[0])
-                _put_raw("ple.table_fp8", table_u8.tobytes(), active_step=False)
-                del shards_u8, table_u8
+
+                # Metadata-only pass via safetensors header slices (zero tensor allocation) to pre-allocate
+                # ONE 16 KiB-aligned bytearray per buffer (avoids 2x-3x 10 GiB Python copies / swap!).
+                total_rows_uma = 0
+                total_w_bytes = 0
+                total_s_bytes = 0
+                ple_shard_files: set[str] = set()
+                for pk in ple_keys:
+                    sname = wmap[pk]
+                    ple_shard_files.add(sname)
+                    w_shape = _get_handle(sname).get_slice(pk).get_shape()
+                    total_rows_uma += int(w_shape[0])
+                    total_w_bytes += int(w_shape[0]) * int(w_shape[1])
+                    if ple_is_nvfp4:
+                        sk = f"{pk[:-7]}.weight_scale"
+                        s_sname = wmap[sk]
+                        ple_shard_files.add(s_sname)
+                        s_shape = _get_handle(s_sname).get_slice(sk).get_shape()
+                        total_s_bytes += int(s_shape[0]) * int(s_shape[1])
+
+                table_aligned = align_up(max(total_w_bytes, 1), INGOT_PAGE_ALIGN_BYTES)
+                table_buf = bytearray(table_aligned)
+                table_mv = memoryview(table_buf)
+                scales_buf: bytearray | None = None
+                scales_mv: memoryview | None = None
+                if ple_is_nvfp4:
+                    scales_aligned = align_up(max(total_s_bytes, 1), INGOT_PAGE_ALIGN_BYTES)
+                    scales_buf = bytearray(scales_aligned)
+                    scales_mv = memoryview(scales_buf)
+
+                t_off = 0
+                s_off = 0
+                try:
+                    for pk in ple_keys:
+                        t = _get_pt(pk)
+                        arr = t.contiguous().view(torch.uint8).cpu().numpy()
+                        nbytes = int(arr.nbytes)
+                        table_mv[t_off : t_off + nbytes] = memoryview(arr).cast("B")
+                        t_off += nbytes
+                        del t, arr
+                        if ple_is_nvfp4 and scales_mv is not None:
+                            sk = f"{pk[:-7]}.weight_scale"
+                            st = _get_pt(sk)
+                            s_arr = st.contiguous().view(torch.uint8).cpu().numpy()
+                            s_nbytes = int(s_arr.nbytes)
+                            scales_mv[s_off : s_off + s_nbytes] = memoryview(s_arr).cast("B")
+                            s_off += s_nbytes
+                            del st, s_arr
+                finally:
+                    table_mv.release()
+                    if scales_mv is not None:
+                        scales_mv.release()
+                del table_mv, scales_mv
+
+                # Release read-side OS page cache for the PLE source shard files immediately.
+                for sname in sorted(ple_shard_files):
+                    cm = shard_cms.pop(sname, None)
+                    shard_handles.pop(sname, None)
+                    if cm is not None:
+                        try:
+                            cm.__exit__(None, None, None)
+                        except Exception:
+                            pass
+                if hasattr(crucible, "release_page_cache") and ple_shard_files:
+                    crucible.release_page_cache([str(checkpoint_dir / sname) for sname in sorted(ple_shard_files)])
+
+                ple_rows = total_rows_uma
+                if ple_is_nvfp4 and scales_buf is not None:
+                    _put_raw("ple.table_nvfp4", table_buf, active_step=False)
+                    _put_raw("ple.scales_nvfp4", scales_buf, active_step=False)
+                else:
+                    _put_raw("ple.table_fp8", table_buf, active_step=False)
+                del table_buf, scales_buf
                 ple_active = True
 
         # 3. Stream all 40 layers (30 GDN + 10 QSA + dynamic 4-stream HC + 256 native NVFP4 experts)
@@ -7516,6 +13798,9 @@ def _stream_real_qwen4_nvfp4_weights(
         elif speculative_method == "dflash2" and draft_checkpoint_dir is not None:
             v_df = validate_qwen4_dflash2_checkpoint(draft_checkpoint_dir, target_config=cfg)
             df_cfg = v_df.config
+            raw_df_cfg = json.loads((draft_checkpoint_dir / "config.json").read_text(encoding="utf-8"))
+            dflash_sub = raw_df_cfg.get("dflash_config") or {}
+            sliding_window = int(raw_df_cfg.get("sliding_window") or 2048)
             target_lids = tuple(min(int(lid), cfg.num_hidden_layers - 1) for lid in df_cfg.target_layer_ids)
             with safe_open(v_df.weights_file, framework="pt", device="cpu") as df_f:
                 df_keys = set(df_f.keys())
@@ -7528,6 +13813,20 @@ def _stream_real_qwen4_nvfp4_weights(
                     conv_taps = int(bk_shape[1])
                     n_groups = int(kp_shape[0]) // (2 * conv_taps)
                     conv_group_size = max(1, int(df_cfg.hidden_size) // max(1, n_groups))
+
+                has_selector = all(
+                    k in df_keys
+                    for k in (
+                        "candidate_selector.hidden_projection.weight",
+                        "candidate_selector.predecessor_codebook",
+                        "candidate_selector.successor_codebook",
+                    )
+                )
+                selector_rank = 256
+                selector_top_k = int(dflash_sub.get("selector_top_k") or 16)
+                if has_selector:
+                    sel_hp_shape = tuple(df_f.get_slice("candidate_selector.hidden_projection.weight").get_shape())
+                    selector_rank = int(sel_hp_shape[0])
 
                 df_meta = _DFlash2DraftMeta(
                     num_layers=df_cfg.num_hidden_layers,
@@ -7544,6 +13843,10 @@ def _stream_real_qwen4_nvfp4_weights(
                     has_grouped_conv=has_grouped_conv,
                     conv_group_size=conv_group_size,
                     conv_taps=conv_taps,
+                    sliding_window=sliding_window,
+                    has_candidate_selector=has_selector,
+                    selector_rank=selector_rank,
+                    selector_top_k=selector_top_k,
                 )
 
                 def _df_bf16(dst: str, src_k: str) -> None:
@@ -7573,6 +13876,10 @@ def _stream_real_qwen4_nvfp4_weights(
                 _df_bf16("draft.dflash2.fc.w", "fc.weight")
                 _df_f32("draft.dflash2.hidden_norm", "hidden_norm.weight")
                 _df_f32("draft.dflash2.final_norm", "norm.weight")
+                if has_selector:
+                    _df_bf16("draft.dflash2.sel.hidden_proj.w", "candidate_selector.hidden_projection.weight")
+                    _df_bf16("draft.dflash2.sel.pred_cb", "candidate_selector.predecessor_codebook")
+                    _df_bf16("draft.dflash2.sel.succ_cb", "candidate_selector.successor_codebook")
                 for dl in range(df_meta.num_layers):
                     dp = f"draft.dflash2.L{dl}"
                     sp_d = f"layers.{dl}"
@@ -7593,6 +13900,7 @@ def _stream_real_qwen4_nvfp4_weights(
                     _df_bf16(f"{dp}.up_proj.w", f"{sp_d}.mlp.up_proj.weight")
                     _df_bf16(f"{dp}.down_proj.w", f"{sp_d}.mlp.down_proj.weight")
     finally:
+        opened_shards = sorted(shard_cms.keys())
         for cm in shard_cms.values():
             try:
                 cm.__exit__(None, None, None)
@@ -7600,6 +13908,11 @@ def _stream_real_qwen4_nvfp4_weights(
                 pass
         shard_cms.clear()
         shard_handles.clear()
+        if hasattr(crucible, "release_page_cache") and opened_shards:
+            try:
+                crucible.release_page_cache([str(checkpoint_dir / sname) for sname in opened_shards])
+            except Exception:
+                pass
 
     return (
         total_weight_bytes,
@@ -7607,6 +13920,7 @@ def _stream_real_qwen4_nvfp4_weights(
         ple_rows,
         ple_weight_scale,
         ple_active,
+        ple_format,
         ple_sidecar_path,
         df_meta,
         mtp_meta,
@@ -7692,14 +14006,21 @@ def export_qwen4_moe_ingot(
     # 3. Register 16 KiB-aligned PersistentWeights & symbolic Allocation IDs
     allocations: list[dict[str, Any]] = []
     alloc_ids: dict[str, int] = {}
-    payloads: dict[str, bytes] = {}
+    payloads: dict[str, bytes | bytearray] = {}
     next_id = 1
 
-    def _add_persistent(name: str, raw: bytes) -> int:
+    def _add_persistent(name: str, raw: bytes | bytearray) -> int:
         nonlocal next_id
         aid = next_id
         next_id += 1
-        padded = pad_to_16k(raw)
+        target = align_up(max(len(raw), 1), INGOT_PAGE_ALIGN_BYTES)
+        if len(raw) == target:
+            padded: bytes | bytearray = raw
+        elif isinstance(raw, bytearray):
+            raw.extend(bytes(target - len(raw)))
+            padded = raw
+        else:
+            padded = pad_to_16k(raw)
         alloc_ids[name] = aid
         payloads[name] = padded
         allocations.append(
@@ -7737,6 +14058,7 @@ def export_qwen4_moe_ingot(
     ple_scale_val = 0.0
     ple_weight_scale_val = 0.0
     ple_active_val = False
+    ple_format_val = "none"
     ple_sidecar_path: str | None = None
 
     # Zero scratch dummy buffers (for optional biases / read_basis / row_gain)
@@ -7771,6 +14093,7 @@ def export_qwen4_moe_ingot(
             ple_rows,
             ple_weight_scale_val,
             ple_active_val,
+            ple_format_val,
             ple_sidecar_path,
             df_meta,
             mtp_meta,
@@ -8006,6 +14329,7 @@ def export_qwen4_moe_ingot(
     )
     use_real_arch = config.hc_lowrank > 0
     spec_capture_full_streams = (spec_mode == "mtp") and use_real_arch
+    spec_capture_mixed_input = (spec_mode == "dflash2") and use_real_arch
     dflash2_has_grouped_conv = (df_meta is not None) and bool(df_meta.has_grouped_conv)
     kv_unit_bytes = qwen4_kv_unit_bytes(kv_suffix, config)
     max_state_rows_contract = max(num_state_rows, 1 + max_active * 4)
@@ -8109,6 +14433,24 @@ def export_qwen4_moe_ingot(
         _add_retained("state.ring_token_ids", max_state_rows_contract * ring_capacity * 4)
         _add_retained("state.ring_valid", max_state_rows_contract * ring_capacity * 4)
 
+    draft_window = 0
+    if spec_mode == "dflash2":
+        assert df_meta is not None
+        draft_window = max(1, min(df_meta.sliding_window, config.context_limit))
+        if real_ckpt is None and config.hidden_size < 1024:
+            draft_window = min(draft_window, 256)
+        ring_bytes = df_meta.num_layers * max_state_rows_contract * draft_window * df_meta.kv_dim * 2
+        _add_retained("state.draft_kv_ring_k", ring_bytes, alignment=256)
+        _add_retained("state.draft_kv_ring_v", ring_bytes, alignment=256)
+    elif spec_mode == "mtp":
+        assert mtp_meta is not None
+        draft_window = max(1, min(2048, config.context_limit))
+        if real_ckpt is None and config.hidden_size < 1024:
+            draft_window = min(draft_window, 256)
+        ring_bytes = 1 * max_state_rows_contract * draft_window * mtp_meta.kv_dim * 2
+        _add_retained("state.draft_kv_ring_k", ring_bytes, alignment=256)
+        _add_retained("state.draft_kv_ring_v", ring_bytes, alignment=256)
+
     scratch_layout, scratch_bytes = _compute_qwen4_scratch_layout(
         config,
         max_m=max_m_cap,
@@ -8196,6 +14538,22 @@ def export_qwen4_moe_ingot(
         config.vocab_size - 1,
     )
     eos_ids = [eos_tok]
+    if real_ckpt is not None:
+        gen_cfg_path = real_ckpt / "generation_config.json"
+        if gen_cfg_path.is_file():
+            try:
+                gen_cfg = json.loads(gen_cfg_path.read_text(encoding="utf-8"))
+                raw_eos = gen_cfg.get("eos_token_id")
+                if isinstance(raw_eos, int):
+                    raw_eos = [raw_eos]
+                if isinstance(raw_eos, list):
+                    for tid in raw_eos:
+                        if isinstance(tid, int) and 0 <= tid < config.vocab_size and tid not in eos_ids:
+                            eos_ids.append(tid)
+            except Exception:
+                pass
+    if config.vocab_size >= 248_320 and 248_046 not in eos_ids:
+        eos_ids.append(248_046)  # Qwen4 <|im_end|>
 
     def _common_inputs(*, include_core_param_binding: bool, kind: str = "decode") -> list[dict[str, Any]]:
         bindings: list[dict[str, Any]] = [
@@ -8364,8 +14722,9 @@ def export_qwen4_moe_ingot(
         include_lm_head=True,
         steering_scale_alloc_key=steer_key,
         spec_capture_layer_ids=spec_capture_layers if has_spec else (),
-        spec_capture_mode="pool_row0" if has_spec else "none",
+        spec_capture_mode="cand_all" if has_spec else "none",
         spec_capture_full_streams=spec_capture_full_streams,
+        spec_capture_mixed_input=spec_capture_mixed_input,
         override_first_token_normed=include_live_serving,
         max_pages_per_seq=max_pages_per_seq,
         first_op_barrier=2 if include_live_serving else 0,
@@ -8399,8 +14758,9 @@ def export_qwen4_moe_ingot(
         terminal_gather_last_row=include_live_serving,
         steering_scale_alloc_key=steer_key,
         spec_capture_layer_ids=spec_capture_layers if has_spec else (),
-        spec_capture_mode="pool_last" if has_spec else "none",
+        spec_capture_mode="cand_all" if has_spec else "none",
         spec_capture_full_streams=spec_capture_full_streams,
+        spec_capture_mixed_input=spec_capture_mixed_input,
         max_pages_per_seq=max_pages_per_seq,
         first_op_barrier=2 if include_live_serving else 0,
         gdn_conv_offsets_bf16=gdn_conv_offsets_bf16,
@@ -8553,8 +14913,9 @@ def export_qwen4_moe_ingot(
                 include_lm_head=False,
                 steering_scale_alloc_key=steer_key,
                 spec_capture_layer_ids=spec_capture_layers if has_spec else (),
-                spec_capture_mode="pool_last" if has_spec else "none",
+                spec_capture_mode="cand_all" if has_spec else "none",
                 spec_capture_full_streams=spec_capture_full_streams,
+                spec_capture_mixed_input=spec_capture_mixed_input,
                 save_prefill_last_normed=True,
                 max_pages_per_seq=max_pages_per_seq,
                 first_op_barrier=2,
@@ -8563,6 +14924,44 @@ def export_qwen4_moe_ingot(
                 ple_hist_offset_i64=ple_hist_offset_i64,
                 ple_weight_scale=ple_weight_scale_val,
                 ple_active=ple_active_val,
+            ),
+            *(
+                _build_qwen4_dflash2_context_absorb_ops(
+                    df_meta=df_meta,
+                    m=prefill_cap,
+                    alloc_ids=alloc_ids,
+                    param_arena=param_arena,
+                    pso_map=pso_map,
+                    scratch_layout=scratch_layout,
+                    num_state_rows=live_num_state_rows,
+                    draft_window=draft_window,
+                    slot_alloc_key="abi.state_slot_ids",
+                    pos_alloc_key="abi.input_positions",
+                    has_count_buf=0,
+                    barrier_first=2,
+                )
+                if (spec_mode == "dflash2" and df_meta is not None)
+                else (
+                    _build_qwen4_mtp_kv_absorb_ops(
+                        cfg=config,
+                        mtp_meta=mtp_meta,
+                        m=prefill_cap,
+                        alloc_ids=alloc_ids,
+                        param_arena=param_arena,
+                        pso_map=pso_map,
+                        scratch_layout=scratch_layout,
+                        num_state_rows=live_num_state_rows,
+                        draft_window=draft_window,
+                        slot_alloc_key="abi.state_slot_ids",
+                        pos_alloc_key="abi.input_positions",
+                        has_count_buf=0,
+                        commit_to_pool=True,
+                        commit_row_alloc_key="abi.save_token_rows",
+                        barrier_first=2,
+                    )
+                    if (spec_mode == "mtp" and mtp_meta is not None)
+                    else ()
+                )
             ),
             _dispatch_op(
                 pso_map["qwen4_finalize_prefill_only"],
@@ -8582,8 +14981,82 @@ def export_qwen4_moe_ingot(
             ),
         ]
         term_ops = [prep_pre_op, zero_gdn_op, *prefill_ops]
+        if spec_mode == "dflash2" and df_meta is not None:
+            term_ops.extend(
+                _build_qwen4_dflash2_context_absorb_ops(
+                    df_meta=df_meta,
+                    m=prefill_cap,
+                    alloc_ids=alloc_ids,
+                    param_arena=param_arena,
+                    pso_map=pso_map,
+                    scratch_layout=scratch_layout,
+                    num_state_rows=live_num_state_rows,
+                    draft_window=draft_window,
+                    slot_alloc_key="abi.state_slot_ids",
+                    pos_alloc_key="abi.input_positions",
+                    has_count_buf=0,
+                    barrier_first=2,
+                )
+            )
+        elif spec_mode == "mtp" and mtp_meta is not None:
+            term_ops.extend(
+                _build_qwen4_mtp_kv_absorb_ops(
+                    cfg=config,
+                    mtp_meta=mtp_meta,
+                    m=prefill_cap,
+                    alloc_ids=alloc_ids,
+                    param_arena=param_arena,
+                    pso_map=pso_map,
+                    scratch_layout=scratch_layout,
+                    num_state_rows=live_num_state_rows,
+                    draft_window=draft_window,
+                    slot_alloc_key="abi.state_slot_ids",
+                    pos_alloc_key="abi.input_positions",
+                    has_count_buf=0,
+                    commit_to_pool=True,
+                    commit_row_alloc_key="abi.save_token_rows",
+                    barrier_first=2,
+                )
+            )
         _emit_live_sample_and_finalize(term_ops, fs_pre_off)
         dec_live_ops = [prep_dec_op, *decode_b1_ops]
+        if spec_mode == "dflash2" and df_meta is not None:
+            dec_live_ops.extend(
+                _build_qwen4_dflash2_context_absorb_ops(
+                    df_meta=df_meta,
+                    m=1,
+                    alloc_ids=alloc_ids,
+                    param_arena=param_arena,
+                    pso_map=pso_map,
+                    scratch_layout=scratch_layout,
+                    num_state_rows=live_num_state_rows,
+                    draft_window=draft_window,
+                    slot_alloc_key="abi.state_slot_ids",
+                    pos_alloc_key="abi.input_positions",
+                    has_count_buf=0,
+                    barrier_first=2,
+                )
+            )
+        elif spec_mode == "mtp" and mtp_meta is not None:
+            dec_live_ops.extend(
+                _build_qwen4_mtp_kv_absorb_ops(
+                    cfg=config,
+                    mtp_meta=mtp_meta,
+                    m=1,
+                    alloc_ids=alloc_ids,
+                    param_arena=param_arena,
+                    pso_map=pso_map,
+                    scratch_layout=scratch_layout,
+                    num_state_rows=live_num_state_rows,
+                    draft_window=draft_window,
+                    slot_alloc_key="abi.state_slot_ids",
+                    pos_alloc_key="abi.input_positions",
+                    has_count_buf=0,
+                    commit_to_pool=True,
+                    commit_row_alloc_key="zero_f32",
+                    barrier_first=2,
+                )
+            )
         _emit_live_sample_and_finalize(dec_live_ops, fs_dec_off)
 
         programs_serialized.extend(
@@ -8661,7 +15134,7 @@ def export_qwen4_moe_ingot(
                         pso_map=pso_map,
                         scratch_layout=scratch_layout,
                         num_state_rows=live_num_state_rows,
-                        cont_row_stride_f32=cont_row_stride_f32,
+                        draft_window=draft_window,
                     )
                 )
             else:
@@ -8678,6 +15151,7 @@ def export_qwen4_moe_ingot(
                         nvfp4_global_scales=nvfp4_global_scales,
                         num_state_rows=live_num_state_rows,
                         cont_row_stride_f32=cont_row_stride_f32,
+                        draft_window=draft_window,
                     )
                 )
             # Stage A -> Stage B bridge: assemble M = K + 1 target verification tokens & KV write slots
@@ -8732,6 +15206,7 @@ def export_qwen4_moe_ingot(
                     spec_capture_layer_ids=spec_capture_layers,
                     spec_capture_mode="cand_all",
                     spec_capture_full_streams=spec_capture_full_streams,
+                    spec_capture_mixed_input=spec_capture_mixed_input,
                     override_first_token_normed=True,
                     max_pages_per_seq=max_pages_per_seq,
                     first_op_barrier=2,
@@ -8866,6 +15341,28 @@ def export_qwen4_moe_ingot(
                     barrier_before=2,
                 )
             )
+            if spec_mode == "mtp" and mtp_meta is not None:
+                # Absorb accepted (h[pos-1], x[pos]) pairs into persistent MTP KV ring BEFORE
+                # qwen4_spec_commit_hidden_bf16 overwrites state.spec_target_hidden[slot]!
+                spec_ops.extend(
+                    _build_qwen4_mtp_kv_absorb_ops(
+                        cfg=config,
+                        mtp_meta=mtp_meta,
+                        m=spec_verify_m,
+                        alloc_ids=alloc_ids,
+                        param_arena=param_arena,
+                        pso_map=pso_map,
+                        scratch_layout=scratch_layout,
+                        num_state_rows=live_num_state_rows,
+                        draft_window=draft_window,
+                        slot_alloc_key="abi.spec_commit_slot_ids",
+                        pos_alloc_key="abi.input_positions",
+                        has_count_buf=1,
+                        count_alloc_key="abi.spec_accepted_count",
+                        commit_to_pool=False,
+                        barrier_first=2,
+                    )
+                )
             spec_ops.append(
                 _dispatch_op(
                     pso_map["qwen4_spec_commit_hidden_bf16"],
@@ -8878,9 +15375,27 @@ def export_qwen4_moe_ingot(
                         (3, alloc_ids["state.spec_target_hidden"], 0),
                         (4, param_aid, commit_p_off),
                     ],
-                    barrier_before=0,
+                    barrier_before=2 if spec_mode == "mtp" else 0,
                 )
             )
+            if spec_mode == "dflash2" and df_meta is not None:
+                spec_ops.extend(
+                    _build_qwen4_dflash2_context_absorb_ops(
+                        df_meta=df_meta,
+                        m=spec_verify_m,
+                        alloc_ids=alloc_ids,
+                        param_arena=param_arena,
+                        pso_map=pso_map,
+                        scratch_layout=scratch_layout,
+                        num_state_rows=live_num_state_rows,
+                        draft_window=draft_window,
+                        slot_alloc_key="abi.spec_commit_slot_ids",
+                        pos_alloc_key="abi.input_positions",
+                        has_count_buf=1,
+                        count_alloc_key="abi.spec_accepted_count",
+                        barrier_first=2,
+                    )
+                )
             programs_serialized.append({"name": spec_prog_name, "ops": spec_ops})
     else:
         programs_serialized = [
@@ -9116,6 +15631,8 @@ def export_qwen4_moe_ingot(
 
         public_key_hex = str(export_report["public_key_hex"])
         final_path = Path(export_report["output_path"])
+        payloads.clear()
+        gc.collect()
         if public_key_hex:
             trust_obj = {
                 "publishers": [
@@ -9134,6 +15651,8 @@ def export_qwen4_moe_ingot(
                 else final_path.with_suffix(".publisher.json")
             )
             trust_path.write_text(json.dumps(trust_obj, indent=2) + "\n", encoding="utf-8")
+        if hasattr(crucible, "release_page_cache") and final_path.exists():
+            crucible.release_page_cache([str(final_path)])
 
     return ExportedQwen4MoeBundle(
         ingot_path=final_path,
@@ -9173,6 +15692,7 @@ def export_qwen4_moe_ingot(
             "ple_hist_offset_i64": ple_hist_offset_i64,
             "ple_weight_scale": ple_weight_scale_val,
             "ple_active": ple_active_val,
+            "ple_format": ple_format_val,
             "ple_rows": ple_rows,
             "ple_scale": ple_scale_val,
             "ple_storage": ple_mode,

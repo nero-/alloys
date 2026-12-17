@@ -362,7 +362,9 @@ def run_rung2_qualification(
             "checkpoint_dir": str(checkpoint_dir),
             "quant_algo": v_ckpt.quant_algo,
             "mxfp8_linear_count": v_ckpt.mxfp8_linear_count,
-            "ple_format": v_ckpt.ple_format,
+            "ple_format": str(bundle.extra_metadata.get("ple_format", v_ckpt.ple_format)),
+            "ple_active": bool(bundle.extra_metadata.get("ple_active", False)),
+            "ple_rows": int(bundle.extra_metadata.get("ple_rows", 0)),
             "mtp_expert_format": v_ckpt.mtp_expert_format,
             "draft_checkpoint_dir": None if draft_checkpoint_dir is None else str(draft_checkpoint_dir),
             "arm": arm_name,
@@ -705,7 +707,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--ple-storage",
         default="ssd",
         choices=["ssd", "uma"],
-        help="PLE table storage tier (default: ssd sidecar so UMA <= 26 GiB)",
+        help="PLE table storage tier (ssd: sidecar offload, ple_active=False; uma: resident NVFP4/FP8 PLE, ple_active=True)",
     )
     parser.add_argument("--export-out", type=Path, default=None, help="Output directory/file for exported ingot")
     parser.add_argument(
