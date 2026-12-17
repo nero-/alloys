@@ -26,8 +26,13 @@ from alloys.recipes import (
 
 def test_registry_distinguishes_implemented_and_planned() -> None:
     assert len(OFFICIAL_RECIPES) == 5
-    assert [r.name for r in IMPLEMENTED_RECIPES] == ["qwen3_dense", "gpt_oss", "qwen4_moe"]
-    assert [r.name for r in PLANNED_RECIPES] == ["qwen3_5_gdn", "inkling2"]
+    assert [r.name for r in IMPLEMENTED_RECIPES] == [
+        "qwen3_dense",
+        "gpt_oss",
+        "qwen4_moe",
+        "inkling2_mini",
+    ]
+    assert [r.name for r in PLANNED_RECIPES] == ["qwen3_5_gdn"]
 
     for recipe in IMPLEMENTED_RECIPES:
         assert recipe.is_implemented
@@ -92,16 +97,25 @@ def test_get_and_match_recipe_for_config() -> None:
     assert qwen4.is_implemented
     assert get_recipe("qwen4_moe", require_implemented=True) is qwen4
 
-    # Planned stubs still match metadata when require_implemented=False, fail cleanly otherwise.
-    inkling2 = match_recipe_for_config({"model_type": "inkling2"})
-    assert inkling2.name == "inkling2"
-    assert not inkling2.is_implemented
+    # Rung 3 inkling2_mini is now an implemented recipe and matches with require_implemented=True.
+    inkling2 = match_recipe_for_config(
+        {"model_type": "inkling2_loop", "architectures": ["Inkling2LoopForConditionalGeneration"]},
+        require_implemented=True,
+    )
+    assert inkling2.name == "inkling2_mini"
+    assert inkling2.is_implemented
+    assert get_recipe("inkling2_mini", require_implemented=True) is inkling2
+
+    # Planned stub qwen3_5_gdn still matches metadata when require_implemented=False, fails cleanly otherwise.
+    gdn = match_recipe_for_config({"model_type": "qwen3_5"})
+    assert gdn.name == "qwen3_5_gdn"
+    assert not gdn.is_implemented
 
     with pytest.raises(NotImplementedError, match="not yet implemented"):
-        get_recipe("inkling2", require_implemented=True)
+        get_recipe("qwen3_5_gdn", require_implemented=True)
 
     with pytest.raises(NotImplementedError, match="not yet implemented"):
-        match_recipe_for_config({"model_type": "inkling2"}, require_implemented=True)
+        match_recipe_for_config({"model_type": "qwen3_5"}, require_implemented=True)
 
     with pytest.raises(KeyError):
         match_recipe_for_config({"model_type": "unknown_arch"})
@@ -120,15 +134,20 @@ def test_cli_list_recipes_text_and_json(capsys: pytest.CaptureFixture[str]) -> N
     rc_json = cli.main(["--list-recipes", "--json"])
     assert rc_json == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["implemented_count"] == 3
-    assert payload["planned_count"] == 2
+    assert payload["implemented_count"] == 4
+    assert payload["planned_count"] == 1
     names = [r["name"] for r in payload["recipes"]]
-    assert names == ["qwen3_dense", "qwen3_5_gdn", "gpt_oss", "qwen4_moe", "inkling2"]
+    assert names == ["qwen3_dense", "qwen3_5_gdn", "gpt_oss", "qwen4_moe", "inkling2_mini"]
 
     rc_impl = cli.main(["--list-recipes", "--implemented-only", "--json"])
     assert rc_impl == 0
     impl_payload = json.loads(capsys.readouterr().out)
-    assert [r["name"] for r in impl_payload["recipes"]] == ["qwen3_dense", "gpt_oss", "qwen4_moe"]
+    assert [r["name"] for r in impl_payload["recipes"]] == [
+        "qwen3_dense",
+        "gpt_oss",
+        "qwen4_moe",
+        "inkling2_mini",
+    ]
 
 
 def test_cli_forwards_official_recipes_to_smelt(monkeypatch: pytest.MonkeyPatch) -> None:

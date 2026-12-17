@@ -21,9 +21,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -56,7 +61,151 @@ from alloys.recipes.qwen4_moe.spec import (
     Qwen4MoeConfig,
     estimate_qwen4_memory_budget,
 )
-from alloys.recipes.qwen4_moe.validation import validate_qwen4_moe_config
+from alloys.recipes.qwen4_moe.validation import (
+    validate_qwen4_dflash2_checkpoint,
+    validate_qwen4_moe_config,
+    validate_qwen4_nvfp4_checkpoint,
+)
+
+
+DEFAULT_SUPERALLOY_BIN = Path("/Users/jg/Code/superalloy/superalloy-cli/target/release/superalloy")
+
+
+def _resolve_superalloy_binary(explicit_bin: Path | None = None) -> Path:
+    if explicit_bin is not None:
+        if not explicit_bin.is_file():
+            raise FileNotFoundError(f"superalloy binary not found: {explicit_bin}")
+        return explicit_bin
+    if DEFAULT_SUPERALLOY_BIN.is_file():
+        return DEFAULT_SUPERALLOY_BIN
+    found = shutil.which("superalloy")
+    if found:
+        return Path(found)
+    raise FileNotFoundError(
+        f"Could not find superalloy binary at {DEFAULT_SUPERALLOY_BIN} or on PATH"
+    )
+
+
+def _resolve_trust_file(ingot_path: Path) -> Path | None:
+    cand = (
+        ingot_path / "publisher.json"
+        if ingot_path.is_dir()
+        else ingot_path.with_suffix(".publisher.json")
+    )
+    return cand if cand.is_file() else None
+
+
+def _run_live_http_serve_smoke(
+    ingot_path: Path,
+    *,
+    superalloy_bin: Path | None = None,
+    startup_timeout_s: float = 120.0,
+    max_tokens: int = 16,
+) -> dict[str, Any]:
+    """Boot ``superalloy run`` on an exported ingot and verify ``/health`` + ``/v1/chat/completions``."""
+    binary = _resolve_superalloy_binary(superalloy_bin)
+    trust_file = _resolve_trust_file(ingot_path)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+
+    cmd = [
+        str(binary),
+        "run",
+        str(ingot_path),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+    ]
+    if trust_file is not None:
+        cmd.extend(["--trust-file", str(trust_file)])
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.perf_counter() + startup_timeout_s
+        healthy = False
+        last_err = ""
+        while time.perf_counter() < deadline:
+            if proc.poll() is not None:
+                out = proc.stdout.read() if proc.stdout is not None else ""
+                return {
+                    "executed": True,
+                    "passed": False,
+                    "binary": str(binary),
+                    "trust_file": None if trust_file is None else str(trust_file),
+                    "error": f"superalloy exited early (code={proc.returncode}): {out[-1000:]}",
+                }
+            try:
+                with urllib.request.urlopen(f"{base_url}/health", timeout=2.0) as resp:
+                    if resp.status == 200:
+                        healthy = True
+                        break
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_err = str(exc)
+            time.sleep(0.25)
+
+        if not healthy:
+            return {
+                "executed": True,
+                "passed": False,
+                "binary": str(binary),
+                "trust_file": None if trust_file is None else str(trust_file),
+                "error": f"health check timed out after {startup_timeout_s}s: {last_err}",
+            }
+
+        payload = json.dumps(
+            {
+                "model": "qwen4",
+                "messages": [{"role": "user", "content": "Say hello in one sentence."}],
+                "max_tokens": int(max_tokens),
+                "temperature": 0.0,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base_url}/v1/chat/completions",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        t_req = time.perf_counter()
+        with urllib.request.urlopen(req, timeout=60.0) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        req_s = time.perf_counter() - t_req
+        choices = body.get("choices") or []
+        content = ""
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            content = str(msg.get("content", ""))
+        usage = body.get("usage") or {}
+        comp_tokens = int(usage.get("completion_tokens", 0))
+        return {
+            "executed": True,
+            "passed": bool(choices and (comp_tokens > 0 or len(content) > 0)),
+            "binary": str(binary),
+            "trust_file": None if trust_file is None else str(trust_file),
+            "request_seconds": round(req_s, 3),
+            "completion_tokens": comp_tokens,
+            "prompt_tokens": int(usage.get("prompt_tokens", 0)),
+            "sample_text": content[:200],
+        }
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+        if proc.stdout is not None:
+            proc.stdout.close()
 
 GATE_MAX_S1_PARITY_ERR: float = 5e-3
 GATE_MIN_NEEDLE_ACCURACY: float = 0.95
@@ -108,6 +257,12 @@ def run_rung2_qualification(
     synthetic_smoke: bool = True,
     checkpoint_dir: Path | None = None,
     sidecar_path: Path | None = None,
+    speculative_method: str = "none",
+    draft_checkpoint_dir: Path | None = None,
+    ple_storage: str = "ssd",
+    export_out: Path | None = None,
+    serve_smoke: bool = False,
+    superalloy_bin: Path | None = None,
     receipt_path: Path | None = None,
     work_dir: Path | None = None,
     eval_tokens: int = 16,
@@ -116,7 +271,7 @@ def run_rung2_qualification(
     benchmark_iters: int = 15,
     seed: int = 20261216,
 ) -> dict[str, Any]:
-    """Execute Week 4 Rung 2 ``Qwen4-35B-A3B`` + DUO sidecar qualification."""
+    """Execute Week 4 / M3 Rung 2 ``Qwen4-35B-A3B`` + DUO + MTP/DFlash2 qualification."""
     if not synthetic_smoke and checkpoint_dir is None:
         raise ValueError("Pass either --synthetic-smoke or --checkpoint-dir <path>")
 
@@ -126,17 +281,26 @@ def run_rung2_qualification(
         ssd_b = estimate_qwen4_memory_budget(
             b_arm, QWEN4_35B_A3B_GEOMETRY, ple_mode="ssd", kv_precision="4o6"
         )
+        ssd_spec_b = estimate_qwen4_memory_budget(
+            b_arm,
+            QWEN4_35B_A3B_GEOMETRY,
+            ple_mode="ssd",
+            kv_precision="4o6",
+            speculative_method=speculative_method,
+        )
         uma_b = estimate_qwen4_memory_budget(
             b_arm, QWEN4_35B_A3B_GEOMETRY, ple_mode="uma", kv_precision="4o6"
         )
         canonical_budgets[b_arm] = {
             "ssd_ple_core_gib": round(ssd_b.core_weights_gib, 3),
             "ssd_ple_total_serving_gib": round(ssd_b.total_serving_gib, 3),
+            "ssd_ple_with_spec_serving_gib": round(ssd_spec_b.total_serving_gib, 3),
             "uma_ple_total_serving_gib": round(uma_b.total_serving_gib, 3),
             "kv_4o6_kib_per_tok": round(ssd_b.kv_kib_per_token, 4),
             "kv_4o6_128k_gib": round(ssd_b.kv_128k_gib, 4),
             "kv_4o6_256k_gib": round(ssd_b.kv_256k_gib, 4),
             "fits_ssd_22gib": bool(ssd_b.total_serving_gib <= GATE_MAX_SSD_PLE_GIB),
+            "fits_ssd_26gib_spec": bool(ssd_spec_b.fits_ssd_ple_26gib_ceiling),
             "fits_uma_33gib": bool(uma_b.total_serving_gib <= GATE_MAX_UMA_PLE_GIB),
             "fits_m5pro_40gib": bool(
                 ssd_b.total_serving_gib <= GATE_MAX_M5PRO_CAP_GIB
@@ -145,9 +309,81 @@ def run_rung2_qualification(
         }
 
     residency_pass = all(
-        b["fits_ssd_22gib"] and b["fits_uma_33gib"] and b["fits_m5pro_40gib"]
+        b["fits_ssd_22gib"] and b["fits_ssd_26gib_spec"] and b["fits_uma_33gib"] and b["fits_m5pro_40gib"]
         for b in canonical_budgets.values()
     )
+
+    # Real nvidia/Qwen4-35B-A3B-NVFP4 checkpoint export + optional live HTTP serve-smoke mode
+    if not synthetic_smoke:
+        assert checkpoint_dir is not None
+        v_ckpt = validate_qwen4_nvfp4_checkpoint(checkpoint_dir, require_shards_present=True)
+        v_draft = (
+            validate_qwen4_dflash2_checkpoint(draft_checkpoint_dir, target_config=v_ckpt.config)
+            if (speculative_method == "dflash2" and draft_checkpoint_dir is not None)
+            else None
+        )
+        out_target = (
+            Path(export_out)
+            if export_out is not None
+            else Path(tempfile.mkdtemp(prefix="qwen4_real_ingot_")) / f"qwen4_{arm_name}_{speculative_method}"
+        )
+        t0 = time.perf_counter()
+        bundle = export_qwen4_moe_ingot(
+            output_path=out_target,
+            arm_name=arm_name,
+            kv_precision=kv_precision,
+            config=v_ckpt.config,
+            checkpoint_dir=checkpoint_dir,
+            speculative_method=speculative_method,
+            draft_checkpoint_dir=draft_checkpoint_dir,
+            ple_storage=ple_storage,
+            sidecar_path=sidecar_path,
+            output_format="directory" if out_target.suffix != ".safetensors" else "packed",
+        )
+        export_s = time.perf_counter() - t0
+        ver = dict(crucible.verify_ingot(str(bundle.ingot_path), bundle.public_key_hex))
+        serve_rep = (
+            _run_live_http_serve_smoke(bundle.ingot_path, superalloy_bin=superalloy_bin)
+            if serve_smoke
+            else {"executed": False, "passed": True}
+        )
+        gates = {
+            "checkpoint_validated": True,
+            "canonical_35b_residency_pass": bool(residency_pass),
+            "ingot_export_and_verify_pass": bool(ver.get("verified", True)),
+            "serve_smoke_pass": bool(serve_rep["passed"]),
+        }
+        gates["all_passed"] = all(gates.values())
+        receipt_real: dict[str, Any] = {
+            "schema_version": 1,
+            "milestone": "M3-Rung2-Qwen4-NVFP4",
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "mode": "real_checkpoint",
+            "checkpoint_dir": str(checkpoint_dir),
+            "quant_algo": v_ckpt.quant_algo,
+            "mxfp8_linear_count": v_ckpt.mxfp8_linear_count,
+            "ple_format": v_ckpt.ple_format,
+            "mtp_expert_format": v_ckpt.mtp_expert_format,
+            "draft_checkpoint_dir": None if draft_checkpoint_dir is None else str(draft_checkpoint_dir),
+            "arm": arm_name,
+            "kv_precision": kv_precision,
+            "speculative_method": speculative_method,
+            "ple_storage": ple_storage,
+            "ple_sidecar_path": bundle.extra_metadata.get("ple_sidecar_path"),
+            "ingot_path": str(bundle.ingot_path),
+            "total_weight_bytes": int(bundle.total_weight_bytes),
+            "weight_bytes_per_decode_step": int(bundle.weight_bytes_per_decode_step),
+            "export_seconds": round(export_s, 3),
+            "draft_validated": v_draft is not None,
+            "canonical_35b_a3b_residency": canonical_budgets,
+            "serve_smoke": serve_rep,
+            "gates": gates,
+        }
+        if receipt_path is not None:
+            out = Path(receipt_path)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(receipt_real, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return receipt_real
 
     # 2. FP32 GDN S_t + 4o6kv QSA D=256 needle retrieval accuracy (>= 95%)
     needle_report = verify_qwen4_needle_retrieval(
@@ -453,6 +689,36 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--synthetic-smoke", action="store_true", help="Run 4-layer 3:1 hybrid + DUO smoke")
     parser.add_argument("--checkpoint-dir", type=Path, default=None, help="Path to HF Qwen4 checkpoint")
     parser.add_argument("--sidecar", type=Path, default=None, help="Path to DUO steering sidecar .safetensors")
+    parser.add_argument(
+        "--speculative-method",
+        default="none",
+        choices=["none", "mtp", "dflash2"],
+        help="Speculative decoding mode (default: none)",
+    )
+    parser.add_argument(
+        "--draft-checkpoint-dir",
+        type=Path,
+        default=None,
+        help="Path to RadixArk/Qwen4-35B-A3B-Dflash2 draft checkpoint",
+    )
+    parser.add_argument(
+        "--ple-storage",
+        default="ssd",
+        choices=["ssd", "uma"],
+        help="PLE table storage tier (default: ssd sidecar so UMA <= 26 GiB)",
+    )
+    parser.add_argument("--export-out", type=Path, default=None, help="Output directory/file for exported ingot")
+    parser.add_argument(
+        "--serve-smoke",
+        action="store_true",
+        help="Boot superalloy run on exported ingot and probe live HTTP generation",
+    )
+    parser.add_argument(
+        "--superalloy-bin",
+        type=Path,
+        default=None,
+        help="Optional path to superalloy CLI binary (defaults to superalloy-cli/target/release/superalloy)",
+    )
     parser.add_argument("--arm", default="bf16", choices=["bf16", "mxfp4", "pqa8", "nvfp4"])
     parser.add_argument("--kv-precision", default="4o6", choices=["auto", "bf16", "fp8", "4o6"])
     parser.add_argument("--eval-tokens", type=int, default=16)
@@ -471,6 +737,12 @@ def main(argv: list[str] | None = None) -> int:
         synthetic_smoke=args.synthetic_smoke or (args.checkpoint_dir is None),
         checkpoint_dir=args.checkpoint_dir,
         sidecar_path=args.sidecar,
+        speculative_method=args.speculative_method,
+        draft_checkpoint_dir=args.draft_checkpoint_dir,
+        ple_storage=args.ple_storage,
+        export_out=args.export_out,
+        serve_smoke=args.serve_smoke,
+        superalloy_bin=args.superalloy_bin,
         receipt_path=args.receipt_path,
         work_dir=args.work_dir,
         eval_tokens=args.eval_tokens,

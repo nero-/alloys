@@ -1,0 +1,1463 @@
+"""Milestone M3 tests for Rung 3 ``inkling2_mini`` & Rung 2 ``qwen4_moe`` real-checkpoint + MTP/DFlash2."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import socket
+import struct
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from safetensors.numpy import save_file
+
+from alloys.recipes.inkling2_mini import (
+    INKLING2_MINI_GEOMETRY,
+    INKLING2_MINI_RECIPE,
+    PROGRAM_KIND_SPECULATIVE,
+    RUNG3_M5PRO_RESIDENCY_LIMIT_BYTES,
+    RUNG3_RING_VERIFY_ENTRIES,
+    DFlash2Weights,
+    Inkling2MiniMetalRunner,
+    Inkling2MtpWeights,
+    RotatedRingVerifyLayout,
+    RotatedRingVerifyState,
+    build_inkling2_cache_geometry,
+    build_inkling2_continuation_layout,
+    build_inkling2_program_catalog,
+    build_prepared_artifacts,
+    dflash2_score_shortlist,
+    estimate_inkling2_memory_budget,
+    export_inkling2_mini_ingot,
+    has_inkling2_m3_grain_kernels,
+    make_seeded_inkling2_dflash2_reference,
+    make_seeded_inkling2_mtp_reference,
+    make_seeded_inkling2_reference,
+    make_seeded_inkling2_smoke_config,
+    validate_inkling2_dflash2_checkpoint,
+    validate_inkling2_dflash2_config,
+    validate_inkling2_mini_checkpoint,
+    validate_inkling2_mini_config,
+    verify_and_commit_rotated_ring,
+)
+from alloys.recipes.qwen3_dense.validation import ConfigValidationError
+from alloys.recipes.qwen4_moe import (
+    QWEN4_35B_A3B_GEOMETRY,
+    QWEN4_DFLASH2_DEFAULT,
+    QWEN4_MTP_DEFAULT,
+    Qwen4MoeConfig,
+    estimate_qwen4_memory_budget,
+    export_qwen4_moe_ingot,
+    make_seeded_qwen4_dflash2_reference,
+    make_seeded_qwen4_moe_reference,
+    make_seeded_qwen4_mtp_reference,
+    validate_qwen4_dflash2_checkpoint,
+    validate_qwen4_dflash2_config,
+    validate_qwen4_moe_config,
+    validate_qwen4_nvfp4_checkpoint,
+)
+
+
+def _load_qualify_rung3_module() -> object:
+    driver_path = Path(__file__).resolve().parent.parent / "qualify" / "qualify_rung3_inkling2.py"
+    spec = importlib.util.spec_from_file_location("qualify_rung3_inkling2", str(driver_path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_inkling2_mini_geometry_residency_and_plan_artifacts() -> None:
+    cfg = INKLING2_MINI_GEOMETRY
+    assert cfg.num_hidden_layers == 24
+    assert cfg.num_logical_layers == 48
+    assert cfg.hidden_size == 2304
+    assert cfg.num_attention_heads == 24
+    assert cfg.num_key_value_heads == 8
+    assert cfg.head_dim == 128
+    assert cfg.d_rel == 16
+    assert cfg.rel_extent == 1024
+    assert cfg.local_layer_ids == (0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22)
+    assert cfg.sconv_kernel_size == 4
+    assert cfg.vocab_size == 201_024
+    assert cfg.unpadded_vocab_size == 200_058
+    assert cfg.final_logit_softcapping == 30.0
+    assert cfg.qk_l2_clip_threshold == pytest.approx(22.627416997969522)
+    assert cfg.rel_l2_clip_threshold == 8.0
+    assert cfg.use_value_norm_no_gamma is True
+    assert cfg.log_scaling_n_floor == 8192
+    assert cfg.log_scaling_alpha == 0.1
+    assert cfg.eos_token_id == 200_006
+    assert cfg.mtp_config.num_hidden_layers == 3
+    assert cfg.mtp_config.block_size == 8
+    assert cfg.mtp_config.markov_rank == 256
+    assert cfg.mtp_config.markov_head_type == "rnn_hidden"
+    assert cfg.mtp_config.target_layer_ids == (5, 23, 41, 48)
+    assert cfg.dflash2_config.num_hidden_layers == 5
+    assert cfg.dflash2_config.block_size == 8
+    assert cfg.dflash2_config.mask_token_id == 200_056
+    assert cfg.dflash2_config.target_layer_ids == (5, 23, 41, 48)
+    assert cfg.dflash2_config.selector_rank == 256
+    assert cfg.dflash2_config.selector_top_k == 16
+    assert cfg.dflash2_config.final_logit_softcapping == 30.0
+    assert cfg.dflash2_config.selector_softcap_mode == "after_correction"
+    assert cfg.dflash2_config.embed_norm is True
+
+    # Verify canonical residency <= 36 GiB across none, mtp, and dflash2 on M5 Pro!
+    for spec_mode in ("none", "mtp", "dflash2"):
+        for arm_name in ("nvfp4", "mxfp4", "pqa8"):
+            b = estimate_inkling2_memory_budget(arm_name, cfg, speculative_method=spec_mode, kv_tokens=16_384)
+            assert b.total_serving_bytes <= RUNG3_M5PRO_RESIDENCY_LIMIT_BYTES, (
+                f"{arm_name}/{spec_mode} exceeded 36 GiB: {b.total_serving_gib:.3f} GiB"
+            )
+            assert b.fits_m5pro_36gib_ceiling
+
+    # Verify build_prepared_artifacts (used by `alloys plan --recipe inkling2_mini`)
+    artifacts = build_prepared_artifacts(arm_name="nvfp4")
+    assert artifacts.inspection_summary["all_speculative_modes_fit_36gib"] is True
+    assert artifacts.inspection_summary["logical_layers"] == 48
+    assert artifacts.inspection_summary["ring_verify_entries"] == RUNG3_RING_VERIFY_ENTRIES
+    assert INKLING2_MINI_RECIPE.is_implemented
+
+    # Verify cache geometry (8 global paged KV visits; 40 local sliding-window visits live in ContinuationPool!)
+    kv_geo = build_inkling2_cache_geometry("4o6", cfg, speculative_method="dflash2")
+    assert kv_geo.num_kv_layers == 8
+    cont = build_inkling2_continuation_layout(cfg, speculative_method="dflash2")
+    assert cont.region_by_name("ring_verify_meta").size_bytes > 0
+    progs = build_inkling2_program_catalog(speculative_method="dflash2")
+    assert any(p.kind.value == "speculative" and p.draft_tokens == 7 for p in progs)
+
+    # Ring layout wraparound arithmetic (#120)
+    layout = RotatedRingVerifyLayout(ring_entries=10, max_draft_tokens=7, verify_width=8)
+    assert layout.candidate_slots(8, 4) == (8, 9, 0, 1)
+    assert layout.advance_head(8, 4) == 2
+
+
+def test_inkling2_looped_core_dflash2_mtp_and_ring_verify_reference() -> None:
+    cfg = make_seeded_inkling2_smoke_config()
+    assert cfg.num_hidden_layers == 6
+    assert cfg.num_logical_layers == 10  # 2 entry + 2*3 middle cycle + 2 exit
+    ref = make_seeded_inkling2_reference(cfg, seed=20261216, dtype=torch.float64)
+    tokens = torch.tensor([3, 7, 11, 5], dtype=torch.long)
+    positions = torch.arange(4, dtype=torch.long)
+
+    # Full looped-core forward with taps
+    tap_ids = cfg.dflash2_config.target_layer_ids
+    logits, final_h, taps, kv_cache, sconv_hist = ref.forward(tokens, positions, tap_layer_ids=tap_ids)
+    assert logits.shape == (4, cfg.vocab_size)
+    assert final_h.shape == (4, cfg.hidden_size)
+    assert set(taps.keys()) == set(tap_ids)
+    # Softcap 30 + unpadded vocab -inf masking
+    assert torch.all(torch.isneginf(logits[:, cfg.unpadded_vocab_size :]))
+    valid_logits = logits[:, : cfg.unpadded_vocab_size]
+    assert torch.all(torch.isfinite(valid_logits))
+    assert float(torch.max(torch.abs(valid_logits)).item()) <= cfg.final_logit_softcapping + 1e-9
+
+    # Single-token incremental decode matches full-sequence logits identically!
+    logits_full5, _, _, _, _ = ref.forward(
+        torch.tensor([3, 7, 11, 5, 9], dtype=torch.long),
+        torch.arange(5, dtype=torch.long),
+    )
+    logits_step5, _, _, _, _ = ref.forward(
+        torch.tensor([9], dtype=torch.long),
+        torch.tensor([4], dtype=torch.long),
+        kv_cache_in=kv_cache,
+        sconv_histories_in=sconv_hist,
+    )
+    assert float(
+        torch.max(
+            torch.abs(
+                logits_full5[-1, : cfg.unpadded_vocab_size]
+                - logits_step5[0, : cfg.unpadded_vocab_size]
+            )
+        ).item()
+    ) < 1e-10
+
+    # DFlash2: embed_norm=ON vs OFF divergence + post_softcap -inf preservation + valid_vocab
+    df_ref = make_seeded_inkling2_dflash2_reference(ref, seed=20261218)
+    ctx_taps = torch.stack([taps[tid] for tid in tap_ids], dim=1)
+    toks_on, cand_on, sc_on = df_ref.propose_block(5, 3, ctx_taps, positions, apply_embed_norm=True)
+    toks_off, _, sc_off = df_ref.propose_block(5, 3, ctx_taps, positions, apply_embed_norm=False)
+    assert len(toks_on) == cfg.dflash2_config.block_size - 1
+    assert all(0 <= t < cfg.unpadded_vocab_size for t in toks_on)
+    fin = torch.isfinite(sc_on) & torch.isfinite(sc_off)
+    assert float(torch.max(torch.abs(sc_on[fin] - sc_off[fin])).item()) > 1e-6 or toks_on != toks_off
+
+    # post_softcap -inf preservation: masked unary -inf and out-of-range IDs MUST stay -inf (never -30.0!)
+    k_sel = cfg.dflash2_config.selector_top_k
+    cids = torch.arange(k_sel, dtype=torch.long)
+    cids[-1] = cfg.unpadded_vocab_size + 3
+    unary = torch.linspace(-40.0, 40.0, k_sel, dtype=torch.float64)
+    unary[-2] = float("-inf")
+    sel_feat = torch.nn.functional.linear(taps[tap_ids[-1]][-1], df_ref.weights.selector_hidden_proj)
+    scored = dflash2_score_shortlist(
+        unary,
+        cids,
+        5,
+        sel_feat,
+        df_ref.weights.predecessor_codebook,
+        df_ref.weights.successor_codebook,
+        valid_vocab_size=cfg.unpadded_vocab_size,
+        final_logit_softcapping=30.0,
+        selector_softcap_mode="after_correction",
+    )
+    assert torch.isneginf(scored[-1]) and torch.isneginf(scored[-2])
+    assert not torch.any(torch.isnan(scored))
+    assert float(torch.max(torch.abs(scored[:-2])).item()) <= 30.0 + 1e-9
+
+    # Native MTP / DSpark 3-layer + Markov rnn_hidden reference
+    mtp_ref = make_seeded_inkling2_mtp_reference(ref, seed=20261217)
+    mtp_toks, mtp_logits = mtp_ref.propose_block(5, 3, ctx_taps, positions)
+    assert len(mtp_toks) == cfg.mtp_config.block_size - 1
+    assert all(0 <= t < cfg.unpadded_vocab_size for t in mtp_toks)
+    assert torch.all(torch.isneginf(mtp_logits[:, cfg.unpadded_vocab_size :]))
+
+    # 10-entry rotated ring verify wraparound (head=8 + 4 -> 2) greedy AND stochastic rejection sampling
+    tlog = torch.full((8, cfg.vocab_size), -10.0, dtype=torch.float64)
+    for i, tok in enumerate([10, 20, 30, 99, 50, 60, 70, 80]):
+        tlog[i, tok] = 10.0
+    ring_g = RotatedRingVerifyState(ring_entries=10, head=8)
+    res_g = verify_and_commit_rotated_ring(
+        ring_g,
+        draft_tokens=[10, 20, 30, 40, 50, 60, 70],
+        target_logits=tlog,
+        temperature=0.0,
+        valid_vocab_size=cfg.unpadded_vocab_size,
+    )
+    assert res_g.old_head == 8
+    assert res_g.accepted_drafts == 3
+    assert res_g.emitted_tokens == (10, 20, 30, 99)
+    assert res_g.new_head == 2
+    assert ring_g.head == 2
+
+    # Stochastic rejection sampling: high p_target/p_draft accepts first 2, rejects 3rd (u=0.99 > p/q)
+    draft_probs = torch.full((7, cfg.vocab_size), 1e-6, dtype=torch.float64)
+    draft_probs[:, 10] = 0.5
+    draft_probs[:, 20] = 0.5
+    draft_probs[:, 30] = 0.99
+    draft_probs = draft_probs / draft_probs.sum(dim=-1, keepdim=True)
+    tlog_s = torch.full((8, cfg.vocab_size), -8.0, dtype=torch.float64)
+    tlog_s[0, 10] = 8.0
+    tlog_s[1, 20] = 8.0
+    tlog_s[2, 77] = 8.0  # target prefers 77 while draft proposes 30
+    ring_s = RotatedRingVerifyState(ring_entries=10, head=9)
+    res_s = verify_and_commit_rotated_ring(
+        ring_s,
+        draft_tokens=[10, 20, 30, 40, 50, 60, 70],
+        target_logits=tlog_s,
+        draft_probs=draft_probs,
+        temperature=1.0,
+        uniform_draws=[0.1, 0.1, 0.99, 0.5, 0.5, 0.5, 0.5],
+        valid_vocab_size=cfg.unpadded_vocab_size,
+    )
+    assert res_s.accepted_drafts == 2
+    assert res_s.emitted_tokens == (10, 20, 77)
+    assert res_s.new_head == 2  # (9 + 3) % 10 == 2
+
+
+def test_inkling2_and_qwen4_checkpoint_validators_synthetic_and_cached(tmp_path: Path) -> None:
+    # 1. Synthetic Inkling-2-Mini DFlash2 validator: reject missing embed_norm or invalid target_layer_ids
+    bad_df_cfg = {
+        "architectures": ["DFlash2DraftModel"],
+        "hidden_size": 2304,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "intermediate_size": 6912,
+        "vocab_size": 201024,
+        "dflash_config": {
+            "block_size": 8,
+            "mask_token_id": 200056,
+            "target_layer_ids": [5, 23, 41, 99],  # out of range for 48 logical layers!
+            "selector_rank": 256,
+            "selector_top_k": 16,
+            "final_logit_softcapping": 30.0,
+            "selector_softcap_mode": "after_correction",
+        },
+    }
+    with pytest.raises(ConfigValidationError):
+        validate_inkling2_dflash2_config(bad_df_cfg, target_config=INKLING2_MINI_GEOMETRY)
+
+    # 2. Synthetic Qwen4 nested text_config + RadixArk DFlash2 fixture validation
+    q4_nested = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {
+            "num_hidden_layers": 4,
+            "hidden_size": 256,
+            "moe_intermediate_size": 128,
+            "shared_expert_intermediate_size": 128,
+            "num_experts": 8,
+            "num_experts_per_tok": 2,
+            "hc_count": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 64,
+            "linear_value_head_dim": 64,
+            "linear_conv_kernel_dim": 4,
+            "mamba_ssm_dtype": "float32",
+            "ngram_vocab_size_base": 256,
+            "ple_embed_dim": 256,
+            "ple_layer_ids": [2],
+            "vocab_size": 512,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        },
+    }
+    q4_cfg = validate_qwen4_moe_config(q4_nested, context_limit=512, page_tokens=16)
+    assert q4_cfg.num_gdn_layers == 3 and q4_cfg.num_qsa_layers == 1
+    assert q4_cfg.gdn_state_precision == "fp32"
+
+    # Build a tiny synthetic Qwen4-DFlash2 draft fixture and validate it end-to-end
+    df_dir = tmp_path / "qwen4_dflash2_fixture"
+    df_dir.mkdir()
+    (df_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["DFlash2DraftModel"],
+                "hidden_size": 256,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "intermediate_size": 512,
+                "vocab_size": 512,
+                "dflash_config": {
+                    "block_size": 8,
+                    "mask_token_id": 500,
+                    "target_layer_ids": [0, 1, 2, 3],
+                    "selector_rank": 32,
+                    "selector_top_k": 16,
+                    "final_logit_softcapping": None,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    tensors: dict[str, np.ndarray] = {
+        "fc.weight": np.zeros((256, 4 * 256), dtype=np.float32),
+        "hidden_norm.weight": np.ones((256,), dtype=np.float32),
+        "norm.weight": np.ones((256,), dtype=np.float32),
+        "candidate_selector.hidden_projection.weight": np.zeros((32, 256), dtype=np.float32),
+        "candidate_selector.predecessor_codebook": np.zeros((512, 32), dtype=np.float32),
+        "candidate_selector.successor_codebook": np.zeros((512, 32), dtype=np.float32),
+    }
+    for l_idx in range(2):
+        for suf, sh in (
+            ("self_attn.q_proj.weight", (256, 256)),
+            ("self_attn.k_proj.weight", (128, 256)),
+            ("self_attn.v_proj.weight", (128, 256)),
+            ("self_attn.o_proj.weight", (256, 256)),
+            ("mlp.gate_proj.weight", (512, 256)),
+            ("mlp.up_proj.weight", (512, 256)),
+            ("mlp.down_proj.weight", (256, 512)),
+        ):
+            tensors[f"layers.{l_idx}.{suf}"] = np.zeros(sh, dtype=np.float32)
+    save_file(tensors, str(df_dir / "model.safetensors"))
+    v_df = validate_qwen4_dflash2_checkpoint(df_dir, target_config=q4_cfg)
+    assert v_df.config.block_size == 8
+    assert v_df.config.mask_token_id == 500
+    assert v_df.config.final_logit_softcapping is None
+
+    # 3. Validate real local cached checkpoints if present on this machine (metadata only, instant!)
+    cache_root = Path("/Users/jg/.cache/superalloy/models")
+    if (cache_root / "Inkling-2-Mini" / "config.json").is_file():
+        v_ink = validate_inkling2_mini_checkpoint(cache_root / "Inkling-2-Mini", require_shards_present=False)
+        assert v_ink.config.num_hidden_layers == 24
+        assert v_ink.config.num_logical_layers == 48
+        assert v_ink.has_mtp_sidecar is True
+    if (cache_root / "Inkling-2-Mini-DFlash2" / "config.json").is_file():
+        v_ink_df = validate_inkling2_dflash2_checkpoint(
+            cache_root / "Inkling-2-Mini-DFlash2", target_config=INKLING2_MINI_GEOMETRY
+        )
+        assert v_ink_df.config.embed_norm is True
+        assert v_ink_df.config.target_layer_ids == (5, 23, 41, 48)
+    if (cache_root / "Qwen4-35B-A3B-NVFP4" / "config.json").is_file():
+        v_q4 = validate_qwen4_nvfp4_checkpoint(cache_root / "Qwen4-35B-A3B-NVFP4", require_shards_present=False)
+        assert v_q4.indexed_tensor_count == 124_267
+        assert v_q4.num_gdn_layers == 30 and v_q4.num_qsa_layers == 10
+        assert v_q4.ple_shard_count == 128
+        assert v_q4.has_mtp_weights is True
+        if (cache_root / "Qwen4-35B-A3B-Dflash2" / "config.json").is_file():
+            v_q4_df = validate_qwen4_dflash2_checkpoint(
+                cache_root / "Qwen4-35B-A3B-Dflash2", target_config=v_q4.config
+            )
+            assert v_q4_df.config.target_layer_ids == (19, 23, 27, 31, 35)
+            assert v_q4_df.config.mask_token_id == 248_077
+
+
+def test_qwen4_speculative_residency_references_and_export(tmp_path: Path) -> None:
+    # 1. Canonical Qwen4-35B-A3B SSD PLE residency stays <= 26 GiB across none, mtp, and dflash2!
+    assert QWEN4_DFLASH2_DEFAULT.target_layer_ids == (19, 23, 27, 31, 35)
+    assert QWEN4_DFLASH2_DEFAULT.mask_token_id == 248_077
+    assert QWEN4_MTP_DEFAULT.num_hidden_layers == 1
+    for spec_mode in ("none", "mtp", "dflash2"):
+        b = estimate_qwen4_memory_budget(
+            "nvfp4", QWEN4_35B_A3B_GEOMETRY, ple_mode="ssd", speculative_method=spec_mode
+        )
+        assert b.fits_ssd_ple_26gib_ceiling, f"Qwen4 SSD+{spec_mode} exceeded 26 GiB: {b.total_serving_gib:.3f}"
+
+    # 2. Qwen4 MTP & DFlash2 FP64 references produce valid 7-token blocks
+    cfg = Qwen4MoeConfig(
+        num_hidden_layers=4,
+        hidden_size=256,
+        intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        num_local_experts=8,
+        num_experts_per_tok=2,
+        num_hc_streams=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=256,
+        num_gdn_heads=4,
+        gdn_key_dim=32,
+        gdn_value_dim=32,
+        ple_vocab_size=64,
+        ple_dim=256,
+        ple_layer_index=2,
+        vocab_size=128,
+        context_limit=512,
+        page_tokens=16,
+        mtp_vision_params=0,
+    )
+    ref = make_seeded_qwen4_moe_reference(cfg, seed=20261216)
+    mtp_ref = make_seeded_qwen4_mtp_reference(ref, seed=20261217)
+    df_ref = make_seeded_qwen4_dflash2_reference(ref, num_draft_layers=2, seed=20261218)
+
+    anchor_h = torch.randn((cfg.hidden_size,), dtype=torch.float64)
+    mtp_toks, mtp_lg = mtp_ref.draft_block(5, anchor_h, start_position=4)
+    assert len(mtp_toks) == 7 and mtp_lg.shape == (7, cfg.vocab_size)
+
+    taps = [torch.randn((3, cfg.hidden_size), dtype=torch.float64) for _ in df_ref.config.target_layer_ids]
+    ctx = df_ref.fuse_target_context(taps)
+    df_toks, df_lg = df_ref.draft_block(5, ctx, start_position=4)
+    assert len(df_toks) == 7 and df_lg.shape == (7, cfg.vocab_size)
+
+    # 3. Export Qwen4 with ple_storage="ssd" + speculative_method="dflash2" (PROGRAM_KIND_SPECULATIVE = 8)
+    bundle = export_qwen4_moe_ingot(
+        output_path=tmp_path / "qwen4_dflash2_ssd.safetensors",
+        arm_name="nvfp4",
+        kv_precision="4o6",
+        config=cfg,
+        weights=ref.weights,
+        speculative_method="dflash2",
+        ple_storage="ssd",
+        num_kv_pages=8,
+        num_state_rows=8,
+        max_scratch_tokens=16,
+    )
+    prog_names = [p["name"] for p in bundle.program_bundle["programs"]]
+    assert any(n.startswith("prefill_") for n in prog_names)
+    assert any(n.startswith("terminal_prefill_") for n in prog_names)
+    assert "decode_b1" in prog_names
+    assert "speculative_dflash2_b1_d7" in prog_names
+    assert bundle.extra_metadata["program_kind_speculative"] == PROGRAM_KIND_SPECULATIVE
+    assert Path(bundle.extra_metadata["ple_sidecar_path"]).is_file()
+
+
+def test_inkling2_live_metal4_gpu_and_qualify_rung3_synthetic_smoke(tmp_path: Path) -> None:
+    assert has_inkling2_m3_grain_kernels()
+    receipt_file = tmp_path / "m3_rung3_receipt.json"
+    qual_mod = _load_qualify_rung3_module()
+    receipt = qual_mod.run_rung3_qualification(
+        arm_name="bf16",
+        speculative_method="dflash2",
+        synthetic_smoke=True,
+        receipt_path=receipt_file,
+        work_dir=tmp_path / "work",
+    )
+    assert receipt_file.is_file()
+    gates = receipt["gates"]
+    assert gates["all_passed"] is True, f"M3 synthetic smoke failed: {gates}"
+    assert gates["canonical_residency_le_36gib"] is True
+    assert gates["looped_core_bf16_gpu_parity"] is True
+    assert gates["looped_core_nvfp4_gpu_parity"] is True
+    assert gates["ring_verify_10entry_wraparound_cpu"] is True
+    assert gates["ring_verify_10entry_wraparound_gpu"] is True
+    assert gates["poison_0x7fc0dead_bit_exact"] is True
+    assert gates["null_row_zero_immutable"] is True
+    assert gates["dflash2_embed_norm_on_vs_off"] is True
+    assert gates["dflash2_post_softcap_neginf"] is True
+    assert gates["mtp_dspark_reference_parity"] is True
+    assert gates["ssd_prefix_restore_under_500ms"] is True
+
+    # Also test exporting inkling2_mini with speculative_method="none" and "mtp"
+    cfg = make_seeded_inkling2_smoke_config()
+    ref = make_seeded_inkling2_reference(cfg, seed=20261216, dtype=torch.float64)
+    for spec_mode in ("none", "mtp"):
+        b = export_inkling2_mini_ingot(
+            output_path=tmp_path / f"ink2_{spec_mode}.safetensors",
+            arm_name="bf16",
+            speculative_method=spec_mode,
+            config=cfg,
+            reference_model=ref,
+            max_active=2,
+            kv_cap=64,
+            num_state_rows=6,
+            max_scratch_tokens=16,
+        )
+        pnames = [p["name"] for p in b.program_bundle["programs"]]
+        assert "prefill_16" in pnames and "terminal_prefill_16" in pnames and "decode_b1" in pnames
+        if spec_mode == "mtp":
+            assert "speculative_mtp_b1_d7" in pnames
+        else:
+            assert not any(n.startswith("speculative_") for n in pnames)
+        runner = Inkling2MiniMetalRunner(b)
+        lg, _ = runner.run_decode(3, 0, state_slot=1)
+        assert lg.shape == (1, cfg.vocab_size)
+        assert np.all(np.isneginf(lg[:, cfg.unpadded_vocab_size :]))
+
+
+_DEFAULT_SUPERALLOY_BIN = Path("/Users/jg/Code/superalloy/superalloy-cli/target/release/superalloy")
+
+
+def _resolve_superalloy_bin() -> str:
+    exe = shutil.which("superalloy")
+    if exe is None and _DEFAULT_SUPERALLOY_BIN.is_file():
+        exe = str(_DEFAULT_SUPERALLOY_BIN)
+    assert exe is not None, "superalloy CLI binary must be built for live E2E tests"
+    return exe
+
+
+def _serve_and_query_live(
+    ingot_path: Path,
+    requests_spec: list[dict[str, object]],
+    *,
+    startup_timeout_s: float = 30.0,
+) -> tuple[list[dict[str, object]], dict[str, float]]:
+    """Boot ``superalloy run <ingot>``, issue ``/v1/chat/completions`` requests, and scrape ``/metrics``."""
+    exe = _resolve_superalloy_bin()
+    trust = ingot_path / "publisher.json" if ingot_path.is_dir() else ingot_path.with_suffix(".publisher.json")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+    base_url = f"http://127.0.0.1:{port}"
+    with subprocess.Popen(
+        [
+            exe,
+            "run",
+            str(ingot_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--min-cached-tokens-per-active",
+            "32",
+            "--trust-file",
+            str(trust),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            deadline = time.monotonic() + startup_timeout_s
+            ready = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    err_txt = proc.stderr.read() if proc.stderr is not None else ""
+                    raise RuntimeError(f"superalloy run exited early ({proc.returncode}): {err_txt[-1000:]}")
+                try:
+                    with urllib.request.urlopen(f"{base_url}/health", timeout=1.0) as resp:
+                        if resp.status == 200:
+                            ready = True
+                            break
+                except (urllib.error.URLError, TimeoutError, OSError):
+                    time.sleep(0.1)
+            assert ready, "superalloy run did not become healthy before timeout"
+
+            responses: list[dict[str, object]] = []
+            for payload in requests_spec:
+                req = urllib.request.Request(
+                    f"{base_url}/v1/chat/completions",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=30.0) as resp:
+                    assert resp.status == 200
+                    responses.append(json.loads(resp.read().decode("utf-8")))
+
+            metrics_map: dict[str, float] = {}
+            with urllib.request.urlopen(f"{base_url}/metrics", timeout=5.0) as mresp:
+                for line in mresp.read().decode("utf-8", errors="replace").splitlines():
+                    if line and not line.startswith("#"):
+                        parts = line.split()
+                        if len(parts) == 2:
+                            try:
+                                metrics_map[parts[0]] = float(parts[1])
+                            except ValueError:
+                                pass
+            return responses, metrics_map
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+
+def test_inkling2_gpu_draft_parity_and_live_superalloy_speculative_e2e(tmp_path: Path) -> None:
+    """Verify exact GPU draft parity AND live ``superalloy run`` lossless multi-token MTP & DFlash2."""
+    cfg = make_seeded_inkling2_smoke_config()
+
+    # 1. Exact CPU FP64 vs Metal 4 GPU draft parity for both MTP and DFlash2 (with target tap capture!)
+    ref_parity = make_seeded_inkling2_reference(cfg, seed=20261216, dtype=torch.float64)
+    mtp_ref_p = make_seeded_inkling2_mtp_reference(ref_parity, seed=20261217)
+    df_ref_p = make_seeded_inkling2_dflash2_reference(ref_parity, seed=20261218)
+    prompt_toks = [3, 7, 11, 5]
+    prompt_pos = [0, 1, 2, 3]
+    with torch.no_grad():
+        _, _, taps_p, _, _ = ref_parity.forward(
+            torch.tensor(prompt_toks, dtype=torch.long),
+            torch.tensor(prompt_pos, dtype=torch.long),
+            tap_layer_ids=cfg.dflash2_config.target_layer_ids,
+        )
+        ctx_taps_p = torch.stack([taps_p[tid] for tid in cfg.dflash2_config.target_layer_ids], dim=1)
+        cpu_mtp_toks, _ = mtp_ref_p.propose_block(9, 4, ctx_taps_p, torch.tensor(prompt_pos, dtype=torch.long))
+        cpu_df_toks, _, _ = df_ref_p.propose_block(9, 4, ctx_taps_p, torch.tensor(prompt_pos, dtype=torch.long))
+
+    for mode, cpu_toks, mw_p, dw_p in (
+        ("mtp", cpu_mtp_toks, mtp_ref_p.weights, None),
+        ("dflash2", cpu_df_toks, None, df_ref_p.weights),
+    ):
+        b_p = export_inkling2_mini_ingot(
+            output_path=tmp_path / f"parity_{mode}.safetensors",
+            arm_name="bf16",
+            speculative_method=mode,
+            config=cfg,
+            reference_model=ref_parity,
+            mtp_weights=mw_p,
+            dflash2_weights=dw_p,
+            max_active=2,
+            kv_cap=64,
+            num_state_rows=6,
+            max_scratch_tokens=16,
+        )
+        # Verify real multi-token speculative program is wired (not a decode_b1 alias!)
+        progs_map = {p["name"]: p["ops"] for p in b_p.program_bundle["programs"]}
+        spec_name = f"speculative_{mode}_b1_d7"
+        assert len(progs_map[spec_name]) > len(progs_map["decode_b1"])
+        idx_to_label = {idx: s["archive_label"] for idx, s in enumerate(b_p.pipelines)}
+        # Verify fixed philox_sample_f32 & completion_finalize_abi6 bindings + ink2_commit_forge_step
+        dec_ops = progs_map["decode_b1"]
+        philox_op = next(op for op in dec_ops if idx_to_label[op["pipeline_idx"]] == "philox_sample_f32")
+        ph_bufs = {b["slot"]: b["allocation_id"] for b in philox_op["bindings"]}
+        assert ph_bufs[3] == b_p.alloc_ids["abi.sampling_cfgs"]
+        assert ph_bufs[4] == b_p.alloc_ids["abi.rng_seeds"]
+        assert ph_bufs[5] == b_p.alloc_ids["abi.rng_counters"]
+        cfin_op = next(op for op in dec_ops if idx_to_label[op["pipeline_idx"]] == "completion_finalize_abi6")
+        cf_bufs = {b["slot"]: b["allocation_id"] for b in cfin_op["bindings"]}
+        assert cf_bufs[0] == b_p.alloc_ids["abi.completion_inputs"]
+        assert cf_bufs[1] == b_p.alloc_ids["abi.sampled_tokens"]
+        assert cf_bufs[2] == b_p.alloc_ids["abi.sample_errors"]
+        assert any(idx_to_label[op["pipeline_idx"]] == "ink2_commit_forge_step" for op in dec_ops)
+
+        runner = Inkling2MiniMetalRunner(b_p)
+        aid = runner.alloc_ids
+        runner.replay.write_buffer(aid["abi.request_slots"], np.array([1, 0], dtype=np.int32).tobytes(), 0)
+        runner.replay.write_buffer(aid["abi.request_gens"], np.array([1, 0], dtype=np.int64).tobytes(), 0)
+        runner.replay.write_buffer(aid["abi.query_lengths"], np.array([4, 0], dtype=np.int32).tobytes(), 0)
+        runner.replay.write_buffer(aid["abi.prompt_tokens"], np.array(prompt_toks + [0] * 12, dtype=np.int32).tobytes(), 0)
+        runner.replay.write_buffer(aid["abi.prompt_positions"], np.array(prompt_pos + [-1] * 12, dtype=np.int32).tobytes(), 0)
+        runner.replay.write_buffer(aid["abi.consumed_tokens"], np.array([0, 0], dtype=np.int64).tobytes(), 0)
+        runner.replay.write_buffer(aid["abi.grammar_mask"], bytes([0xFF] * 64), 0)
+        runner.replay.write_buffer(
+            aid["abi.sampling_params"], struct.pack("<6f2I", 0.01, 1.0, 0.0, 1.0, 0.0, 0.0, 0, 24), 0
+        )
+        runner.replay.replay_program(runner._prog_ops["terminal_prefill_16"], True)
+
+        runner.replay.write_buffer(aid["abi.decode_tokens"], np.array([9, 0], dtype=np.int32).tobytes(), 0)
+        runner.replay.write_buffer(aid["abi.decode_positions"], np.array([4, -1], dtype=np.int32).tobytes(), 0)
+        runner.replay.write_buffer(aid["abi.consumed_tokens"], np.array([4, 0], dtype=np.int64).tobytes(), 0)
+        runner.replay.write_buffer(aid["abi.spec_prefix_limit"], np.array([8, 0], dtype=np.int32).tobytes(), 0)
+        runner.replay.replay_program(runner._prog_ops[spec_name], True)
+        gpu_toks = np.frombuffer(runner.replay.read_buffer(aid["ring.draft_tokens"], 0, 7 * 4), dtype=np.int32).tolist()
+        assert gpu_toks == cpu_toks, f"{mode} GPU draft mismatch: gpu={gpu_toks} vs cpu={cpu_toks}"
+        assert runner.verify_null_row_zero()
+
+    # 2. Live `superalloy run` E2E: cyclic non-constant 8-token target ('A'..'H')
+    ref = make_seeded_inkling2_reference(cfg, seed=20261216, dtype=torch.float32)
+    cycle = list(range(65, 73))  # 'A'..'H'
+    with torch.no_grad():
+        e = ref.weights.embed_weight
+        u = ref.weights.unembed_weight
+        e.mul_(0.05)
+        u.mul_(0.05)
+        e[:, 12] = 0.6
+        for i, tok in enumerate(cycle):
+            e[tok, i] = 2.5
+            nxt = cycle[(i + 1) % len(cycle)]
+            u[nxt, i] = 4.0
+            u[nxt, 12] = 1.5
+        for lw in ref.weights.layers:
+            lw.wo_ud.mul_(0.05)
+            lw.w2_down.mul_(0.05)
+
+    chat_req = {
+        "model": "inkling2_mini",
+        "messages": [{"role": "user", "content": "Test multi-chunk prefill and speculative decode"}],
+        "max_tokens": 24,
+        "temperature": 0.01,
+    }
+
+    # 2a. Baseline `none` over live `superalloy run` (finishes cleanly at max_tokens=24, no infinite loop!)
+    b_none = export_inkling2_mini_ingot(
+        output_path=tmp_path / "live_none.safetensors",
+        arm_name="bf16",
+        speculative_method="none",
+        config=cfg,
+        reference_model=ref,
+        max_active=2,
+        kv_cap=128,
+        num_state_rows=6,
+        max_scratch_tokens=16,
+    )
+    res_none, met_none = _serve_and_query_live(b_none.ingot_path, [chat_req])
+    choice_none = res_none[0]["choices"][0]
+    text_none = str(choice_none["message"]["content"])
+    assert len(text_none) == 24
+    assert len(set(text_none)) >= 4, f"Expected varying non-constant token sequence, got {text_none!r}"
+    assert choice_none["finish_reason"] == "length"
+    assert res_none[0]["usage"]["completion_tokens"] == 24
+    assert res_none[0]["usage"]["prompt_tokens"] > 16  # exercised multi-chunk Prefill -> TerminalPrefill!
+    assert met_none.get("superalloy_speculative_steps_total", 0.0) == 0.0
+
+    # Extract observed target transitions to build self-consistent MTP & DFlash2 draft weights
+    toks_none = list(text_none.encode("ascii"))
+    transitions: dict[int, int] = {}
+    for a, b_tok in zip(toks_none[:-1], toks_none[1:]):
+        transitions.setdefault(a, b_tok)
+
+    # 2b. Uncalibrated seeded MTP & DFlash2: 100% lossless greedy equivalence even under draft rejection!
+    for mode in ("mtp", "dflash2"):
+        b_u = export_inkling2_mini_ingot(
+            output_path=tmp_path / f"live_{mode}_uncal.safetensors",
+            arm_name="bf16",
+            speculative_method=mode,
+            config=cfg,
+            reference_model=ref,
+            max_active=2,
+            kv_cap=128,
+            num_state_rows=6,
+            max_scratch_tokens=16,
+        )
+        res_u, met_u = _serve_and_query_live(b_u.ingot_path, [chat_req])
+        assert res_u[0]["choices"][0]["message"]["content"] == text_none
+        assert res_u[0]["choices"][0]["finish_reason"] == "length"
+        assert met_u.get("superalloy_speculative_steps_total", 0.0) > 0.0
+
+    # 2c. Self-consistent calibrated MTP: 100% lossless greedy match + alpha > 1.5 over live /metrics!
+    mtp_base = make_seeded_inkling2_mtp_reference(ref, seed=99).weights
+    h_dim, r_dim, v_dim = cfg.hidden_size, cfg.mtp_config.markov_rank, cfg.vocab_size
+    markov_w1 = torch.zeros((v_dim, r_dim), dtype=torch.float32)
+    rnn_proj_w = torch.zeros((3 * r_dim, 2 * h_dim + 2 * r_dim), dtype=torch.float32)
+    rnn_proj_b = torch.zeros((3 * r_dim,), dtype=torch.float32)
+    hidden_out_w = torch.zeros((h_dim, r_dim), dtype=torch.float32)
+    hidden_out_b = torch.zeros((h_dim,), dtype=torch.float32)
+    for i, (prev_t, next_t) in enumerate(transitions.items()):
+        markov_w1[prev_t, i] = 1.0
+        rnn_proj_w[2 * r_dim + i, r_dim + i] = 12.0
+        hidden_out_w[(cycle.index(next_t) - 1) % len(cycle), i] = 10.0
+    cal_mtp = Inkling2MtpWeights(
+        fuse_weight=mtp_base.fuse_weight,
+        mask_embed=mtp_base.mask_embed,
+        norm=mtp_base.norm,
+        layers=mtp_base.layers,
+        markov_dflare_norm=mtp_base.markov_dflare_norm,
+        markov_w1=markov_w1,
+        rnn_proj_weight=rnn_proj_w,
+        rnn_proj_bias=rnn_proj_b,
+        hidden_out_weight=hidden_out_w,
+        hidden_out_bias=hidden_out_b,
+    )
+    b_mtp = export_inkling2_mini_ingot(
+        output_path=tmp_path / "live_mtp_cal.safetensors",
+        arm_name="bf16",
+        speculative_method="mtp",
+        config=cfg,
+        reference_model=ref,
+        mtp_weights=cal_mtp,
+        max_active=2,
+        kv_cap=128,
+        num_state_rows=6,
+        max_scratch_tokens=16,
+    )
+    res_mtp, met_mtp = _serve_and_query_live(b_mtp.ingot_path, [chat_req])
+    assert res_mtp[0]["choices"][0]["message"]["content"] == text_none
+    assert res_mtp[0]["choices"][0]["finish_reason"] == "length"
+    mtp_steps = met_mtp.get("superalloy_speculative_steps_total", 0.0)
+    mtp_acc = met_mtp.get("superalloy_speculative_accepted_tokens_total", 0.0)
+    assert mtp_steps > 0.0
+    assert (mtp_acc / mtp_steps) > 1.5, f"Expected MTP alpha > 1.5, got {mtp_acc}/{mtp_steps}"
+
+    # 2d. Self-consistent calibrated DFlash2: 100% lossless greedy match + alpha > 1.5 + stochastic check!
+    df_base = make_seeded_inkling2_dflash2_reference(ref, seed=101).weights
+    sr_dim = cfg.dflash2_config.selector_rank
+    sel_h = torch.zeros((sr_dim, h_dim), dtype=torch.float32)
+    sel_h[:, 12] = 1.0
+    pred_cb = torch.zeros((v_dim, sr_dim), dtype=torch.float32)
+    succ_cb = torch.zeros((v_dim, sr_dim), dtype=torch.float32)
+    for i, (prev_t, next_t) in enumerate(transitions.items()):
+        pred_cb[prev_t, i] = 4.0
+        succ_cb[next_t, i] = 4.0
+    cal_df = DFlash2Weights(
+        fc_weight=df_base.fc_weight,
+        hidden_norm=df_base.hidden_norm,
+        norm=df_base.norm,
+        layers=df_base.layers,
+        selector_hidden_proj=sel_h,
+        predecessor_codebook=pred_cb,
+        successor_codebook=succ_cb,
+    )
+    b_df = export_inkling2_mini_ingot(
+        output_path=tmp_path / "live_dflash2_cal.safetensors",
+        arm_name="bf16",
+        speculative_method="dflash2",
+        config=cfg,
+        reference_model=ref,
+        dflash2_weights=cal_df,
+        max_active=2,
+        kv_cap=128,
+        num_state_rows=6,
+        max_scratch_tokens=16,
+    )
+    stoch_req = dict(chat_req, max_tokens=12, temperature=0.8)
+    res_df, met_df = _serve_and_query_live(b_df.ingot_path, [chat_req, stoch_req])
+    assert res_df[0]["choices"][0]["message"]["content"] == text_none
+    assert res_df[0]["choices"][0]["finish_reason"] == "length"
+    assert len(str(res_df[1]["choices"][0]["message"]["content"])) == 12
+    assert res_df[1]["choices"][0]["finish_reason"] == "length"
+    df_steps = met_df.get("superalloy_speculative_steps_total", 0.0)
+    df_acc = met_df.get("superalloy_speculative_accepted_tokens_total", 0.0)
+    assert df_steps > 0.0
+    assert (df_acc / df_steps) > 1.5, f"Expected DFlash2 alpha > 1.5, got {df_acc}/{df_steps}"
+
+    # 2e. EOS mid-speculative burst trimming check (`finish_reason == "stop"`, exact trimmed content)
+    ref_eos = make_seeded_inkling2_reference(cfg, seed=20261216, dtype=torch.float32)
+    eos_seq = [65, 66, 67, 68, cfg.eos_token_id]
+    with torch.no_grad():
+        ee = ref_eos.weights.embed_weight
+        uu = ref_eos.weights.unembed_weight
+        ee.mul_(0.05)
+        uu.mul_(0.05)
+        ee[:, 12] = 0.6
+        for i, tok in enumerate(eos_seq[:-1]):
+            ee[tok, i] = 2.5
+            nxt = eos_seq[i + 1]
+            uu[nxt, i] = 4.0
+            uu[nxt, 12] = 1.5
+        ee[10, 5] = 2.5
+        uu[65, 5] = 4.0
+        uu[65, 12] = 1.5
+        for lw in ref_eos.weights.layers:
+            lw.wo_ud.mul_(0.05)
+            lw.w2_down.mul_(0.05)
+    pred_eos = torch.zeros((v_dim, sr_dim), dtype=torch.float32)
+    succ_eos = torch.zeros((v_dim, sr_dim), dtype=torch.float32)
+    for i, (a, b_tok) in enumerate(zip(eos_seq[:-1], eos_seq[1:])):
+        pred_eos[a, i] = 4.0
+        succ_eos[b_tok, i] = 4.0
+    cal_df_eos = DFlash2Weights(
+        fc_weight=df_base.fc_weight,
+        hidden_norm=df_base.hidden_norm,
+        norm=df_base.norm,
+        layers=df_base.layers,
+        selector_hidden_proj=sel_h,
+        predecessor_codebook=pred_eos,
+        successor_codebook=succ_eos,
+    )
+    b_eos_none = export_inkling2_mini_ingot(
+        output_path=tmp_path / "eos_none.safetensors",
+        arm_name="bf16",
+        speculative_method="none",
+        config=cfg,
+        reference_model=ref_eos,
+        max_active=2,
+        kv_cap=128,
+        num_state_rows=6,
+        max_scratch_tokens=16,
+    )
+    b_eos_df = export_inkling2_mini_ingot(
+        output_path=tmp_path / "eos_df.safetensors",
+        arm_name="bf16",
+        speculative_method="dflash2",
+        config=cfg,
+        reference_model=ref_eos,
+        dflash2_weights=cal_df_eos,
+        max_active=2,
+        kv_cap=128,
+        num_state_rows=6,
+        max_scratch_tokens=16,
+    )
+    eos_req = {"model": "inkling2_mini", "messages": [{"role": "user", "content": "go"}], "max_tokens": 20, "temperature": 0.01}
+    r_en, _ = _serve_and_query_live(b_eos_none.ingot_path, [eos_req])
+    r_ed, _ = _serve_and_query_live(b_eos_df.ingot_path, [eos_req])
+    assert r_en[0]["choices"][0]["message"]["content"] == "ABCD"
+    assert r_en[0]["choices"][0]["finish_reason"] == "stop"
+    assert r_ed[0]["choices"][0]["message"]["content"] == "ABCD"
+    assert r_ed[0]["choices"][0]["finish_reason"] == "stop"
+
+
+def test_inkling2_smallm_bf16_gemv_and_grouped_moe_gpu_parity_and_speedup(tmp_path: Path) -> None:
+    """Real Metal 4 GPU gate:
+    1. Weight-reusing small-M BF16 GEMV on real unembed.w shape (N=201024, K=2304):
+       M=8 matches 8x M=1 to < 1e-4 max abs diff AND runs < 2.0x of M=1 latency!
+    2. Expert-grouped small-M NVFP4 & MXFP8 MoE on real Inkling-2-Mini expert shapes
+       (H=2304, I=1152, top_k=8): M=8 grouped matches ungrouped to < 1e-3 max abs diff
+       AND achieves significant speedup when tokens share experts!
+    """
+    import superalloy_crucible as crucible
+    from alloys.recipes.inkling2_mini.exporter import (
+        INKLING2_GLUE_MSL,
+        _bundle_op_to_replay_op,
+        _dispatch_op,
+        _pack_ink2_gemm_params,
+        _pack_ink2_situ_params,
+        _pack_nvfp4_experts_3d,
+        _preprocess_msl_source,
+    )
+    from alloys.recipes.inkling2_mini.spec import Inkling2MiniConfig
+    from alloys.recipes.qwen3_dense.exporter import f32_to_bf16_u16
+    from alloys.reference.quant_math import quantize_fp8_e4m3
+
+    def _quantize_mxfp8(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        rows, cols = mat.shape
+        blks = mat.reshape(rows, cols // 32, 32)
+        amax = np.max(np.abs(blks), axis=-1)
+        exp_i = np.where(amax > 0.0, np.ceil(np.log2(np.maximum(amax, 1e-30) / 448.0)), -127.0)
+        ue8m0 = np.clip(exp_i + 127.0, 0.0, 254.0).astype(np.uint8)
+        scale = np.exp2(ue8m0.astype(np.float32) - 127.0)[..., None]
+        fp8 = quantize_fp8_e4m3((blks / np.where(scale > 0.0, scale, 1.0)).astype(np.float64)).reshape(rows, cols)
+        return fp8, ue8m0
+
+    glue_src = _preprocess_msl_source(INKLING2_GLUE_MSL)
+    kernels = [
+        ("ink2_gemv_bf16_f32", 128),
+        ("ink2_gemm_smallm_bf16_f32", 128),
+        ("ink2_moe_group_smallm", 128),
+        ("ink2_situ_moe_w13_nvfp4", 128),
+        ("ink2_situ_moe_w2_nvfp4", 128),
+        ("ink2_situ_moe_w13_nvfp4_grouped", 128),
+        ("ink2_situ_moe_w2_nvfp4_grouped", 128),
+        ("ink2_situ_moe_w13_mxfp8", 128),
+        ("ink2_situ_moe_w2_mxfp8", 128),
+        ("ink2_situ_moe_w13_mxfp8_grouped", 128),
+        ("ink2_situ_moe_w2_mxfp8_grouped", 128),
+        ("ink2_situ_moe_w2_reduce_bf16", 0),
+    ]
+    archive_path = tmp_path / "smallm_bench.mtl4archive"
+    compile_specs = [
+        {"name": fn, "label": fn, "source_utf8": glue_src, "include_dir": None, "req_threads_x": tx, "support_icb": False}
+        for fn, tx in kernels
+    ]
+    crucible.compile_mtl4_archive(compile_specs, str(archive_path))
+    replay = crucible.QualificationReplay.from_archive(str(archive_path))
+    pso = {
+        fn: int(replay.load_pipeline(fn, fn, tx, False)["pipeline_idx"])
+        for fn, tx in kernels
+    }
+
+    # --- Part A: Real unembed.w shape (N=201024, K=2304, 926 MB BF16) ---
+    rng = np.random.default_rng(20261216)
+    n_out, k_in, m_batch = 201024, 2304, 8
+    a_f32 = rng.normal(0.0, 0.25, size=(m_batch, k_in)).astype(np.float32)
+    a_bf16 = f32_to_bf16_u16(a_f32)
+    # Build BF16 weight matrix [201024, 2304] fast without huge FP64 peak RAM
+    b_tile = f32_to_bf16_u16(rng.normal(0.0, 0.02, size=(1024, k_in)).astype(np.float32))
+    b_bf16 = np.tile(b_tile, ((n_out + 1023) // 1024, 1))[:n_out]
+    b_bytes = np.ascontiguousarray(b_bf16).tobytes()
+
+    replay.allocate_buffer(1, a_bf16.nbytes, False)
+    replay.allocate_buffer(2, len(b_bytes), False)
+    replay.allocate_buffer(3, m_batch * n_out * 4, False)
+    replay.allocate_buffer(4, m_batch * n_out * 4, False)
+    replay.allocate_buffer(5, 256, False)
+    replay.allocate_buffer(6, 256, False)
+    replay.write_buffer(1, a_bf16.tobytes(), 0)
+    replay.write_buffer(2, b_bytes, 0)
+    replay.write_buffer(5, _pack_ink2_gemm_params(1, n_out, k_in, k_in, k_in, n_out), 0)
+    replay.write_buffer(6, _pack_ink2_gemm_params(m_batch, n_out, k_in, k_in, k_in, n_out), 0)
+
+    op_m1 = _bundle_op_to_replay_op(
+        _dispatch_op(pso["ink2_gemv_bf16_f32"], ((n_out + 3) // 4, 1, 1), (128, 1, 1), [(0, 1, 0), (1, 2, 0), (2, 3, 0), (3, 5, 0)], barrier_before=0)
+    )
+    op_m8_old = _bundle_op_to_replay_op(
+        _dispatch_op(pso["ink2_gemv_bf16_f32"], ((n_out + 3) // 4, m_batch, 1), (128, 1, 1), [(0, 1, 0), (1, 2, 0), (2, 3, 0), (3, 6, 0)], barrier_before=0)
+    )
+    op_m8_new = _bundle_op_to_replay_op(
+        _dispatch_op(pso["ink2_gemm_smallm_bf16_f32"], ((n_out + 3) // 4, 1, 1), (128, 1, 1), [(0, 1, 0), (1, 2, 0), (2, 4, 0), (3, 6, 0)], barrier_before=0)
+    )
+
+    replay.replay_program([op_m8_old], False)
+    replay.replay_program([op_m8_new], False)
+    ref_out = np.frombuffer(replay.read_buffer(3, 0, m_batch * n_out * 4), dtype=np.float32).reshape(m_batch, n_out)
+    new_out = np.frombuffer(replay.read_buffer(4, 0, m_batch * n_out * 4), dtype=np.float32).reshape(m_batch, n_out)
+    gemv_max_diff = float(np.max(np.abs(ref_out - new_out)))
+    assert gemv_max_diff < 1e-4, f"Small-M BF16 GEMV parity failed: max_abs_diff={gemv_max_diff}"
+
+    replay.register_program("gemv_m1", [op_m1])
+    replay.register_program("gemv_m8_new", [op_m8_new])
+    rep_m1 = dict(replay.benchmark_registered_program("gemv_m1", 250, 3, 10, False))
+    rep_m8 = dict(replay.benchmark_registered_program("gemv_m8_new", 250, 3, 10, False))
+    m1_ms = float(rep_m1["gpu_median_us"]) / 1000.0
+    m8_ms = float(rep_m8["gpu_median_us"]) / 1000.0
+    ratio_m8_m1 = m8_ms / max(m1_ms, 1e-6)
+    print(f"\n[Small-M BF16 GEMV N={n_out} K={k_in}] M=1 p50={m1_ms:.3f} ms, M=8 p50={m8_ms:.3f} ms, ratio={ratio_m8_m1:.2f}x, max_diff={gemv_max_diff:.2e}")
+    assert ratio_m8_m1 < 2.0, f"M=8 weight-reusing BF16 GEMV too slow vs M=1: {m8_ms:.3f}ms / {m1_ms:.3f}ms = {ratio_m8_m1:.2f}x"
+
+    # Free the 926 MB buffer by creating a fresh replay session for Part B (keeps peak RAM <= 2 GiB!)
+    del replay, b_bf16, b_bytes, ref_out, new_out
+
+    # --- Part B: Real Inkling-2-Mini expert shapes (H=2304, I=1152, top_k=8, E=32) ---
+    replay = crucible.QualificationReplay.from_archive(str(archive_path))
+    pso = {fn: int(replay.load_pipeline(fn, fn, tx, False)["pipeline_idx"]) for fn, tx in kernels}
+
+    h_dim, i_dim, e_cnt, top_k = 2304, 1152, 32, 8
+    moe_cfg = Inkling2MiniConfig(hidden_size=h_dim, intermediate_size=i_dim, n_routed_experts=e_cnt, num_experts_per_tok=top_k)
+    x_bf16 = f32_to_bf16_u16(rng.normal(0.0, 0.2, size=(m_batch, h_dim)).astype(np.float32))
+    # Realistic shared-expert routing (M=8 tokens sharing 8 active experts + partial-overlap 20-expert parity)
+    eids_shared = np.tile(np.arange(top_k, dtype=np.int32), (m_batch, 1))
+    eids_mid = np.zeros((m_batch, top_k), dtype=np.int32)
+    hot_experts = np.arange(16, dtype=np.int32)
+    for m_i in range(m_batch):
+        chosen = rng.choice(hot_experts, size=top_k - 1, replace=False)
+        eids_mid[m_i] = np.concatenate([chosen, [16 + (m_i % 4)]]).astype(np.int32)
+    ew = rng.uniform(0.5, 1.5, size=(m_batch, top_k)).astype(np.float32)
+
+    # Pack NVFP4 experts [E, 2*I, H] and [E, H, I] (compact ~145 MB)
+    w13_f32 = rng.normal(0.0, 0.04, size=(e_cnt, 2 * i_dim, h_dim)).astype(np.float32)
+    w2_f32 = rng.normal(0.0, 0.04, size=(e_cnt, h_dim, i_dim)).astype(np.float32)
+    p13, s13, o13 = _pack_nvfp4_experts_3d(w13_f32)
+    p2, s2, o2 = _pack_nvfp4_experts_3d(w2_f32)
+    k_pad_w13, k_pad_w2 = p13.shape[2] * 2, p2.shape[2] * 2
+
+    # Pack MXFP8 experts [E, 2*I, H] and [E, H, I] (~255 MB)
+    mx13_fp8, mx13_sc = _quantize_mxfp8(w13_f32.reshape(-1, h_dim))
+    mx2_fp8, mx2_sc = _quantize_mxfp8(w2_f32.reshape(-1, i_dim))
+    del w13_f32, w2_f32
+
+    bufs = {
+        1: x_bf16.tobytes(),
+        2: eids_mid.tobytes(),
+        3: ew.tobytes(),
+        4: bytes(m_batch * top_k * i_dim * 2),
+        5: bytes(m_batch * h_dim * 2),
+        6: bytes(m_batch * h_dim * 2),
+        7: bytes(m_batch * top_k * 4),
+        8: bytes(m_batch * top_k * 4),
+        9: bytes(m_batch * top_k * 8 * 4),
+        10: bytes(256),
+        11: bytes(m_batch * top_k * h_dim * 4),
+        12: p13.tobytes(),
+        13: s13.tobytes(),
+        14: o13.tobytes(),
+        15: p2.tobytes(),
+        16: s2.tobytes(),
+        17: o2.tobytes(),
+        18: _pack_ink2_situ_params(m_batch, moe_cfg, k_padded=k_pad_w13, scale_stride=k_pad_w13 // 16),
+        19: _pack_ink2_situ_params(m_batch, moe_cfg, k_padded=k_pad_w2, scale_stride=k_pad_w2 // 16),
+        20: np.ascontiguousarray(mx13_fp8).tobytes(),
+        21: np.ascontiguousarray(mx13_sc).tobytes(),
+        22: np.ascontiguousarray(mx2_fp8).tobytes(),
+        23: np.ascontiguousarray(mx2_sc).tobytes(),
+        24: _pack_ink2_situ_params(m_batch, moe_cfg, k_padded=h_dim, scale_stride=h_dim // 32),
+        25: _pack_ink2_situ_params(m_batch, moe_cfg, k_padded=i_dim, scale_stride=i_dim // 32),
+        26: _pack_ink2_situ_params(1, moe_cfg, k_padded=k_pad_w13, scale_stride=k_pad_w13 // 16),
+        27: _pack_ink2_situ_params(1, moe_cfg, k_padded=k_pad_w2, scale_stride=k_pad_w2 // 16),
+        28: _pack_ink2_situ_params(1, moe_cfg, k_padded=h_dim, scale_stride=h_dim // 32),
+        29: _pack_ink2_situ_params(1, moe_cfg, k_padded=i_dim, scale_stride=i_dim // 32),
+    }
+    for bid, data in bufs.items():
+        replay.allocate_buffer(bid, len(data), False)
+        replay.write_buffer(bid, data, 0)
+
+    def _to_f32_bf16(raw: bytes) -> np.ndarray:
+        u16 = np.frombuffer(raw, dtype=np.uint16)
+        return (u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+
+    nv_m1 = [
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_situ_moe_w13_nvfp4"], ((i_dim + 3) // 4, top_k, 1), (128, 1, 1), [(0, 1, 0), (1, 12, 0), (2, 13, 0), (3, 14, 0), (4, 2, 0), (5, 3, 0), (6, 4, 0), (7, 26, 0)], barrier_before=0)),
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_situ_moe_w2_nvfp4"], ((h_dim + 3) // 4, 1, 1), (128, 1, 1), [(0, 4, 0), (1, 15, 0), (2, 16, 0), (3, 17, 0), (4, 2, 0), (5, 5, 0), (6, 27, 0)], barrier_before=2)),
+    ]
+    nv_ungrouped = [
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_situ_moe_w13_nvfp4"], ((i_dim + 3) // 4, m_batch * top_k, 1), (128, 1, 1), [(0, 1, 0), (1, 12, 0), (2, 13, 0), (3, 14, 0), (4, 2, 0), (5, 3, 0), (6, 4, 0), (7, 18, 0)], barrier_before=0)),
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_situ_moe_w2_nvfp4"], ((h_dim + 3) // 4, m_batch, 1), (128, 1, 1), [(0, 4, 0), (1, 15, 0), (2, 16, 0), (3, 17, 0), (4, 2, 0), (5, 5, 0), (6, 19, 0)], barrier_before=2)),
+    ]
+    nv_grouped = [
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_moe_group_smallm"], (1, 1, 1), (128, 1, 1), [(0, 2, 0), (1, 7, 0), (2, 8, 0), (3, 9, 0), (4, 10, 0), (5, 18, 0)], barrier_before=0)),
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_situ_moe_w13_nvfp4_grouped"], ((i_dim + 3) // 4, m_batch * top_k, 1), (128, 1, 1), [(0, 1, 0), (1, 12, 0), (2, 13, 0), (3, 14, 0), (4, 7, 0), (5, 8, 0), (6, 9, 0), (7, 10, 0), (8, 3, 0), (9, 4, 0), (10, 18, 0)], barrier_before=2)),
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_situ_moe_w2_nvfp4_grouped"], ((h_dim + 3) // 4, m_batch * top_k, 1), (128, 1, 1), [(0, 4, 0), (1, 15, 0), (2, 16, 0), (3, 17, 0), (4, 7, 0), (5, 8, 0), (6, 9, 0), (7, 10, 0), (8, 11, 0), (9, 19, 0)], barrier_before=2)),
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_situ_moe_w2_reduce_bf16"], ((h_dim + 255) // 256, m_batch, 1), (256, 1, 1), [(0, 11, 0), (1, 2, 0), (2, 6, 0), (3, 19, 0)], barrier_before=2)),
+    ]
+    mx_m1 = [
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_situ_moe_w13_mxfp8"], ((i_dim + 3) // 4, top_k, 1), (128, 1, 1), [(0, 1, 0), (1, 20, 0), (2, 21, 0), (3, 2, 0), (4, 3, 0), (5, 4, 0), (6, 28, 0)], barrier_before=0)),
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_situ_moe_w2_mxfp8"], ((h_dim + 3) // 4, 1, 1), (128, 1, 1), [(0, 4, 0), (1, 22, 0), (2, 23, 0), (3, 2, 0), (4, 5, 0), (5, 29, 0)], barrier_before=2)),
+    ]
+    mx_ungrouped = [
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_situ_moe_w13_mxfp8"], ((i_dim + 3) // 4, m_batch * top_k, 1), (128, 1, 1), [(0, 1, 0), (1, 20, 0), (2, 21, 0), (3, 2, 0), (4, 3, 0), (5, 4, 0), (6, 24, 0)], barrier_before=0)),
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_situ_moe_w2_mxfp8"], ((h_dim + 3) // 4, m_batch, 1), (128, 1, 1), [(0, 4, 0), (1, 22, 0), (2, 23, 0), (3, 2, 0), (4, 5, 0), (5, 25, 0)], barrier_before=2)),
+    ]
+    mx_grouped = [
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_moe_group_smallm"], (1, 1, 1), (128, 1, 1), [(0, 2, 0), (1, 7, 0), (2, 8, 0), (3, 9, 0), (4, 10, 0), (5, 24, 0)], barrier_before=0)),
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_situ_moe_w13_mxfp8_grouped"], ((i_dim + 3) // 4, m_batch * top_k, 1), (128, 1, 1), [(0, 1, 0), (1, 20, 0), (2, 21, 0), (3, 7, 0), (4, 8, 0), (5, 9, 0), (6, 10, 0), (7, 3, 0), (8, 4, 0), (9, 24, 0)], barrier_before=2)),
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_situ_moe_w2_mxfp8_grouped"], ((h_dim + 3) // 4, m_batch * top_k, 1), (128, 1, 1), [(0, 4, 0), (1, 22, 0), (2, 23, 0), (3, 7, 0), (4, 8, 0), (5, 9, 0), (6, 10, 0), (7, 11, 0), (8, 25, 0)], barrier_before=2)),
+        _bundle_op_to_replay_op(_dispatch_op(pso["ink2_situ_moe_w2_reduce_bf16"], ((h_dim + 255) // 256, m_batch, 1), (256, 1, 1), [(0, 11, 0), (1, 2, 0), (2, 6, 0), (3, 25, 0)], barrier_before=2)),
+    ]
+
+    # Verify numerical parity on mixed-overlap routing (20 unique experts) AND shared-expert routing (8 unique experts)
+    for tag, eids_case in (("mid_20u", eids_mid), ("shared_8u", eids_shared)):
+        replay.write_buffer(2, eids_case.tobytes(), 0)
+        replay.replay_program(nv_ungrouped, False)
+        replay.replay_program(nv_grouped, False)
+        nv_diff = float(np.max(np.abs(_to_f32_bf16(replay.read_buffer(5, 0, m_batch * h_dim * 2)) - _to_f32_bf16(replay.read_buffer(6, 0, m_batch * h_dim * 2)))))
+        assert nv_diff < 1e-3, f"NVFP4 grouped MoE ({tag}) parity failed: max_abs_diff={nv_diff}"
+
+        replay.replay_program(mx_ungrouped, False)
+        replay.replay_program(mx_grouped, False)
+        mx_diff = float(np.max(np.abs(_to_f32_bf16(replay.read_buffer(5, 0, m_batch * h_dim * 2)) - _to_f32_bf16(replay.read_buffer(6, 0, m_batch * h_dim * 2)))))
+        assert mx_diff < 1e-3, f"MXFP8 grouped MoE ({tag}) parity failed: max_abs_diff={mx_diff}"
+
+    # Benchmark speedup on shared-expert routing (M=8 tokens sharing experts) vs 8x M=1 AND ungrouped M=8
+    replay.write_buffer(2, eids_shared.tobytes(), 0)
+    replay.register_program("nv_m1", nv_m1)
+    replay.register_program("nv_old", nv_ungrouped)
+    replay.register_program("nv_grp", nv_grouped)
+    nv_m1_ms = float(dict(replay.benchmark_registered_program("nv_m1", 250, 3, 12, False))["gpu_median_us"]) / 1000.0
+    nv_old_ms = float(dict(replay.benchmark_registered_program("nv_old", 250, 3, 12, False))["gpu_median_us"]) / 1000.0
+    nv_grp_ms = float(dict(replay.benchmark_registered_program("nv_grp", 250, 3, 12, False))["gpu_median_us"]) / 1000.0
+    nv_vs_8xm1 = (8.0 * nv_m1_ms) / max(nv_grp_ms, 1e-6)
+    nv_vs_old = nv_old_ms / max(nv_grp_ms, 1e-6)
+    print(f"[Small-M NVFP4 MoE M=8 shared] 8xM1={8*nv_m1_ms:.3f} ms, oldM8={nv_old_ms:.3f} ms, grpM8={nv_grp_ms:.3f} ms (vs 8xM1={nv_vs_8xm1:.2f}x, vs oldM8={nv_vs_old:.2f}x)")
+    assert nv_vs_8xm1 > 1.5 and nv_vs_old > 1.3, f"NVFP4 grouped MoE speedup too low: vs_8xM1={nv_vs_8xm1:.2f}x, vs_oldM8={nv_vs_old:.2f}x"
+
+    replay.register_program("mx_m1", mx_m1)
+    replay.register_program("mx_old", mx_ungrouped)
+    replay.register_program("mx_grp", mx_grouped)
+    mx_m1_ms = float(dict(replay.benchmark_registered_program("mx_m1", 250, 3, 12, False))["gpu_median_us"]) / 1000.0
+    mx_old_ms = float(dict(replay.benchmark_registered_program("mx_old", 250, 3, 12, False))["gpu_median_us"]) / 1000.0
+    mx_grp_ms = float(dict(replay.benchmark_registered_program("mx_grp", 250, 3, 12, False))["gpu_median_us"]) / 1000.0
+    mx_vs_8xm1 = (8.0 * mx_m1_ms) / max(mx_grp_ms, 1e-6)
+    mx_vs_old = mx_old_ms / max(mx_grp_ms, 1e-6)
+    print(f"[Small-M MXFP8 MoE M=8 shared] 8xM1={8*mx_m1_ms:.3f} ms, oldM8={mx_old_ms:.3f} ms, grpM8={mx_grp_ms:.3f} ms (vs 8xM1={mx_vs_8xm1:.2f}x, vs oldM8={mx_vs_old:.2f}x)")
+    assert mx_vs_8xm1 > 1.5 and mx_vs_old > 1.3, f"MXFP8 grouped MoE speedup too low: vs_8xM1={mx_vs_8xm1:.2f}x, vs_oldM8={mx_vs_old:.2f}x"
+
+
+def test_inkling2_real_mtp_safetensors_dspark_gpu_parity(tmp_path: Path) -> None:
+    """Real ``Inkling-2-Mini/mtp.safetensors`` (606 MiB) 1:1 PyTorch Hyperflare ``dspark.py`` vs Metal 4 GPU parity.
+
+    Memory-capped (<= 4 GiB): loads ONLY ``mtp.safetensors`` + ``embed.w`` + ``embed_norm`` + ``unembed.w``,
+    verifies our Metal 4 DSpark + folded Markov head logits match Hyperflare's exact ``dspark.py`` +
+    ``recurrent_proposal.py`` FP32 reference (cosine_sim > 0.999 and 7/7 matching top-1 draft tokens)!
+    """
+    ckpt_dir = Path("/Users/jg/.cache/superalloy/models/Inkling-2-Mini")
+    mtp_path = ckpt_dir / "mtp.safetensors"
+    if not mtp_path.is_file():
+        pytest.skip("Real Inkling-2-Mini/mtp.safetensors not cached locally")
+
+    import torch.nn.functional as F
+    from safetensors import safe_open
+    import grain
+    import superalloy_crucible as crucible
+    from alloys.recipes.inkling2_mini.exporter import (
+        _ParamArena,
+        _build_inkling2_draft_ctx_write_ops,
+        _build_inkling2_kernel_specs,
+        _build_inkling2_mtp_draft_ops,
+        _bundle_op_to_replay_op,
+        _compute_inkling2_scratch_layout,
+        _stream_real_mtp_weights,
+        _tensor_to_bf16_bytes,
+        _tensor_to_f32_bytes,
+    )
+    from alloys.recipes.inkling2_mini.spec import INKLING2_MINI_GEOMETRY
+
+    cfg = INKLING2_MINI_GEOMETRY
+    mtp_cfg = cfg.mtp_config
+    h = cfg.hidden_size
+    hq = mtp_cfg.num_attention_heads
+    hkv = mtp_cfg.num_key_value_heads
+    hd = mtp_cfg.head_dim
+    gqa = hq // hkv
+    num_taps = len(mtp_cfg.target_layer_ids)
+    blk = mtp_cfg.block_size
+    k_drafts = blk - 1
+    ctx_len = 4
+    anchor_tok = 42
+    anchor_pos = ctx_len
+
+    # Deterministic realistic target taps [C_ctx, num_taps, H] (BF16)
+    gen = torch.Generator().manual_seed(20261216)
+    ctx_taps_bf16 = (torch.randn((ctx_len, num_taps, h), generator=gen, dtype=torch.float32) * 0.5).to(torch.bfloat16)
+    ctx_pos = torch.arange(ctx_len, dtype=torch.long)
+
+    # 1. Exact PyTorch FP32 reference directly matching Hyperflare dspark.py + dspark_weights.py + recurrent_proposal.py
+    idx = json.loads((ckpt_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    model_shard = ckpt_dir / idx["weight_map"]["model.llm.embed.weight"]
+    with safe_open(str(model_shard), framework="pt", device="cpu") as msf:
+        embed_w = msf.get_tensor("model.llm.embed.weight")
+        embed_norm = msf.get_tensor("model.llm.embed_norm.weight")
+        unembed_w = msf.get_tensor("model.llm.unembed.weight")
+
+    def _rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+        xf = x.float()
+        return (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps) * w.float()).to(torch.bfloat16)
+
+    def _rotary(vals: torch.Tensor, pos: torch.Tensor, inv: torch.Tensor) -> torch.Tensor:
+        ang = pos.float()[:, None] * inv[None]
+        c, s = ang.cos()[:, None], ang.sin()[:, None]
+        l, r = vals.float().chunk(2, -1)
+        return torch.cat((l * c - r * s, r * c + l * s), -1).to(vals.dtype)
+
+    inv_freq = 1.0 / (mtp_cfg.rope_theta ** (torch.arange(0, hd, 2, dtype=torch.float32) / hd))
+    with safe_open(str(mtp_path), framework="pt", device="cpu") as dsf:
+        alpha = dsf.get_tensor("fuse_weight").float().softmax(-1).to(torch.bfloat16)
+        anchor_emb = _rmsnorm(embed_w[anchor_tok : anchor_tok + 1], embed_norm, mtp_cfg.rms_norm_eps)
+        mask_emb = dsf.get_tensor("mask_embed").unsqueeze(0).expand(k_drafts, -1)
+        hidden = torch.cat((anchor_emb, mask_emb), dim=0)
+        blk_pos = torch.arange(anchor_pos, anchor_pos + blk, dtype=torch.long)
+
+        for l_idx in range(mtp_cfg.num_hidden_layers):
+            sp = f"layers.{l_idx}"
+            mixed = torch.einsum("tnh,n->th", ctx_taps_bf16.float(), alpha[l_idx].float())
+            ctx_feat = _rmsnorm(mixed, dsf.get_tensor(f"{sp}.dflare_norm.weight"), mtp_cfg.rms_norm_eps)
+            k_ctx = F.linear(ctx_feat.float(), dsf.get_tensor(f"{sp}.self_attn.k_proj_ctx.weight").float()).to(torch.bfloat16).reshape(ctx_len, hkv, hd)
+            v_ctx = F.linear(ctx_feat.float(), dsf.get_tensor(f"{sp}.self_attn.v_proj_ctx.weight").float()).to(torch.bfloat16).reshape(ctx_len, hkv, hd)
+            k_ctx = _rotary(_rmsnorm(k_ctx, dsf.get_tensor(f"{sp}.self_attn.k_norm_ctx.weight"), mtp_cfg.rms_norm_eps), ctx_pos, inv_freq)
+
+            hn = _rmsnorm(hidden, dsf.get_tensor(f"{sp}.input_layernorm.weight"), mtp_cfg.rms_norm_eps)
+            q = _rotary(_rmsnorm(F.linear(hn.float(), dsf.get_tensor(f"{sp}.self_attn.q_proj.weight").float()).to(torch.bfloat16).reshape(blk, hq, hd), dsf.get_tensor(f"{sp}.self_attn.q_norm.weight"), mtp_cfg.rms_norm_eps), blk_pos, inv_freq)
+            k_blk = _rotary(_rmsnorm(F.linear(hn.float(), dsf.get_tensor(f"{sp}.self_attn.k_proj.weight").float()).to(torch.bfloat16).reshape(blk, hkv, hd), dsf.get_tensor(f"{sp}.self_attn.k_norm.weight"), mtp_cfg.rms_norm_eps), blk_pos, inv_freq)
+            v_blk = F.linear(hn.float(), dsf.get_tensor(f"{sp}.self_attn.v_proj.weight").float()).to(torch.bfloat16).reshape(blk, hkv, hd)
+
+            k_all = torch.cat((k_ctx, k_blk), dim=0).repeat_interleave(gqa, dim=1).float()
+            v_all = torch.cat((v_ctx, v_blk), dim=0).repeat_interleave(gqa, dim=1).float()
+            probs = torch.softmax(torch.einsum("thd,khd->thk", q.float(), k_all) * (hd ** -0.5), dim=-1)
+            attn_out = torch.einsum("thk,khd->thd", probs, v_all).reshape(blk, hq * hd).to(torch.bfloat16)
+            hidden = (hidden.float() + F.linear(attn_out.float(), dsf.get_tensor(f"{sp}.self_attn.o_proj.weight").float())).to(torch.bfloat16)
+
+            hp = _rmsnorm(hidden, dsf.get_tensor(f"{sp}.post_attention_layernorm.weight"), mtp_cfg.rms_norm_eps)
+            g_act = F.silu(F.linear(hp.float(), dsf.get_tensor(f"{sp}.mlp.gate_proj.weight").float())) * F.linear(hp.float(), dsf.get_tensor(f"{sp}.mlp.up_proj.weight").float())
+            hidden = (hidden.float() + F.linear(g_act.to(torch.bfloat16).float(), dsf.get_tensor(f"{sp}.mlp.down_proj.weight").float())).to(torch.bfloat16)
+
+        draft_h = _rmsnorm(hidden, dsf.get_tensor("norm.weight"), mtp_cfg.rms_norm_eps)
+        base_logits = F.linear(draft_h[1:].float(), unembed_w.float())
+
+        rnn_mixed = torch.einsum("tnh,n->th", ctx_taps_bf16[-1:].float(), alpha[-1].float())
+        rnn_ctx = _rmsnorm(rnn_mixed, dsf.get_tensor("markov_head.dflare_norm.weight"), mtp_cfg.rms_norm_eps)[0]
+        markov_w1 = dsf.get_tensor("markov_head.markov_w1.weight")
+        rnn_proj_w = dsf.get_tensor("markov_head.rnn_proj.weight").float()
+        rnn_proj_b = dsf.get_tensor("markov_head.rnn_proj.bias").float()
+        hid_out_w = dsf.get_tensor("markov_head.hidden_out.weight").float()
+        hid_out_b = dsf.get_tensor("markov_head.hidden_out.bias").float()
+
+        rnn_state = torch.zeros((mtp_cfg.markov_rank,), dtype=torch.float32)
+        prev_tok = anchor_tok
+        ref_tokens: list[int] = []
+        ref_logits_list: list[np.ndarray] = []
+        for s in range(k_drafts):
+            # Exact Hyperflare dspark_weights.py column order: [state, prev_emb, draft_h[s+1], rnn_ctx]
+            inp = torch.cat((rnn_state, markov_w1[prev_tok].float(), draft_h[s + 1].float(), rnn_ctx.float()), dim=-1)
+            raw = F.linear(inp, rnn_proj_w, rnn_proj_b)
+            g_r, c_r, o_r = raw.chunk(3, dim=-1)
+            gate = torch.sigmoid(g_r)
+            rnn_state = gate * rnn_state + (1.0 - gate) * torch.tanh(c_r)
+            latent = torch.tanh(o_r).to(torch.bfloat16)
+            delta_h = F.linear(latent.float(), hid_out_w, hid_out_b)
+            corr = F.linear(delta_h, unembed_w.float())
+            comb = base_logits[s] + corr
+            capped = 30.0 * torch.tanh(comb / 30.0)
+            valid = capped[: cfg.unpadded_vocab_size].numpy()
+            prev_tok = int(np.argmax(valid))
+            ref_tokens.append(prev_tok)
+            ref_logits_list.append(valid)
+
+    # 2. Metal 4 GPU execution using our EXACT exporter pipeline (_stream_real_mtp_weights + draft_ctx_write + mtp_draft_ops)
+    compile_specs, pipeline_specs = _build_inkling2_kernel_specs(include_m3_grain=False)
+    archive_path = tmp_path / "real_mtp_dspark.mtl4archive"
+    crucible.compile_mtl4_archive(compile_specs, str(archive_path))
+    replay = crucible.QualificationReplay.from_archive(str(archive_path))
+    pso_map = {
+        s["archive_label"]: int(replay.load_pipeline(s["fn_name"], s["archive_label"], int(s["req_threads_x"]), False)["pipeline_idx"])
+        for s in pipeline_specs
+    }
+
+    alloc_ids: dict[str, int] = {}
+    next_id = 1
+
+    def _alloc(name: str, data: bytes) -> int:
+        nonlocal next_id
+        aid = next_id
+        next_id += 1
+        alloc_ids[name] = aid
+        replay.allocate_buffer(aid, max(len(data), 256), False)
+        replay.write_buffer(aid, data, 0)
+        return aid
+
+    _alloc("embed.w", _tensor_to_bf16_bytes(embed_w))
+    _alloc("embed_norm", _tensor_to_f32_bytes(embed_norm))
+    _alloc("unembed.w", _tensor_to_bf16_bytes(unembed_w))
+    del embed_w, embed_norm, unembed_w
+
+    _stream_real_mtp_weights(ckpt_dir, cfg, _alloc)
+
+    draft_kv_caps = [64, 64, 64]
+    for l_idx, dcap in enumerate(draft_kv_caps):
+        dbytes = dcap * hkv * hd * 2
+        _alloc(f"draft.kv.L{l_idx}.k", bytes(dbytes))
+        _alloc(f"draft.kv.L{l_idx}.v", bytes(dbytes))
+
+    scratch_layout, scratch_bytes = _compute_inkling2_scratch_layout(cfg, max_m=8, speculative_method="mtp")
+    _alloc("scratch_arena", bytes(scratch_bytes))
+    _alloc("abi.input_token_ids", np.array([anchor_tok] + [0] * 7, dtype=np.int32).tobytes())
+    _alloc("abi.input_positions", np.array([0, 1, 2, 3, -1, -1, -1, -1], dtype=np.int32).tobytes())
+    _alloc("ring.accepted_count", np.array([ctx_len], dtype=np.uint32).tobytes())
+    _alloc("ring.draft_counts", np.array([k_drafts], dtype=np.uint32).tobytes())
+    _alloc("ring.base_positions", np.array([anchor_pos], dtype=np.int32).tobytes())
+    _alloc("ring.draft_tokens", bytes(k_drafts * 4))
+    _alloc("ring.draft_probs", bytes(k_drafts * 4))
+    _alloc(
+        "ring.verify_params",
+        grain.pack_ring_verify_params(1, k_drafts, cfg.ring_entries, cfg.vocab_size, cfg.unpadded_vocab_size, 0.0, 0, 1.0, 0, cfg.vocab_size, 4),
+    )
+
+    # Write spec_cand_taps [num_taps, ctx_len, H] and draft_ctx_taps [num_taps, H] (last committed token)
+    cand_taps = ctx_taps_bf16.permute(1, 0, 2).contiguous()  # [num_taps, ctx_len, H]
+    replay.write_buffer(alloc_ids["scratch_arena"], _tensor_to_bf16_bytes(cand_taps), scratch_layout["spec_cand_taps"])
+    replay.write_buffer(alloc_ids["scratch_arena"], _tensor_to_bf16_bytes(ctx_taps_bf16[-1]), scratch_layout["draft_ctx_taps"])
+
+    param_arena = _ParamArena()
+    param_aid = next_id
+    next_id += 1
+    alloc_ids["params.table"] = param_aid
+
+    ctx_write_ops = _build_inkling2_draft_ctx_write_ops(
+        spec_mode="mtp",
+        m=ctx_len,
+        cfg=cfg,
+        alloc_ids=alloc_ids,
+        param_arena=param_arena,
+        pso_map=pso_map,
+        scratch_layout=scratch_layout,
+        draft_kv_caps=draft_kv_caps,
+        use_accepted_count=False,
+    )
+    draft_ops = _build_inkling2_mtp_draft_ops(
+        cfg=cfg,
+        alloc_ids=alloc_ids,
+        param_arena=param_arena,
+        pso_map=pso_map,
+        scratch_layout=scratch_layout,
+        draft_kv_caps=draft_kv_caps,
+    )
+    param_bytes = param_arena.finish_16k()
+    replay.allocate_buffer(param_aid, len(param_bytes), False)
+    replay.write_buffer(param_aid, param_bytes, 0)
+
+    replay.replay_program([_bundle_op_to_replay_op(op) for op in ctx_write_ops], False)
+    draft_replay_ops = [_bundle_op_to_replay_op(op) for op in draft_ops]
+    replay.replay_program(draft_replay_ops, False)
+
+    gpu_tokens = np.frombuffer(replay.read_buffer(alloc_ids["ring.draft_tokens"], 0, k_drafts * 4), dtype=np.int32).tolist()
+    gpu_logits = np.frombuffer(
+        replay.read_buffer(alloc_ids["scratch_arena"], scratch_layout["draft_logits_f32"], k_drafts * cfg.vocab_size * 4),
+        dtype=np.float32,
+    ).reshape(k_drafts, cfg.vocab_size)
+
+    cos_sims: list[float] = []
+    for s in range(k_drafts):
+        r = ref_logits_list[s].astype(np.float64)
+        g = gpu_logits[s, : cfg.unpadded_vocab_size].astype(np.float64)
+        cos = float(np.dot(r, g) / (np.linalg.norm(r) * np.linalg.norm(g)))
+        cos_sims.append(cos)
+
+    replay.register_program("real_mtp_draft", draft_replay_ops)
+    bench = dict(replay.benchmark_registered_program("real_mtp_draft", 250, 2, 5, False))
+    draft_ms = float(bench["gpu_median_us"]) / 1000.0
+    print(
+        f"\n[Real mtp.safetensors DSpark GPU Parity] min_cos={min(cos_sims):.6f} "
+        f"ref_toks={ref_tokens} gpu_toks={gpu_tokens} draft_p50={draft_ms:.2f} ms"
+    )
+    assert min(cos_sims) > 0.999, f"Real mtp.safetensors cosine_sim below 0.999: {cos_sims}"
+    assert gpu_tokens == ref_tokens, f"Real mtp.safetensors top-1 mismatch: gpu={gpu_tokens} vs ref={ref_tokens}"
+
+
+def test_inkling2_grammar_mask_gpu_enforcement(tmp_path: Path) -> None:
+    """Verify ``abi.grammar_mask`` strictly constrains ``philox_sample_f32`` in ``terminal_prefill`` & ``decode_b1``."""
+    cfg = make_seeded_inkling2_smoke_config()
+    ref = make_seeded_inkling2_reference(cfg, seed=20261216, dtype=torch.float32)
+    bundle = export_inkling2_mini_ingot(
+        output_path=tmp_path / "ink2_grammar_test.safetensors",
+        arm_name="bf16",
+        speculative_method="none",
+        config=cfg,
+        reference_model=ref,
+        max_active=2,
+        kv_cap=64,
+        num_state_rows=6,
+        max_scratch_tokens=16,
+    )
+    runner = Inkling2MiniMetalRunner(bundle)
+    aid = runner.alloc_ids
+    mask_words = (cfg.vocab_size + 31) // 32
+
+    def _build_mask(allowed_ids: list[int]) -> bytes:
+        words = np.zeros((mask_words,), dtype=np.uint32)
+        for tid in allowed_ids:
+            words[tid >> 5] |= np.uint32(1 << (tid & 31))
+        return words.tobytes()
+
+    # 1. Run unconstrained terminal_prefill to find raw argmax token
+    runner.replay.write_buffer(aid["abi.request_slots"], np.array([1, 0], dtype=np.int32).tobytes(), 0)
+    runner.replay.write_buffer(aid["abi.request_gens"], np.array([1, 0], dtype=np.int64).tobytes(), 0)
+    runner.replay.write_buffer(aid["abi.query_lengths"], np.array([4, 0], dtype=np.int32).tobytes(), 0)
+    runner.replay.write_buffer(aid["abi.prompt_tokens"], np.array([3, 7, 11, 5] + [0] * 12, dtype=np.int32).tobytes(), 0)
+    runner.replay.write_buffer(aid["abi.prompt_positions"], np.array([0, 1, 2, 3] + [-1] * 12, dtype=np.int32).tobytes(), 0)
+    runner.replay.write_buffer(aid["abi.consumed_tokens"], np.array([0, 0], dtype=np.int64).tobytes(), 0)
+    runner.replay.write_buffer(aid["abi.sampling_params"], struct.pack("<6f2I", 0.01, 1.0, 0.0, 1.0, 0.0, 0.0, 0, 24), 0)
+    runner.replay.replay_program(runner._prog_ops["terminal_prefill_16"], True)
+    unconstrained_tok = int(np.frombuffer(runner.replay.read_buffer(aid["abi.sampled_tokens"], 0, 4), dtype=np.int32)[0])
+    prefill_logits = np.frombuffer(runner.replay.read_buffer(aid["abi.logits_out"], 0, cfg.vocab_size * 4), dtype=np.float32).copy()
+
+    # 2. Pick 3 allowed tokens strictly excluding unconstrained_tok and re-run terminal_prefill
+    allowed = [t for t in (17, 42, 99, 123) if t != unconstrained_tok][:3]
+    expected_tok = max(allowed, key=lambda t: float(prefill_logits[t]))
+    runner.clear_kv_and_state()
+    runner.replay.write_buffer(aid["abi.grammar_mask"], _build_mask(allowed), 0)
+    runner.replay.replay_program(runner._prog_ops["terminal_prefill_16"], True)
+    masked_pre_tok = int(np.frombuffer(runner.replay.read_buffer(aid["abi.sampled_tokens"], 0, 4), dtype=np.int32)[0])
+    assert masked_pre_tok in allowed and masked_pre_tok == expected_tok, (
+        f"terminal_prefill grammar mask violation: got {masked_pre_tok}, expected {expected_tok} from {allowed}"
+    )
+
+    # 3. Verify decode_b1 strictly enforces a different grammar mask (disallowing unconstrained decode argmax)
+    runner.replay.write_buffer(aid["abi.decode_tokens"], np.array([masked_pre_tok, 0], dtype=np.int32).tobytes(), 0)
+    runner.replay.write_buffer(aid["abi.decode_positions"], np.array([4, -1], dtype=np.int32).tobytes(), 0)
+    runner.replay.write_buffer(aid["abi.consumed_tokens"], np.array([4, 0], dtype=np.int64).tobytes(), 0)
+    runner.replay.write_buffer(aid["abi.grammar_mask"], bytes([0xFF] * (mask_words * 4)), 0)
+    runner.replay.replay_program(runner._prog_ops["decode_b1"], True)
+    unconstrained_dec = int(np.frombuffer(runner.replay.read_buffer(aid["abi.sampled_tokens"], 0, 4), dtype=np.int32)[0])
+    dec_logits = np.frombuffer(runner.replay.read_buffer(aid["abi.logits_out"], 0, cfg.vocab_size * 4), dtype=np.float32).copy()
+
+    allowed_dec = [t for t in (13, 55, 88, 150) if t != unconstrained_dec][:3]
+    expected_dec = max(allowed_dec, key=lambda t: float(dec_logits[t]))
+    # Replay same decode step from clean prefix with strict grammar mask
+    runner.clear_kv_and_state()
+    runner.replay.write_buffer(aid["abi.grammar_mask"], _build_mask(allowed), 0)
+    runner.replay.replay_program(runner._prog_ops["terminal_prefill_16"], True)
+    runner.replay.write_buffer(aid["abi.grammar_mask"], _build_mask(allowed_dec), 0)
+    runner.replay.replay_program(runner._prog_ops["decode_b1"], True)
+    masked_dec_tok = int(np.frombuffer(runner.replay.read_buffer(aid["abi.sampled_tokens"], 0, 4), dtype=np.int32)[0])
+    assert masked_dec_tok in allowed_dec and masked_dec_tok == expected_dec, (
+        f"decode_b1 grammar mask violation: got {masked_dec_tok}, expected {expected_dec} from {allowed_dec}"
+    )

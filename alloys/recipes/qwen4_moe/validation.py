@@ -20,12 +20,15 @@ Enforces every Rung 2 ``Qwen/Qwen4-35B-A3B`` contract:
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+from safetensors import safe_open
 
 from alloys.recipes.qwen3_dense.validation import (
     ConfigValidationError,
@@ -37,7 +40,9 @@ from alloys.recipes.qwen4_moe.spec import (
     QWEN4_35B_A3B_GEOMETRY,
     VALID_GDN_STATE_PRECISIONS,
     VALID_QWEN4_LAYER_TYPES,
+    Qwen4Dflash2Config,
     Qwen4MoeConfig,
+    Qwen4MtpConfig,
     default_qwen4_layer_types,
 )
 
@@ -107,47 +112,65 @@ def validate_qwen4_moe_config(
         )
 
     architectures = config_dict.get("architectures")
+    allowed_archs = {"Qwen4MoeForCausalLM", "Qwen4MoeForConditionalGeneration"}
     if architectures is not None:
         if (
             not isinstance(architectures, (list, tuple))
-            or "Qwen4MoeForCausalLM" not in architectures
+            or not any(a in allowed_archs for a in architectures)
         ):
             raise ConfigValidationError(
-                f"qwen4_moe requires 'Qwen4MoeForCausalLM' in architectures, got {architectures!r}"
+                f"qwen4_moe requires 'Qwen4MoeForCausalLM' or 'Qwen4MoeForConditionalGeneration' "
+                f"in architectures, got {architectures!r}"
             )
 
-    required_int_fields = (
-        "num_hidden_layers",
-        "hidden_size",
-        "intermediate_size",
-        "num_local_experts",
-        "num_experts_per_tok",
-        "num_attention_heads",
-        "num_key_value_heads",
-        "head_dim",
-        "vocab_size",
+    # Support both flat config.json dicts and real HF nested text_config (nvidia/Qwen4-35B-A3B-NVFP4)
+    text_cfg: Mapping[str, Any] = (
+        config_dict["text_config"]
+        if isinstance(config_dict.get("text_config"), Mapping)
+        else config_dict
     )
-    missing = [k for k in required_int_fields if k not in config_dict]
+
+    def _lookup_alias(*keys: str) -> tuple[bool, Any]:
+        for k in keys:
+            if k in text_cfg:
+                return True, text_cfg[k]
+            if k in config_dict:
+                return True, config_dict[k]
+        return False, None
+
+    required_field_groups: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("num_hidden_layers", ("num_hidden_layers",)),
+        ("hidden_size", ("hidden_size",)),
+        ("intermediate_size", ("intermediate_size", "moe_intermediate_size")),
+        ("num_local_experts", ("num_local_experts", "num_experts")),
+        ("num_experts_per_tok", ("num_experts_per_tok",)),
+        ("num_attention_heads", ("num_attention_heads",)),
+        ("num_key_value_heads", ("num_key_value_heads",)),
+        ("head_dim", ("head_dim",)),
+        ("vocab_size", ("vocab_size",)),
+    )
+    missing = [name for name, aliases in required_field_groups if not _lookup_alias(*aliases)[0]]
     if missing:
         raise ConfigValidationError(f"Missing required qwen4_moe config.json fields: {missing}")
 
-    def _req_pos_int(key: str) -> int:
-        val = config_dict[key]
+    def _req_pos_int(name: str, *aliases: str) -> int:
+        found, val = _lookup_alias(*aliases)
+        assert found
         if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
             raise ConfigValidationError(
-                f"Config field {key!r} must be a positive int, got {val!r}"
+                f"Config field {name!r} must be a positive int, got {val!r}"
             )
         return val
 
-    num_hidden_layers = _req_pos_int("num_hidden_layers")
-    hidden_size = _req_pos_int("hidden_size")
-    intermediate_size = _req_pos_int("intermediate_size")
-    num_local_experts = _req_pos_int("num_local_experts")
-    num_experts_per_tok = _req_pos_int("num_experts_per_tok")
-    num_attention_heads = _req_pos_int("num_attention_heads")
-    num_key_value_heads = _req_pos_int("num_key_value_heads")
-    head_dim = _req_pos_int("head_dim")
-    vocab_size = _req_pos_int("vocab_size")
+    num_hidden_layers = _req_pos_int("num_hidden_layers", "num_hidden_layers")
+    hidden_size = _req_pos_int("hidden_size", "hidden_size")
+    intermediate_size = _req_pos_int("intermediate_size", "intermediate_size", "moe_intermediate_size")
+    num_local_experts = _req_pos_int("num_local_experts", "num_local_experts", "num_experts")
+    num_experts_per_tok = _req_pos_int("num_experts_per_tok", "num_experts_per_tok")
+    num_attention_heads = _req_pos_int("num_attention_heads", "num_attention_heads")
+    num_key_value_heads = _req_pos_int("num_key_value_heads", "num_key_value_heads")
+    head_dim = _req_pos_int("head_dim", "head_dim")
+    vocab_size = _req_pos_int("vocab_size", "vocab_size")
 
     if num_experts_per_tok > num_local_experts:
         raise ConfigValidationError(
@@ -166,9 +189,8 @@ def validate_qwen4_moe_config(
     if head_dim % 16 != 0:
         raise ConfigValidationError(f"QSA 4o6kv requires head_dim % 16 == 0, got {head_dim}")
 
-    shared_intermediate = int(
-        config_dict.get("shared_expert_intermediate_size", 2 * intermediate_size)
-    )
+    has_sh, sh_raw = _lookup_alias("shared_expert_intermediate_size")
+    shared_intermediate = int(sh_raw) if has_sh and sh_raw is not None else 2 * intermediate_size
     for dim_name, dim_val in (
         ("hidden_size", hidden_size),
         ("intermediate_size", intermediate_size),
@@ -179,22 +201,32 @@ def validate_qwen4_moe_config(
                 f"Metal 4 contract requires {dim_name} % 32 == 0, got {dim_val}"
             )
 
-    num_hc_streams = int(config_dict.get("num_hc_streams", 4))
+    has_hc, hc_raw = _lookup_alias("num_hc_streams", "hc_count")
+    num_hc_streams = int(hc_raw) if has_hc and hc_raw is not None else 4
     if require_4stream_hc and num_hc_streams != 4:
         raise ConfigValidationError(
             f"Qwen4 requires 4-stream Hyper-Connections (num_hc_streams == 4), got {num_hc_streams}"
         )
 
-    gdn_ratio = int(config_dict.get("gdn_ratio", 3))
+    has_gr, gr_raw = _lookup_alias("gdn_ratio")
+    has_fi, fi_raw = _lookup_alias("full_attention_interval")
+    gdn_ratio = int(gr_raw) if has_gr and gr_raw is not None else (int(fi_raw) - 1 if has_fi and fi_raw is not None else 3)
     if require_3_to_1_hybrid and gdn_ratio != 3:
         raise ConfigValidationError(
             f"Qwen4 requires 3:1 GDN+QSA hybrid cadence (gdn_ratio == 3), got {gdn_ratio}"
         )
 
-    raw_state_prec = config_dict.get("gdn_state_precision", "fp32")
-    gdn_state_precision = validate_gdn_state_precision(str(raw_state_prec))
+    has_sp, raw_state_prec = _lookup_alias("gdn_state_precision", "mamba_ssm_dtype")
+    if not has_sp or raw_state_prec is None:
+        raw_state_prec = "fp32"
+    state_prec_norm = str(raw_state_prec).strip().lower()
+    if state_prec_norm in ("float32", "fp32"):
+        state_prec_norm = "fp32"
+    elif state_prec_norm in ("bfloat16", "bf16"):
+        state_prec_norm = "bf16"
+    gdn_state_precision = validate_gdn_state_precision(state_prec_norm)
 
-    raw_layer_types = config_dict.get("layer_types")
+    _, raw_layer_types = _lookup_alias("layer_types")
     if raw_layer_types is None:
         if num_hidden_layers % (gdn_ratio + 1) != 0:
             raise ConfigValidationError(
@@ -240,21 +272,58 @@ def validate_qwen4_moe_config(
                     f"got {layer_types[:8]!r}"
                 )
 
-    num_gdn_heads = int(config_dict.get("num_gdn_heads", 32))
-    gdn_key_dim = int(config_dict.get("gdn_key_dim", 128))
-    gdn_value_dim = int(config_dict.get("gdn_value_dim", 128))
-    gdn_conv_kernel = int(config_dict.get("gdn_conv_kernel", 4))
-    qsa_top_k_pages = int(config_dict.get("qsa_top_k_pages", 32))
-    qsa_indexer_bytes_per_tok = int(config_dict.get("qsa_indexer_bytes_per_tok", 64))
-    has_qsa_output_gate = bool(config_dict.get("has_qsa_output_gate", True))
-    ple_vocab_size = int(config_dict.get("ple_vocab_size", 10_000_000))
-    ple_dim = int(config_dict.get("ple_dim", hidden_size))
-    ple_layer_index = int(config_dict.get("ple_layer_index", min(2, num_hidden_layers - 1)))
-    rms_norm_eps = float(config_dict.get("rms_norm_eps", 1e-6))
-    rope_theta = float(config_dict.get("rope_theta", 1_000_000.0))
-    max_position_embeddings = int(config_dict.get("max_position_embeddings", 262_144))
-    mtp_vision_params = int(config_dict.get("mtp_vision_params", 1_500_000_000))
-    tie_word_embeddings = bool(config_dict.get("tie_word_embeddings", False))
+    def _opt_int(default: int, *aliases: str) -> int:
+        found, val = _lookup_alias(*aliases)
+        return int(val) if found and val is not None else default
+
+    def _opt_float(default: float, *aliases: str) -> float:
+        found, val = _lookup_alias(*aliases)
+        return float(val) if found and val is not None else default
+
+    num_gdn_heads = _opt_int(32, "num_gdn_heads", "linear_num_value_heads")
+    has_gkh, raw_gkh = _lookup_alias("num_gdn_key_heads", "linear_num_key_heads")
+    num_gdn_key_heads = int(raw_gkh) if has_gkh and raw_gkh is not None else None
+    gdn_key_dim = _opt_int(128, "gdn_key_dim", "linear_key_head_dim")
+    gdn_value_dim = _opt_int(128, "gdn_value_dim", "linear_value_head_dim")
+    gdn_conv_kernel = _opt_int(4, "gdn_conv_kernel", "linear_conv_kernel_dim")
+    has_gdt, raw_gdt = _lookup_alias("gdn_output_gate_type", "output_gate_type")
+    gdn_output_gate_type = (
+        str(raw_gdt).strip().lower() if has_gdt and raw_gdt is not None else "silu"
+    )
+    hc_lowrank = _opt_int(0, "hc_lowrank")
+    qsa_top_k_pages = _opt_int(32, "qsa_top_k_pages")
+    qsa_indexer_bytes_per_tok = _opt_int(64, "qsa_indexer_bytes_per_tok")
+    has_og, og_raw = _lookup_alias("has_qsa_output_gate")
+    has_qsa_output_gate = bool(og_raw) if has_og and og_raw is not None else True
+    ple_vocab_size = _opt_int(10_000_000, "ple_vocab_size", "ngram_vocab_size_base")
+    ple_dim = _opt_int(hidden_size, "ple_dim", "ple_embed_dim")
+    has_pl, pl_ids = _lookup_alias("ple_layer_ids")
+    # Qwen4 config.json `ple_layer_ids` is 1-based (`[2]` -> 0-based `layers.1.ple` per Hyperflare `ple.py`).
+    default_ple_idx = (
+        max(0, int(pl_ids[0]) - 1)
+        if (has_pl and isinstance(pl_ids, (list, tuple)) and pl_ids)
+        else min(2, num_hidden_layers - 1)
+    )
+    ple_layer_index = _opt_int(default_ple_idx, "ple_layer_index")
+    ple_conv_kernel_size = _opt_int(4, "ple_conv_kernel_size")
+    ple_ngram_size = _opt_int(3, "ngram_size")
+    ple_heads_per_ngram = _opt_int(8, "heads_per_ngram")
+    has_eos, raw_eos = _lookup_alias("eos_token_id")
+    if has_eos and raw_eos is not None:
+        eos_token_id = int(raw_eos[0] if isinstance(raw_eos, (list, tuple)) else raw_eos)
+    else:
+        eos_token_id = 248_044
+    rms_norm_eps = _opt_float(1e-6, "rms_norm_eps")
+    rope_params = text_cfg.get("rope_parameters") if isinstance(text_cfg.get("rope_parameters"), Mapping) else {}
+    rope_theta = _opt_float(float(rope_params.get("rope_theta", 1_000_000.0)), "rope_theta")
+    partial_rotary_factor = _opt_float(
+        float(rope_params.get("partial_rotary_factor", 1.0)), "partial_rotary_factor"
+    )
+    max_position_embeddings = _opt_int(262_144, "max_position_embeddings")
+    mtp_vision_params = _opt_int(1_500_000_000, "mtp_vision_params")
+    _, tie_raw = _lookup_alias("tie_word_embeddings")
+    tie_word_embeddings = bool(tie_raw) if tie_raw is not None else False
+    resolved_arch = str(architectures[0]) if isinstance(architectures, (list, tuple)) and architectures else "Qwen4MoeForCausalLM"
 
     if context_limit > max_position_embeddings:
         raise ConfigValidationError(
@@ -262,6 +331,7 @@ def validate_qwen4_moe_config(
         )
 
     cfg = Qwen4MoeConfig(
+        architecture=resolved_arch,
         num_hidden_layers=num_hidden_layers,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
@@ -276,14 +346,22 @@ def validate_qwen4_moe_config(
         qsa_indexer_bytes_per_tok=qsa_indexer_bytes_per_tok,
         has_qsa_output_gate=has_qsa_output_gate,
         num_gdn_heads=num_gdn_heads,
+        num_gdn_key_heads=num_gdn_key_heads,
         gdn_key_dim=gdn_key_dim,
         gdn_value_dim=gdn_value_dim,
         gdn_conv_kernel=gdn_conv_kernel,
         gdn_ratio=gdn_ratio,
         gdn_state_precision=gdn_state_precision,
+        gdn_output_gate_type=gdn_output_gate_type,
+        hc_lowrank=hc_lowrank,
+        partial_rotary_factor=partial_rotary_factor,
         ple_vocab_size=ple_vocab_size,
         ple_dim=ple_dim,
         ple_layer_index=ple_layer_index,
+        ple_conv_kernel_size=ple_conv_kernel_size,
+        ple_ngram_size=ple_ngram_size,
+        ple_heads_per_ngram=ple_heads_per_ngram,
+        eos_token_id=eos_token_id,
         vocab_size=vocab_size,
         rms_norm_eps=rms_norm_eps,
         rope_theta=rope_theta,
@@ -532,6 +610,380 @@ def validate_duo_sidecar_compatibility(
     )
 
 
+# ---------------------------------------------------------------------------
+# Real nvidia/Qwen4-35B-A3B-NVFP4 + RadixArk/Qwen4-35B-A3B-Dflash2 Validators
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedQwen4Nvfp4Checkpoint:
+    """Validated metadata summary for a real ``Qwen4-35B-A3B-NVFP4`` (or QAD MIXED_PRECISION) checkpoint."""
+
+    checkpoint_dir: Path
+    config: Qwen4MoeConfig
+    mtp_config: Qwen4MtpConfig | None
+    indexed_tensor_count: int
+    shard_files: tuple[str, ...]
+    shards_present_on_disk: bool
+    num_gdn_layers: int
+    num_qsa_layers: int
+    ple_shard_count: int
+    has_mtp_weights: bool
+    mtp_tensor_count: int
+    tokenizer_path: Path | None
+    chat_template_path: Path | None
+    quant_algo: str = "NVFP4"
+    mxfp8_linear_count: int = 0
+    ple_format: str = "fp8_e4m3"
+    mtp_expert_format: str = "none"
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedQwen4Dflash2Checkpoint:
+    """Validated metadata summary for a ``RadixArk/Qwen4-35B-A3B-Dflash2`` draft checkpoint."""
+
+    draft_dir: Path
+    config: Qwen4Dflash2Config
+    tensor_count: int
+    weights_file: Path
+
+
+def validate_qwen4_nvfp4_checkpoint(
+    checkpoint_dir: str | Path,
+    *,
+    require_shards_present: bool = False,
+    context_limit: int = 32_768,
+) -> ValidatedQwen4Nvfp4Checkpoint:
+    """Validate real ``nvidia/Qwen4-35B-A3B-NVFP4`` checkpoint layout & quant metadata."""
+    cdir = Path(checkpoint_dir)
+    if not cdir.is_dir():
+        raise ConfigValidationError(f"Qwen4-NVFP4 checkpoint directory does not exist: {cdir}")
+    cfg_path = cdir / "config.json"
+    idx_path = cdir / "model.safetensors.index.json"
+    if not cfg_path.is_file():
+        raise ConfigValidationError(f"Missing config.json in {cdir}")
+    if not idx_path.is_file():
+        raise ConfigValidationError(f"Missing model.safetensors.index.json in {cdir}")
+
+    raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg = validate_qwen4_moe_config(raw_cfg, context_limit=context_limit)
+
+    idx_json = json.loads(idx_path.read_text(encoding="utf-8"))
+    weight_map = idx_json.get("weight_map")
+    if not isinstance(weight_map, Mapping) or not weight_map:
+        raise ConfigValidationError(f"Empty or invalid weight_map in {idx_path}")
+
+    shard_files = tuple(sorted(set(str(v) for v in weight_map.values())))
+    shards_present = all((cdir / s).is_file() for s in shard_files)
+    if require_shards_present and not shards_present:
+        missing_sh = [s for s in shard_files if not (cdir / s).is_file()]
+        raise ConfigValidationError(f"Missing Qwen4-NVFP4 weight shards on disk: {missing_sh}")
+
+    # Verify required global tensors
+    for req_k in (
+        "model.language_model.embed_tokens.weight",
+        "lm_head.weight",
+        "model.language_model.hyper_connection_mixer.hc_norm.weight",
+    ):
+        if req_k not in weight_map:
+            raise ConfigValidationError(f"Qwen4-NVFP4 index missing required tensor {req_k!r}")
+
+    # Verify all 30 GDN + 10 QSA + 4-stream HC + NVFP4 routed expert schemas
+    for l_idx in range(cfg.num_hidden_layers):
+        lp = f"model.language_model.layers.{l_idx}"
+        if cfg.is_qsa_layer(l_idx):
+            for suffix in (
+                "self_attn.q_proj.weight",
+                "self_attn.k_proj.weight",
+                "self_attn.v_proj.weight",
+                "self_attn.o_proj.weight",
+                "self_attn.indexer.index_qk_proj.weight",
+            ):
+                k = f"{lp}.{suffix}"
+                if k not in weight_map:
+                    raise ConfigValidationError(f"Missing QSA tensor {k!r} in index")
+        else:
+            for suffix in (
+                "linear_attn.in_proj_qkv.weight",
+                "linear_attn.in_proj_z.weight",
+                "linear_attn.in_proj_a.weight",
+                "linear_attn.in_proj_b.weight",
+                "linear_attn.out_proj.weight",
+                "linear_attn.conv1d.weight",
+                "linear_attn.A_log",
+            ):
+                k = f"{lp}.{suffix}"
+                if k not in weight_map:
+                    raise ConfigValidationError(f"Missing GDN tensor {k!r} in index")
+
+        # 4-stream hyper_connection + router + sample expert NVFP4 triplet check
+        for hc_sub in ("attn_hyper_connection", "mlp_hyper_connection"):
+            if f"{lp}.{hc_sub}.hc_norm.weight" not in weight_map:
+                raise ConfigValidationError(f"Missing 4-stream HC tensor {lp}.{hc_sub}.hc_norm.weight")
+        if f"{lp}.mlp.gate.weight" not in weight_map:
+            raise ConfigValidationError(f"Missing MoE router {lp}.mlp.gate.weight")
+
+        # Verify expert 0 and last expert have NVFP4 weight + weight_scale + weight_scale_2
+        for e_chk in (0, cfg.num_local_experts - 1):
+            for proj in ("gate_proj", "up_proj", "down_proj"):
+                for suf in ("weight", "weight_scale", "weight_scale_2"):
+                    ek = f"{lp}.mlp.experts.{e_chk}.{proj}.{suf}"
+                    if ek not in weight_map:
+                        raise ConfigValidationError(f"Missing NVFP4 expert tensor {ek!r}")
+
+    # Count PLE ngram_embedding shards & detect FP8 vs NVFP4 PLE format
+    ple_prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_"
+    ple_shards = [k for k in weight_map if k.startswith(ple_prefix) and k.endswith(".weight")]
+    if ple_shards:
+        first_ple_scale = f"{ple_prefix}0.weight_scale"
+        if first_ple_scale in weight_map:
+            ple_format = "nvfp4"
+            if "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale_2" not in weight_map:
+                raise ConfigValidationError(
+                    "NVFP4 PLE shards detected but missing 'ngram_embedding.weight_scale_2'"
+                )
+        else:
+            ple_format = "fp8_e4m3"
+    else:
+        ple_format = "none"
+
+    # Detect quant_algo (NVFP4 vs MIXED_PRECISION QAD) and count MXFP8 linears
+    quant_algo = "NVFP4"
+    qcfg_path = cdir / "hf_quant_config.json"
+    if qcfg_path.is_file():
+        qcfg_raw = json.loads(qcfg_path.read_text(encoding="utf-8"))
+        q_node = qcfg_raw.get("quantization", qcfg_raw)
+        if isinstance(q_node, Mapping) and q_node.get("quant_algo"):
+            quant_algo = str(q_node["quant_algo"])
+    elif isinstance(raw_cfg.get("quantization_config"), Mapping):
+        qc = raw_cfg["quantization_config"]
+        if qc.get("quant_algo"):
+            quant_algo = str(qc["quant_algo"])
+
+    mxfp8_linear_count = sum(
+        1
+        for k in weight_map
+        if k.endswith(".weight")
+        and f"{k[:-7]}.weight_scale" in weight_map
+        and f"{k[:-7]}.weight_scale_2" not in weight_map
+        and ".ngram_embedding.shard_" not in k
+    )
+
+    # Validate built-in mtp.* tensors if present (supports both stacked BF16 & per-expert NVFP4 MTP)
+    mtp_keys = [k for k in weight_map if k.startswith("mtp.")]
+    has_mtp = len(mtp_keys) > 0
+    mtp_cfg: Qwen4MtpConfig | None = None
+    mtp_expert_format = "none"
+    if has_mtp:
+        for req_mtp in (
+            "mtp.fc_embedding.weight",
+            "mtp.fc_hidden.weight",
+            "mtp.pre_fc_norm_embedding.weight",
+            "mtp.pre_fc_norm_hidden.weight",
+            "mtp.layers.0.self_attn.q_proj.weight",
+        ):
+            if req_mtp not in weight_map:
+                raise ConfigValidationError(f"Incomplete built-in mtp.* head: missing {req_mtp!r}")
+        if "mtp.layers.0.mlp.experts.0.gate_proj.weight" in weight_map:
+            mtp_expert_format = "nvfp4_per_expert"
+            for e_chk in (0, cfg.num_local_experts - 1):
+                for proj in ("gate_proj", "up_proj", "down_proj"):
+                    for suf in ("weight", "weight_scale", "weight_scale_2"):
+                        ek = f"mtp.layers.0.mlp.experts.{e_chk}.{proj}.{suf}"
+                        if ek not in weight_map:
+                            raise ConfigValidationError(f"Missing NVFP4 MTP expert tensor {ek!r}")
+        elif "mtp.layers.0.mlp.experts.gate_up_proj" in weight_map:
+            mtp_expert_format = "bf16_stacked"
+        text_cfg = raw_cfg.get("text_config", raw_cfg)
+        raw_mtp = text_cfg.get("mtp") if isinstance(text_cfg, Mapping) else None
+        mtp_rope = float(raw_mtp.get("rope_theta", cfg.rope_theta)) if isinstance(raw_mtp, Mapping) else cfg.rope_theta
+        mtp_cfg = Qwen4MtpConfig(
+            hidden_size=cfg.hidden_size,
+            num_attention_heads=cfg.num_attention_heads,
+            num_key_value_heads=cfg.num_key_value_heads,
+            head_dim=cfg.head_dim,
+            intermediate_size=cfg.intermediate_size,
+            shared_expert_intermediate_size=cfg.shared_expert_intermediate_size,
+            num_local_experts=cfg.num_local_experts,
+            num_experts_per_tok=cfg.num_experts_per_tok,
+            num_hc_streams=cfg.num_hc_streams,
+            rms_norm_eps=cfg.rms_norm_eps,
+            rope_theta=mtp_rope,
+        )
+
+    # Locate tokenizer.json / chat_template.jinja in root or tokenizer-compat/
+    tok_path: Path | None = None
+    for cand in (cdir / "tokenizer.json", cdir / "tokenizer-compat" / "tokenizer.json"):
+        if cand.is_file():
+            tok_path = cand
+            break
+    ct_path: Path | None = None
+    for cand in (cdir / "chat_template.jinja", cdir / "tokenizer-compat" / "chat_template.jinja"):
+        if cand.is_file():
+            ct_path = cand
+            break
+
+    return ValidatedQwen4Nvfp4Checkpoint(
+        checkpoint_dir=cdir,
+        config=cfg,
+        mtp_config=mtp_cfg,
+        indexed_tensor_count=len(weight_map),
+        shard_files=shard_files,
+        shards_present_on_disk=shards_present,
+        num_gdn_layers=cfg.num_gdn_layers,
+        num_qsa_layers=cfg.num_qsa_layers,
+        ple_shard_count=len(ple_shards),
+        has_mtp_weights=has_mtp,
+        mtp_tensor_count=len(mtp_keys),
+        tokenizer_path=tok_path,
+        chat_template_path=ct_path,
+        quant_algo=quant_algo,
+        mxfp8_linear_count=mxfp8_linear_count,
+        ple_format=ple_format,
+        mtp_expert_format=mtp_expert_format,
+    )
+
+
+def validate_qwen4_dflash2_config(
+    config_dict: Mapping[str, Any],
+    *,
+    target_config: Qwen4MoeConfig | None = None,
+) -> Qwen4Dflash2Config:
+    """Strictly validate ``RadixArk/Qwen4-35B-A3B-Dflash2`` ``config.json``."""
+    archs = config_dict.get("architectures")
+    if archs is not None and "DFlash2DraftModel" not in archs:
+        raise ConfigValidationError(
+            f"Qwen4 DFlash2 draft requires 'DFlash2DraftModel' in architectures, got {archs!r}"
+        )
+    df = config_dict.get("dflash_config")
+    if not isinstance(df, Mapping):
+        raise ConfigValidationError("Qwen4 DFlash2 config.json missing 'dflash_config' mapping")
+
+    hidden_size = int(config_dict["hidden_size"])
+    num_hidden_layers = int(config_dict["num_hidden_layers"])
+    num_attention_heads = int(config_dict["num_attention_heads"])
+    num_key_value_heads = int(config_dict["num_key_value_heads"])
+    head_dim = int(config_dict["head_dim"])
+    intermediate_size = int(config_dict["intermediate_size"])
+    vocab_size = int(config_dict["vocab_size"])
+    sliding_window = int(config_dict.get("sliding_window", 2048))
+    rms_norm_eps = float(config_dict.get("rms_norm_eps", 1e-6))
+    rope_theta = float(config_dict.get("rope_theta", 10_000_000.0))
+    block_size = int(df.get("block_size", config_dict.get("block_size", 8)))
+    mask_token_id = int(df["mask_token_id"])
+    target_layer_ids = tuple(int(x) for x in df["target_layer_ids"])
+    conv_kernel_size = int(df.get("conv_kernel_size", 2))
+    conv_group_size = int(df.get("conv_group_size", 16))
+    selector_rank = int(df.get("selector_rank", 256))
+    selector_top_k = int(df.get("selector_top_k", 16))
+    raw_sc = df.get("final_logit_softcapping")
+    final_logit_softcapping = None if raw_sc is None else float(raw_sc)
+    has_embed_tokens = bool(config_dict.get("has_embed_tokens", False))
+
+    cfg = Qwen4Dflash2Config(
+        hidden_size=hidden_size,
+        num_hidden_layers=num_hidden_layers,
+        num_attention_heads=num_attention_heads,
+        num_key_value_heads=num_key_value_heads,
+        head_dim=head_dim,
+        intermediate_size=intermediate_size,
+        vocab_size=vocab_size,
+        sliding_window=sliding_window,
+        rms_norm_eps=rms_norm_eps,
+        rope_theta=rope_theta,
+        block_size=block_size,
+        mask_token_id=mask_token_id,
+        target_layer_ids=target_layer_ids,
+        conv_kernel_size=conv_kernel_size,
+        conv_group_size=conv_group_size,
+        selector_rank=selector_rank,
+        selector_top_k=selector_top_k,
+        final_logit_softcapping=final_logit_softcapping,
+        has_embed_tokens=has_embed_tokens,
+    )
+
+    if target_config is not None:
+        if cfg.hidden_size != target_config.hidden_size:
+            raise ConfigValidationError(
+                f"DFlash2 hidden_size ({cfg.hidden_size}) != target hidden_size ({target_config.hidden_size})"
+            )
+        if cfg.vocab_size != target_config.vocab_size:
+            raise ConfigValidationError(
+                f"DFlash2 vocab_size ({cfg.vocab_size}) != target vocab_size ({target_config.vocab_size})"
+            )
+        for tid in cfg.target_layer_ids:
+            if not (0 <= tid < target_config.num_hidden_layers):
+                raise ConfigValidationError(
+                    f"DFlash2 target_layer_id {tid} out of target layer range [0, {target_config.num_hidden_layers})"
+                )
+
+    return cfg
+
+
+def validate_qwen4_dflash2_checkpoint(
+    draft_dir: str | Path,
+    *,
+    target_config: Qwen4MoeConfig | None = None,
+) -> ValidatedQwen4Dflash2Checkpoint:
+    """Validate ``RadixArk/Qwen4-35B-A3B-Dflash2`` draft directory & safetensors schema."""
+    ddir = Path(draft_dir)
+    if not ddir.is_dir():
+        raise ConfigValidationError(f"Qwen4 DFlash2 draft directory does not exist: {ddir}")
+    cfg_path = ddir / "config.json"
+    if not cfg_path.is_file():
+        raise ConfigValidationError(f"Missing config.json in {ddir}")
+    raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg = validate_qwen4_dflash2_config(raw_cfg, target_config=target_config)
+
+    weights_file = ddir / "model.safetensors"
+    if not weights_file.is_file():
+        st_files = sorted(ddir.glob("*.safetensors"))
+        if not st_files:
+            raise ConfigValidationError(f"No .safetensors files found in {ddir}")
+        weights_file = st_files[0]
+
+    with safe_open(weights_file, framework="pt", device="cpu") as f:
+        keys = set(f.keys())
+        fc_slice = f.get_slice("fc.weight") if "fc.weight" in keys else None
+        if fc_slice is None:
+            raise ConfigValidationError(f"Qwen4 DFlash2 weights missing 'fc.weight' in {weights_file}")
+        expected_fc_cols = len(cfg.target_layer_ids) * cfg.hidden_size
+        if tuple(fc_slice.get_shape()) != (cfg.hidden_size, expected_fc_cols):
+            raise ConfigValidationError(
+                f"DFlash2 fc.weight shape {fc_slice.get_shape()} != ({cfg.hidden_size}, {expected_fc_cols})"
+            )
+
+    for req_k in (
+        "hidden_norm.weight",
+        "norm.weight",
+        "candidate_selector.hidden_projection.weight",
+        "candidate_selector.predecessor_codebook",
+        "candidate_selector.successor_codebook",
+    ):
+        if req_k not in keys:
+            raise ConfigValidationError(f"Qwen4 DFlash2 weights missing required tensor {req_k!r}")
+    for l_idx in range(cfg.num_hidden_layers):
+        for suf in (
+            "self_attn.q_proj.weight",
+            "self_attn.k_proj.weight",
+            "self_attn.v_proj.weight",
+            "self_attn.o_proj.weight",
+            "mlp.gate_proj.weight",
+            "mlp.up_proj.weight",
+            "mlp.down_proj.weight",
+        ):
+            k = f"layers.{l_idx}.{suf}"
+            if k not in keys:
+                raise ConfigValidationError(f"Qwen4 DFlash2 weights missing layer tensor {k!r}")
+
+    return ValidatedQwen4Dflash2Checkpoint(
+        draft_dir=ddir,
+        config=cfg,
+        tensor_count=len(keys),
+        weights_file=weights_file,
+    )
+
+
 __all__ = [
     "ALLOWED_QWEN4_STEERING_TARGETS",
     "FORBIDDEN_STEERING_TARGET_SUBSTRINGS",
@@ -541,9 +993,14 @@ __all__ = [
     "QuantContractError",
     "StrideContractError",
     "ValidatedDuoSidecarSummary",
+    "ValidatedQwen4Dflash2Checkpoint",
+    "ValidatedQwen4Nvfp4Checkpoint",
     "prerotate_duo_basis_fp64",
     "validate_duo_sidecar_compatibility",
     "validate_gdn_state_precision",
+    "validate_qwen4_dflash2_checkpoint",
+    "validate_qwen4_dflash2_config",
     "validate_qwen4_moe_config",
+    "validate_qwen4_nvfp4_checkpoint",
     "validate_steering_target_module",
 ]

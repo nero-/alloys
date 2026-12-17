@@ -34,34 +34,10 @@ from alloys.recipes._types import (
     align_up,
 )
 from alloys.recipes.gpt_oss.spec import GPT_OSS_RECIPE
+from alloys.recipes.inkling2_mini.spec import INKLING2_MINI_RECIPE
 from alloys.recipes.qwen3_dense.spec import QWEN3_DENSE_RECIPE
 from alloys.recipes.qwen3_5_gdn.reference import QWEN3_5_GDN_RECIPE
 from alloys.recipes.qwen4_moe.spec import QWEN4_MOE_RECIPE
-
-# Metadata-only planned stubs for Stage 2 architecture matching (PLAN.md §6).
-# Strictly ``RecipeStatus.PLANNED`` with ``implemented_module=None`` — no fake
-# forward paths or stubbed kernel dispatches.
-
-_PLANNED_INKLING2_RECIPE = RecipeDeclaration(
-    name="inkling2",
-    stage="stage2",
-    milestone="M3",
-    status=RecipeStatus.PLANNED,
-    model_types=("inkling2",),
-    architectures=("Inkling2ForCausalLM",),
-    canonical_model_id="Inkling-2-Mini",
-    default_sampling=DefaultSamplingParameters(
-        temperature=0.7,
-        top_p=0.95,
-        top_k=40,
-        temperature_bounds=SamplingBound(0.01, 2.0),
-        top_p_bounds=SamplingBound(0.01, 1.0),
-        source="Planned Stage 2 metadata stub (Inkling-2-Mini defaults; not yet implemented)",
-    ),
-    quant_arms=(),
-    implemented_module=None,
-    notes="Planned M3 Stage 2 target: looped-core 6..17x3, rotated ring verify, SiTU, sconv, attn_res, DFlash2.",
-)
 
 
 OFFICIAL_RECIPES: tuple[RecipeDeclaration, ...] = (
@@ -69,7 +45,7 @@ OFFICIAL_RECIPES: tuple[RecipeDeclaration, ...] = (
     QWEN3_5_GDN_RECIPE,
     GPT_OSS_RECIPE,
     QWEN4_MOE_RECIPE,
-    _PLANNED_INKLING2_RECIPE,
+    INKLING2_MINI_RECIPE,
 )
 
 IMPLEMENTED_RECIPES: tuple[RecipeDeclaration, ...] = tuple(
@@ -131,6 +107,7 @@ __all__ = [
     "HASH_BLOCK_TOKENS",
     "IMPLEMENTED_RECIPES",
     "INGOT_PAGE_ALIGN_BYTES",
+    "INKLING2_MINI_RECIPE",
     "KvCachePrecision",
     "METAL4_STRIDE_ALIGN_BYTES",
     "OFFICIAL_RECIPES",

@@ -57,15 +57,24 @@ RUNG2_COMPLETION_TOKEN_CAPACITY_T: int = 8
 RUNG2_PREFILL_CHUNK_SIZE: int = 2048
 RUNG2_DEFAULT_SNAPSHOT_ROWS: int = 16
 RUNG2_SSD_PLE_RESIDENCY_LIMIT_BYTES: int = 22 * (1024**3)  # <= 22 GiB SSD PLE target
+RUNG2_SSD_PLE_SPEC_RESIDENCY_LIMIT_BYTES: int = 26 * (1024**3)  # <= 26 GiB SSD PLE + speculator target
 RUNG2_UMA_PLE_RESIDENCY_LIMIT_BYTES: int = 33 * (1024**3)  # <= 33 GiB UMA (+PLE) target
 RUNG2_DEV_CAP_BYTES: int = 40 * (1024**3)  # <= 40 GiB M5 Pro 64 GB dev cap
 RUNG2_4O6KV_MAX_BYTES_PER_TOK: float = 6.5 * 1024.0  # <= 6.5 KiB/tok (exact: 6.25 KiB/tok)
+PROGRAM_KIND_SPECULATIVE: int = 8
+RUNG2_MAX_DRAFT_TOKENS: int = 7
+RUNG2_VERIFY_WIDTH: int = 8
+RUNG2_MTP_DRAFT_TOKENS: int = 3
+RUNG2_MTP_VERIFY_WIDTH: int = 4
+RUNG2_LIVE_PREFILL_CAP: int = 128
 
+VALUE_SOURCE_SPECULATIVE_PREFIX_LIMIT: int = 19
 VALUE_SOURCE_CORE_PARAMETER: int = 43
 
 VALID_GDN_STATE_PRECISIONS: frozenset[str] = frozenset({"fp32", "bf16"})
 VALID_QWEN4_LAYER_TYPES: frozenset[str] = frozenset({"gdn", "qsa"})
 VALID_PLE_MODES: frozenset[str] = frozenset({"ssd", "uma"})
+VALID_QWEN4_SPECULATIVE_METHODS: frozenset[str] = frozenset({"none", "mtp", "dflash2"})
 
 # Whitelisted jmni-cortex / WARMIND / Flare DUO steering sidecar metadata formats (report.md §4.1).
 ALLOWED_DUO_SIDECAR_FORMATS: frozenset[str] = frozenset(
@@ -174,14 +183,23 @@ class Qwen4MoeConfig:
     qsa_indexer_bytes_per_tok: int = 64  # Compressed QSA indexer: 64 B/tok/QSA-layer -> 0.625 KiB/tok across 10L
     has_qsa_output_gate: bool = True
     num_gdn_heads: int = 32
+    num_gdn_key_heads: int | None = None
     gdn_key_dim: int = 128
     gdn_value_dim: int = 128
     gdn_conv_kernel: int = 4
     gdn_ratio: int = 3
     gdn_state_precision: str = "fp32"
+    gdn_output_gate_type: str = "silu"
+    hc_lowrank: int = 0
+    partial_rotary_factor: float = 1.0
     ple_vocab_size: int = 10_000_000
     ple_dim: int = 2048
     ple_layer_index: int = 2
+    ple_conv_kernel_size: int = 4
+    ple_conv_dilation: int = 3
+    ple_ngram_size: int = 3
+    ple_heads_per_ngram: int = 8
+    eos_token_id: int = 248_044
     vocab_size: int = 248_320
     rms_norm_eps: float = 1e-6
     rope_theta: float = 1_000_000.0
@@ -235,6 +253,22 @@ class Qwen4MoeConfig:
             )
         if self.num_gdn_heads <= 0 or self.gdn_key_dim <= 0 or self.gdn_value_dim <= 0:
             raise ValueError("GDN head count and key/value dims must be positive")
+        if self.num_gdn_key_heads is not None:
+            if self.num_gdn_key_heads <= 0 or self.num_gdn_heads % self.num_gdn_key_heads != 0:
+                raise ValueError(
+                    f"num_gdn_heads ({self.num_gdn_heads}) must be divisible by "
+                    f"num_gdn_key_heads ({self.num_gdn_key_heads})"
+                )
+        if self.gdn_output_gate_type not in ("silu", "sigmoid"):
+            raise ValueError(
+                f"gdn_output_gate_type must be 'silu' or 'sigmoid', got {self.gdn_output_gate_type!r}"
+            )
+        if self.hc_lowrank < 0:
+            raise ValueError(f"hc_lowrank must be >= 0, got {self.hc_lowrank}")
+        if not (0.0 < self.partial_rotary_factor <= 1.0):
+            raise ValueError(
+                f"partial_rotary_factor must be in (0, 1], got {self.partial_rotary_factor}"
+            )
         if self.gdn_conv_kernel < 0:
             raise ValueError(f"gdn_conv_kernel must be >= 0, got {self.gdn_conv_kernel}")
         if self.gdn_ratio <= 0:
@@ -309,12 +343,21 @@ class Qwen4MoeConfig:
         return self.num_gdn_heads * self.gdn_value_dim
 
     @property
+    def effective_gdn_key_heads(self) -> int:
+        return self.num_gdn_key_heads if self.num_gdn_key_heads is not None else self.num_gdn_heads
+
+    @property
     def gdn_key_total_dim(self) -> int:
-        return self.num_gdn_heads * self.gdn_key_dim
+        return self.effective_gdn_key_heads * self.gdn_key_dim
 
     @property
     def gdn_qkv_out_features(self) -> int:
-        return self.num_gdn_heads * (2 * self.gdn_key_dim + self.gdn_value_dim)
+        return 2 * self.gdn_key_total_dim + self.gdn_value_total_dim
+
+    @property
+    def qsa_rotary_dim(self) -> int:
+        rot = int(round(self.head_dim * self.partial_rotary_factor))
+        return max(2, rot - (rot % 2))
 
     def is_qsa_layer(self, layer_idx: int) -> bool:
         if not (0 <= layer_idx < self.num_hidden_layers):
@@ -417,6 +460,112 @@ class Qwen4MoeConfig:
 
 
 QWEN4_35B_A3B_GEOMETRY = Qwen4MoeConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class Qwen4MtpConfig:
+    """Built-in 1-layer ``mtp.*`` speculative head for ``nvidia/Qwen4-35B-A3B-NVFP4``."""
+
+    num_hidden_layers: int = 1
+    hidden_size: int = 2048
+    num_attention_heads: int = 16
+    num_key_value_heads: int = 2
+    head_dim: int = 256
+    intermediate_size: int = 512
+    shared_expert_intermediate_size: int = 512
+    num_local_experts: int = 256
+    num_experts_per_tok: int = 8
+    num_hc_streams: int = 4
+    hc_lowrank: int = 256
+    rms_norm_eps: float = 1e-6
+    rope_theta: float = 10_000_000.0
+    block_size: int = 8
+    layer_types: tuple[str, ...] = ("qsa",)
+    use_dedicated_embeddings: bool = False
+
+    def __post_init__(self) -> None:
+        if self.num_hidden_layers <= 0:
+            raise ValueError(f"Qwen4MtpConfig.num_hidden_layers must be > 0, got {self.num_hidden_layers}")
+        if self.block_size < 2 or self.block_size > RUNG2_VERIFY_WIDTH:
+            raise ValueError(f"Qwen4MtpConfig.block_size must be in [2, {RUNG2_VERIFY_WIDTH}], got {self.block_size}")
+        if len(self.layer_types) != self.num_hidden_layers:
+            raise ValueError("Qwen4MtpConfig.layer_types length must match num_hidden_layers")
+
+    @property
+    def max_draft_tokens(self) -> int:
+        return self.block_size - 1
+
+    @property
+    def total_params_estimate(self) -> int:
+        h = self.hidden_size
+        # feedback projections + 1 QSA layer + 256 experts + shared + 4-stream HC
+        fb = 2 * h * h + 2 * h
+        qsa = (2 * self.num_attention_heads * self.head_dim + 2 * self.num_key_value_heads * self.head_dim) * h + h * (self.num_attention_heads * self.head_dim)
+        experts = self.num_local_experts * 3 * h * self.intermediate_size
+        shared = 3 * h * self.shared_expert_intermediate_size
+        return self.num_hidden_layers * (fb + qsa + experts + shared)
+
+
+@dataclass(frozen=True, slots=True)
+class Qwen4Dflash2Config:
+    """Exact ``RadixArk/Qwen4-35B-A3B-Dflash2`` 5-layer sliding-window draft config."""
+
+    hidden_size: int = 2048
+    num_hidden_layers: int = 5
+    num_attention_heads: int = 16
+    num_key_value_heads: int = 2
+    head_dim: int = 128
+    intermediate_size: int = 6144
+    vocab_size: int = 248_320
+    sliding_window: int = 2048
+    rms_norm_eps: float = 1e-6
+    rope_theta: float = 10_000_000.0
+    block_size: int = 8
+    mask_token_id: int = 248_077
+    target_layer_ids: tuple[int, ...] = (19, 23, 27, 31, 35)
+    conv_kernel_size: int = 2
+    conv_group_size: int = 16
+    selector_rank: int = 256
+    selector_top_k: int = 16
+    final_logit_softcapping: float | None = None
+    has_embed_tokens: bool = False
+    embed_norm: bool = False
+
+    def __post_init__(self) -> None:
+        if self.num_hidden_layers <= 0:
+            raise ValueError("Qwen4Dflash2Config.num_hidden_layers must be > 0")
+        if self.block_size < 2 or self.block_size > RUNG2_VERIFY_WIDTH:
+            raise ValueError(f"Qwen4Dflash2Config.block_size must be in [2, {RUNG2_VERIFY_WIDTH}], got {self.block_size}")
+        if not self.target_layer_ids:
+            raise ValueError("Qwen4Dflash2Config.target_layer_ids must be non-empty")
+        if self.selector_rank <= 0 or self.selector_top_k <= 0:
+            raise ValueError("selector_rank and selector_top_k must be > 0")
+        if self.conv_kernel_size <= 0 or self.conv_group_size <= 0:
+            raise ValueError("conv_kernel_size and conv_group_size must be > 0")
+        if not (0 <= self.mask_token_id < self.vocab_size):
+            raise ValueError(f"mask_token_id ({self.mask_token_id}) out of vocab range [0, {self.vocab_size})")
+
+    @property
+    def max_draft_tokens(self) -> int:
+        return self.block_size - 1
+
+    @property
+    def total_params_estimate(self) -> int:
+        h = self.hidden_size
+        q_dim = self.num_attention_heads * self.head_dim
+        kv_dim = self.num_key_value_heads * self.head_dim
+        per_layer = (q_dim + 2 * kv_dim) * h + h * q_dim + 3 * h * self.intermediate_size
+        fc = h * (len(self.target_layer_ids) * h)
+        selector = self.selector_rank * h + 2 * self.vocab_size * self.selector_rank
+        return self.num_hidden_layers * per_layer + fc + selector
+
+    @property
+    def bf16_weights_bytes(self) -> int:
+        return align_up(self.total_params_estimate * 2, INGOT_PAGE_ALIGN_BYTES)
+
+
+QWEN4_MTP_DEFAULT = Qwen4MtpConfig()
+QWEN4_DFLASH2_DEFAULT = Qwen4Dflash2Config()
 
 
 # Verified Qwen/Qwen4-35B-A3B model-card sampling defaults (never read from generation_config.json).
@@ -533,7 +682,7 @@ QWEN4_MOE_RECIPE = RecipeDeclaration(
     milestone="M2",
     status=RecipeStatus.IMPLEMENTED,
     model_types=("qwen4_moe",),
-    architectures=("Qwen4MoeForCausalLM",),
+    architectures=("Qwen4MoeForCausalLM", "Qwen4MoeForConditionalGeneration"),
     canonical_model_id="Qwen/Qwen4-35B-A3B",
     default_sampling=QWEN4_35B_A3B_DEFAULT_SAMPLING,
     quant_arms=QWEN4_MOE_ARMS,
@@ -819,13 +968,30 @@ def build_qwen4_continuation_layout(
             ),
         )
         if config.gdn_conv_kernel > 0:
-            conv_bytes = config.gdn_conv_kernel * config.hidden_size * 4
+            conv_bytes = max(
+                config.gdn_conv_kernel * config.hidden_size * 4,
+                config.gdn_qkv_out_features * max(config.gdn_conv_kernel - 1, 1) * 2,
+            )
             _add(
                 f"gdn_conv_L{layer_idx}",
                 conv_bytes,
-                "fp32",
-                f"Layer {layer_idx} GDN short-conv history fp32[{config.gdn_conv_kernel},{config.hidden_size}]",
+                "bf16",
+                f"Layer {layer_idx} GDN short-conv history bf16[{config.gdn_qkv_out_features},{max(config.gdn_conv_kernel - 1, 1)}]",
             )
+    if config.hc_lowrank > 0 and config.ple_conv_kernel_size > 1:
+        ple_state_len = config.ple_conv_dilation * (config.ple_conv_kernel_size - 1)
+        _add(
+            f"ple_conv_L{config.ple_layer_index}",
+            config.num_hc_streams * config.hidden_size * ple_state_len * 2,
+            "bf16",
+            f"Layer {config.ple_layer_index} PLE dilated-conv history bf16[{config.num_hc_streams * config.hidden_size},{ple_state_len}]",
+        )
+        _add(
+            "ple_token_history",
+            16,
+            "i64[2]",
+            "Layer 1 PLE preceding 2 token IDs for n-gram hashing",
+        )
 
     row_bytes = align_up(cur, CONTINUATION_ALIGN_BYTES)
     return ContinuationLayoutSpec(
@@ -938,6 +1104,8 @@ class Qwen4MemoryBudget:
     continuation_pool_bytes: int
     retained_storage_bytes: int
     scratch_arena_bytes: int
+    speculative_method: str = "none"
+    draft_weights_bytes: int = 0
 
     @property
     def core_weights_bytes(self) -> int:
@@ -945,7 +1113,7 @@ class Qwen4MemoryBudget:
 
     @property
     def total_weights_bytes(self) -> int:
-        return self.core_weights_bytes + self.ple_resident_bytes + self.sidecar_bytes
+        return self.core_weights_bytes + self.ple_resident_bytes + self.sidecar_bytes + self.draft_weights_bytes
 
     @property
     def total_serving_bytes(self) -> int:
@@ -980,6 +1148,10 @@ class Qwen4MemoryBudget:
     @property
     def fits_ssd_ple_22gib_ceiling(self) -> bool:
         return self.total_serving_bytes <= RUNG2_SSD_PLE_RESIDENCY_LIMIT_BYTES
+
+    @property
+    def fits_ssd_ple_26gib_ceiling(self) -> bool:
+        return self.total_serving_bytes <= RUNG2_SSD_PLE_SPEC_RESIDENCY_LIMIT_BYTES
 
     @property
     def fits_uma_ple_33gib_ceiling(self) -> bool:
@@ -1017,17 +1189,25 @@ def estimate_qwen4_memory_budget(
     max_active: int = RUNG2_MAX_ACTIVE,
     snapshot_rows: int = 4,
     include_duo_sidecar: bool = True,
+    speculative_method: str = "none",
+    dflash2_config: Qwen4Dflash2Config = QWEN4_DFLASH2_DEFAULT,
 ) -> Qwen4MemoryBudget:
     """Compute exact M5 Pro 64 GB / M5 Ultra residency for ``Qwen/Qwen4-35B-A3B``.
 
     Matches ``report.md §1.3``:
-    - ``ple_mode="ssd"``: ``~20.2–21.5 GiB`` total serving residency (``<= 22 GiB``)
+    - ``ple_mode="ssd"``: ``~20.2–21.5 GiB`` baseline (``<= 22 GiB``), ``<= 26 GiB`` with ``mtp`` / ``dflash2``
     - ``ple_mode="uma"``: ``~30.0–32.2 GiB`` total serving residency (``<= 33 GiB``)
     - ``kv_precision="4o6"``: exact ``6.25 KiB/tok`` (``0.78 GiB @ 128k``, ``1.56 GiB @ 256k``)
     """
     mode = ple_mode.strip().lower()
     if mode not in VALID_PLE_MODES:
         raise ValueError(f"Unsupported ple_mode {ple_mode!r}; expected one of {sorted(VALID_PLE_MODES)}")
+    spec_mode = speculative_method.strip().lower()
+    if spec_mode not in VALID_QWEN4_SPECULATIVE_METHODS:
+        raise ValueError(
+            f"Unsupported speculative_method {speculative_method!r}; "
+            f"expected one of {sorted(VALID_QWEN4_SPECULATIVE_METHODS)}"
+        )
 
     resolved_arm = QWEN4_MOE_RECIPE.get_arm(arm) if isinstance(arm, str) else arm
     resolved_kv = resolve_qwen4_kv_precision(resolved_arm, kv_precision)
@@ -1119,6 +1299,16 @@ def estimate_qwen4_memory_budget(
         INGOT_PAGE_ALIGN_BYTES,
     )
 
+    draft_weights_bytes = 0
+    if spec_mode == "dflash2":
+        draft_weights_bytes = dflash2_config.bf16_weights_bytes
+    elif spec_mode == "mtp":
+        # Built-in mtp.* head (1 QSA+MoE layer, NVFP4 experts + BF16 dense; ~500 MiB)
+        draft_weights_bytes = align_up(
+            int(round(QWEN4_MTP_DEFAULT.total_params_estimate * 4.5 / 8.0)),
+            INGOT_PAGE_ALIGN_BYTES,
+        )
+
     return Qwen4MemoryBudget(
         arm_name=resolved_arm.name,
         ple_mode=mode,
@@ -1135,6 +1325,8 @@ def estimate_qwen4_memory_budget(
         continuation_pool_bytes=continuation_pool_bytes,
         retained_storage_bytes=retained_storage_bytes,
         scratch_arena_bytes=scratch_arena_bytes,
+        speculative_method=spec_mode,
+        draft_weights_bytes=draft_weights_bytes,
     )
 
 
@@ -1144,10 +1336,13 @@ __all__ = [
     "ARM_QWEN4_MXFP4",
     "ARM_QWEN4_NVFP4",
     "ARM_QWEN4_PQA8",
+    "PROGRAM_KIND_SPECULATIVE",
     "QWEN4_35B_A3B_DEFAULT_SAMPLING",
     "QWEN4_35B_A3B_GEOMETRY",
+    "QWEN4_DFLASH2_DEFAULT",
     "QWEN4_MOE_ARMS",
     "QWEN4_MOE_RECIPE",
+    "QWEN4_MTP_DEFAULT",
     "QWEN4_STEERING_SCALE_CORE_PARAM",
     "RUNG2_4O6KV_MAX_BYTES_PER_TOK",
     "RUNG2_COMPLETION_CAPACITY_C",
@@ -1155,16 +1350,22 @@ __all__ = [
     "RUNG2_DEFAULT_SNAPSHOT_ROWS",
     "RUNG2_DEV_CAP_BYTES",
     "RUNG2_MAX_ACTIVE",
+    "RUNG2_MAX_DRAFT_TOKENS",
     "RUNG2_PREFILL_CHUNK_SIZE",
     "RUNG2_SSD_PLE_RESIDENCY_LIMIT_BYTES",
+    "RUNG2_SSD_PLE_SPEC_RESIDENCY_LIMIT_BYTES",
     "RUNG2_UMA_PLE_RESIDENCY_LIMIT_BYTES",
+    "RUNG2_VERIFY_WIDTH",
     "VALID_GDN_STATE_PRECISIONS",
     "VALID_PLE_MODES",
     "VALID_QWEN4_LAYER_TYPES",
+    "VALID_QWEN4_SPECULATIVE_METHODS",
     "VALUE_SOURCE_CORE_PARAMETER",
     "CoreParameterSpec",
+    "Qwen4Dflash2Config",
     "Qwen4MemoryBudget",
     "Qwen4MoeConfig",
+    "Qwen4MtpConfig",
     "build_qwen4_cache_geometry",
     "build_qwen4_continuation_layout",
     "build_qwen4_program_catalog",

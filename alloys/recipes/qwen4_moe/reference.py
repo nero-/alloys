@@ -37,7 +37,9 @@ from safetensors.numpy import save_file as safetensors_save_np
 
 from alloys.recipes.qwen4_moe.spec import (
     ALLOWED_DUO_SIDECAR_FORMATS,
+    Qwen4Dflash2Config,
     Qwen4MoeConfig,
+    Qwen4MtpConfig,
 )
 from alloys.recipes.qwen4_moe.validation import (
     DuoSidecarCompatibilityError,
@@ -1104,19 +1106,424 @@ def verify_qwen4_needle_retrieval(
     }
 
 
+# ---------------------------------------------------------------------------
+# Built-in Qwen4 MTP (1-layer QSA+MoE+4-stream HC) & RadixArk DFlash2 References
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Qwen4MtpWeights:
+    """Weights for the built-in 1-layer ``mtp.*`` speculative head in ``Qwen4-35B-A3B-NVFP4``."""
+
+    pre_fc_norm_embedding: torch.Tensor  # [H]
+    pre_fc_norm_hidden: torch.Tensor     # [H]
+    fc_embedding: torch.Tensor           # [H, H]
+    fc_hidden: torch.Tensor              # [H, H]
+    qsa_block: Qwen4QsaBlockWeights
+    final_norm: torch.Tensor             # [H]
+
+
+class Qwen4MtpReference:
+    """Canonical FP64 reference for built-in ``mtp.*`` recursive speculative drafting."""
+
+    def __init__(
+        self,
+        config: Qwen4MtpConfig,
+        weights: Qwen4MtpWeights,
+        target_embed: torch.Tensor,
+        target_lm_head: torch.Tensor,
+        *,
+        max_rope_len: int = 2048,
+    ) -> None:
+        self.config = config
+        self.weights = weights
+        self.target_embed = target_embed
+        self.target_lm_head = target_lm_head
+        self.dtype = target_embed.dtype
+        self.device = target_embed.device
+        self.cos, self.sin = precompute_rope_cos_sin(
+            config.head_dim, max_rope_len, rope_theta=config.rope_theta, device=self.device, dtype=torch.float64
+        )
+
+    def feedback_step(self, token_ids: torch.Tensor, target_hidden: torch.Tensor) -> torch.Tensor:
+        """Fuse ``RMSNorm(embed(tok))`` and ``RMSNorm(target_hidden)`` via ``fc_embedding + fc_hidden``."""
+        w = self.weights
+        emb = F.embedding(token_ids.long(), self.target_embed).to(torch.float64)
+        e_norm = rmsnorm(emb, w.pre_fc_norm_embedding.to(torch.float64), eps=self.config.rms_norm_eps)
+        h_norm = rmsnorm(target_hidden.to(torch.float64), w.pre_fc_norm_hidden.to(torch.float64), eps=self.config.rms_norm_eps)
+        fused = F.linear(e_norm, w.fc_embedding.to(torch.float64)) + F.linear(h_norm, w.fc_hidden.to(torch.float64))
+        return fused.to(self.dtype)
+
+    def draft_block(
+        self,
+        anchor_token_id: int,
+        anchor_hidden: torch.Tensor,  # [H]
+        *,
+        start_position: int = 0,
+        draft_tokens: int | None = None,
+    ) -> tuple[list[int], torch.Tensor]:
+        """Recursively draft ``draft_tokens`` (default ``block_size - 1 = 7``) tokens via built-in MTP."""
+        n_draft = self.config.max_draft_tokens if draft_tokens is None else int(draft_tokens)
+        w = self.weights
+        qsa = w.qsa_block
+        s_cnt = self.config.num_hc_streams
+        k_cache: torch.Tensor | None = None
+        v_cache: torch.Tensor | None = None
+
+        cur_tok = int(anchor_token_id)
+        cur_h = anchor_hidden.unsqueeze(0)  # [1, H]
+        proposed: list[int] = []
+        logits_steps: list[torch.Tensor] = []
+
+        # Create lightweight view config matching Qwen4MoeConfig attributes used by qwen4_qsa_forward & qwen4_moe_ffn_forward
+        dummy_cfg = Qwen4MoeConfig(
+            num_hidden_layers=4,
+            hidden_size=self.config.hidden_size,
+            intermediate_size=self.config.intermediate_size,
+            shared_expert_intermediate_size=self.config.shared_expert_intermediate_size,
+            num_local_experts=self.config.num_local_experts,
+            num_experts_per_tok=self.config.num_experts_per_tok,
+            num_hc_streams=self.config.num_hc_streams,
+            num_attention_heads=self.config.num_attention_heads,
+            num_key_value_heads=self.config.num_key_value_heads,
+            head_dim=self.config.head_dim,
+            num_gdn_heads=4,
+            gdn_key_dim=32,
+            gdn_value_dim=32,
+            ple_vocab_size=0,
+            ple_dim=self.config.hidden_size,
+            vocab_size=int(self.target_lm_head.shape[0]),
+            rms_norm_eps=self.config.rms_norm_eps,
+            rope_theta=self.config.rope_theta,
+            context_limit=256,
+            page_tokens=16,
+        )
+
+        for step in range(n_draft):
+            fused = self.feedback_step(
+                torch.tensor([cur_tok], dtype=torch.long, device=self.device),
+                cur_h,
+            )  # [1, H]
+            streams = fused.unsqueeze(1).expand(1, s_cnt, -1).clone()
+            h_attn_in, mixed_attn = hc_4stream_pre(streams, qsa.hc_attn_alpha_pre, qsa.hc_attn_m_res)
+            h_attn_norm = rmsnorm(h_attn_in, qsa.input_layernorm, eps=self.config.rms_norm_eps)
+            pos = torch.tensor([start_position + step], dtype=torch.long, device=self.device)
+            attn_out, k_cache, v_cache = qwen4_qsa_forward(
+                h_attn_norm,
+                qsa,
+                dummy_cfg,
+                pos,
+                self.cos,
+                self.sin,
+                k_cache_in=k_cache,
+                v_cache_in=v_cache,
+            )
+            streams = hc_4stream_post(mixed_attn, attn_out, qsa.hc_attn_beta_post)
+
+            h_mlp_in, mixed_mlp = hc_4stream_pre(streams, qsa.moe.hc_mlp_alpha_pre, qsa.moe.hc_mlp_m_res)
+            h_mlp_norm = rmsnorm(h_mlp_in, qsa.moe.post_attention_layernorm, eps=self.config.rms_norm_eps)
+            mlp_out = qwen4_moe_ffn_forward(h_mlp_norm, qsa.moe, dummy_cfg)
+            streams = hc_4stream_post(mixed_mlp, mlp_out, qsa.moe.hc_mlp_beta_post)
+
+            cur_h = streams.to(torch.float64).mean(dim=1).to(self.dtype)
+            normed = rmsnorm(cur_h, w.final_norm, eps=self.config.rms_norm_eps)
+            step_logits = F.linear(normed.to(torch.float64), self.target_lm_head.to(torch.float64)).squeeze(0)
+            cur_tok = int(torch.argmax(step_logits).item())
+            proposed.append(cur_tok)
+            logits_steps.append(step_logits)
+
+        return proposed, torch.stack(logits_steps, dim=0)
+
+
+@dataclass(frozen=True)
+class Qwen4Dflash2LayerWeights:
+    input_layernorm: torch.Tensor
+    post_attention_layernorm: torch.Tensor
+    q_proj: torch.Tensor
+    k_proj: torch.Tensor
+    v_proj: torch.Tensor
+    o_proj: torch.Tensor
+    q_norm: torch.Tensor
+    k_norm: torch.Tensor
+    gate_proj: torch.Tensor
+    up_proj: torch.Tensor
+    down_proj: torch.Tensor
+    attention_conv_base: torch.Tensor | None = None
+    attention_conv_proj: torch.Tensor | None = None
+    mlp_conv_base: torch.Tensor | None = None
+    mlp_conv_proj: torch.Tensor | None = None
+
+
+@dataclass(frozen=True)
+class Qwen4Dflash2Weights:
+    fc_weight: torch.Tensor               # [H, len(target_layer_ids) * H]
+    hidden_norm: torch.Tensor             # [H]
+    norm: torch.Tensor                    # [H]
+    layers: tuple[Qwen4Dflash2LayerWeights, ...]
+    selector_hidden_proj: torch.Tensor    # [selector_rank, H]
+    selector_predecessor: torch.Tensor    # [V, selector_rank]
+    selector_successor: torch.Tensor      # [V, selector_rank]
+
+
+class Qwen4Dflash2Reference:
+    """Canonical FP64 reference for ``RadixArk/Qwen4-35B-A3B-Dflash2`` (5L sliding-window + selector)."""
+
+    def __init__(
+        self,
+        config: Qwen4Dflash2Config,
+        weights: Qwen4Dflash2Weights,
+        target_embed: torch.Tensor,
+        target_lm_head: torch.Tensor,
+        *,
+        max_rope_len: int = 2048,
+    ) -> None:
+        self.config = config
+        self.weights = weights
+        self.target_embed = target_embed
+        self.target_lm_head = target_lm_head
+        self.dtype = target_embed.dtype
+        self.device = target_embed.device
+        self.cos, self.sin = precompute_rope_cos_sin(
+            config.head_dim, max_rope_len, rope_theta=config.rope_theta, device=self.device, dtype=torch.float64
+        )
+
+    def fuse_target_context(self, target_taps: Sequence[torch.Tensor]) -> torch.Tensor:
+        """Concatenate target layer taps ``[19, 23, 27, 31, 35]`` -> ``fc`` -> ``hidden_norm``."""
+        if len(target_taps) != len(self.config.target_layer_ids):
+            raise ValueError(
+                f"Expected {len(self.config.target_layer_ids)} target taps, got {len(target_taps)}"
+            )
+        cat = torch.cat([t.to(torch.float64) for t in target_taps], dim=-1)
+        proj = F.linear(cat, self.weights.fc_weight.to(torch.float64))
+        return rmsnorm(proj, self.weights.hidden_norm.to(torch.float64), eps=self.config.rms_norm_eps).to(self.dtype)
+
+    def draft_block(
+        self,
+        anchor_token_id: int,
+        context_features: torch.Tensor,  # [C, H]
+        *,
+        start_position: int = 0,
+        block_size: int | None = None,
+    ) -> tuple[list[int], torch.Tensor]:
+        """Run 5-layer RadixArk DFlash2 draft forward + shortlist candidate selector (no softcap)."""
+        from alloys.recipes.inkling2_mini.reference import dflash2_score_shortlist
+
+        cfg = self.config
+        w = self.weights
+        blk = cfg.block_size if block_size is None else int(block_size)
+        hq = cfg.num_attention_heads
+        hkv = cfg.num_key_value_heads
+        hd = cfg.head_dim
+        gqa = hq // hkv
+        sm_scale = 1.0 / math.sqrt(float(hd))
+
+        # Block token sequence: [anchor_token_id, mask_token_id, ..., mask_token_id]
+        block_ids = torch.full((blk,), cfg.mask_token_id, dtype=torch.long, device=self.device)
+        block_ids[0] = int(anchor_token_id)
+        hidden = F.embedding(block_ids, self.target_embed)
+
+        c_len = context_features.shape[0]
+        ctx_pos = torch.arange(max(0, start_position - c_len), max(0, start_position - c_len) + c_len, dtype=torch.long, device=self.device)
+        blk_pos = torch.arange(start_position, start_position + blk, dtype=torch.long, device=self.device)
+
+        for lw in w.layers:
+            k_ctx = apply_rope(
+                rmsnorm(F.linear(context_features, lw.k_proj).reshape(c_len, hkv, hd), lw.k_norm, eps=cfg.rms_norm_eps),
+                self.cos,
+                self.sin,
+                ctx_pos,
+            )
+            v_ctx = F.linear(context_features, lw.v_proj).reshape(c_len, hkv, hd)
+
+            h_norm = rmsnorm(hidden, lw.input_layernorm, eps=cfg.rms_norm_eps)
+            q = apply_rope(
+                rmsnorm(F.linear(h_norm, lw.q_proj).reshape(blk, hq, hd), lw.q_norm, eps=cfg.rms_norm_eps),
+                self.cos,
+                self.sin,
+                blk_pos,
+            )
+            k_blk = apply_rope(
+                rmsnorm(F.linear(h_norm, lw.k_proj).reshape(blk, hkv, hd), lw.k_norm, eps=cfg.rms_norm_eps),
+                self.cos,
+                self.sin,
+                blk_pos,
+            )
+            v_blk = F.linear(h_norm, lw.v_proj).reshape(blk, hkv, hd)
+
+            k_all = torch.cat((k_ctx, k_blk), dim=0).repeat_interleave(gqa, dim=1).to(torch.float64)
+            v_all = torch.cat((v_ctx, v_blk), dim=0).repeat_interleave(gqa, dim=1).to(torch.float64)
+            scores = torch.einsum("thd,khd->thk", q.to(torch.float64), k_all) * sm_scale
+            probs = torch.softmax(scores, dim=-1)
+            attn = torch.einsum("thk,khd->thd", probs, v_all).reshape(blk, hq * hd).to(self.dtype)
+            hidden = (hidden.to(torch.float64) + F.linear(attn, lw.o_proj).to(torch.float64)).to(self.dtype)
+
+            h_post = rmsnorm(hidden, lw.post_attention_layernorm, eps=cfg.rms_norm_eps)
+            mlp_act = F.silu(F.linear(h_post, lw.gate_proj).to(torch.float64)) * F.linear(h_post, lw.up_proj).to(torch.float64)
+            hidden = (hidden.to(torch.float64) + F.linear(mlp_act.to(self.dtype), lw.down_proj).to(torch.float64)).to(self.dtype)
+
+        draft_h = rmsnorm(hidden, w.norm, eps=cfg.rms_norm_eps)
+        base_logits = F.linear(draft_h.to(torch.float64), self.target_lm_head.to(torch.float64))
+
+        proposed: list[int] = []
+        step_logits: list[torch.Tensor] = []
+        prev_tok = int(anchor_token_id)
+        for s in range(1, blk):
+            top_vals, top_ids = torch.topk(base_logits[s], k=min(cfg.selector_top_k, cfg.vocab_size))
+            sel_feat = F.linear(draft_h[s].to(torch.float64), w.selector_hidden_proj.to(torch.float64))
+            shortlist_scores = dflash2_score_shortlist(
+                top_vals,
+                top_ids,
+                prev_tok,
+                sel_feat,
+                w.selector_predecessor,
+                w.selector_successor,
+                valid_vocab_size=cfg.vocab_size,
+                final_logit_softcapping=cfg.final_logit_softcapping,
+                selector_softcap_mode="after_correction",
+            )
+            full_logits = torch.full((cfg.vocab_size,), float("-inf"), dtype=torch.float64, device=self.device)
+            full_logits[top_ids] = shortlist_scores.to(torch.float64)
+            best_idx = int(torch.argmax(shortlist_scores).item())
+            prev_tok = int(top_ids[best_idx].item())
+            proposed.append(prev_tok)
+            step_logits.append(full_logits)
+
+        return proposed, torch.stack(step_logits, dim=0)
+
+
+def make_seeded_qwen4_mtp_reference(
+    target_ref: Qwen4MoeModelReference,
+    *,
+    seed: int = 20261217,
+) -> Qwen4MtpReference:
+    """Create a deterministic seeded built-in ``Qwen4MtpReference`` matching ``target_ref``."""
+    cfg = target_ref.config
+    rng = np.random.default_rng(seed)
+    h = cfg.hidden_size
+    dtype = target_ref.dtype
+
+    def _m(shape: tuple[int, ...], sc: float = 0.02) -> torch.Tensor:
+        return torch.from_numpy(rng.normal(0.0, sc, size=shape)).to(dtype)
+
+    mtp_cfg = Qwen4MtpConfig(
+        num_hidden_layers=1,
+        hidden_size=cfg.hidden_size,
+        num_attention_heads=cfg.num_attention_heads,
+        num_key_value_heads=cfg.num_key_value_heads,
+        head_dim=cfg.head_dim,
+        intermediate_size=cfg.intermediate_size,
+        shared_expert_intermediate_size=cfg.shared_expert_intermediate_size,
+        num_local_experts=cfg.num_local_experts,
+        num_experts_per_tok=cfg.num_experts_per_tok,
+        num_hc_streams=cfg.num_hc_streams,
+        rms_norm_eps=cfg.rms_norm_eps,
+        rope_theta=cfg.rope_theta,
+    )
+    # Reuse the last QSA layer's structure as a fresh seeded MTP layer
+    qsa_idx = cfg.qsa_layer_indices[-1]
+    base_qsa = target_ref.weights.layers[qsa_idx]
+    assert isinstance(base_qsa, Qwen4QsaBlockWeights)
+    w = Qwen4MtpWeights(
+        pre_fc_norm_embedding=torch.ones((h,), dtype=dtype),
+        pre_fc_norm_hidden=torch.ones((h,), dtype=dtype),
+        fc_embedding=_m((h, h), 0.02),
+        fc_hidden=_m((h, h), 0.02),
+        qsa_block=base_qsa,
+        final_norm=torch.ones((h,), dtype=dtype),
+    )
+    lm_head = target_ref.weights.embed_tokens if cfg.tie_word_embeddings else target_ref.weights.lm_head
+    assert lm_head is not None
+    return Qwen4MtpReference(mtp_cfg, w, target_ref.weights.embed_tokens, lm_head)
+
+
+def make_seeded_qwen4_dflash2_reference(
+    target_ref: Qwen4MoeModelReference,
+    *,
+    num_draft_layers: int = 2,
+    seed: int = 20261218,
+) -> Qwen4Dflash2Reference:
+    """Create a deterministic seeded ``Qwen4Dflash2Reference`` matching ``target_ref``."""
+    cfg = target_ref.config
+    rng = np.random.default_rng(seed)
+    h = cfg.hidden_size
+    v = cfg.vocab_size
+    dtype = target_ref.dtype
+    tap_ids = tuple(min(i, cfg.num_hidden_layers - 1) for i in range(min(5, cfg.num_hidden_layers)))
+    df_cfg = Qwen4Dflash2Config(
+        hidden_size=h,
+        num_hidden_layers=num_draft_layers,
+        num_attention_heads=cfg.num_attention_heads,
+        num_key_value_heads=cfg.num_key_value_heads,
+        head_dim=min(128, cfg.head_dim),
+        intermediate_size=max(64, h * 2),
+        vocab_size=v,
+        sliding_window=256,
+        rms_norm_eps=cfg.rms_norm_eps,
+        rope_theta=cfg.rope_theta,
+        block_size=8,
+        mask_token_id=v - 2,
+        target_layer_ids=tap_ids,
+        selector_rank=min(32, h),
+        selector_top_k=min(16, v),
+        final_logit_softcapping=None,
+    )
+
+    def _m(shape: tuple[int, ...], sc: float = 0.02) -> torch.Tensor:
+        return torch.from_numpy(rng.normal(0.0, sc, size=shape)).to(dtype)
+
+    hq = df_cfg.num_attention_heads
+    hkv = df_cfg.num_key_value_heads
+    hd = df_cfg.head_dim
+    layers = tuple(
+        Qwen4Dflash2LayerWeights(
+            input_layernorm=torch.ones((h,), dtype=dtype),
+            post_attention_layernorm=torch.ones((h,), dtype=dtype),
+            q_proj=_m((hq * hd, h)),
+            k_proj=_m((hkv * hd, h)),
+            v_proj=_m((hkv * hd, h)),
+            o_proj=_m((h, hq * hd)),
+            q_norm=torch.ones((hd,), dtype=dtype),
+            k_norm=torch.ones((hd,), dtype=dtype),
+            gate_proj=_m((df_cfg.intermediate_size, h)),
+            up_proj=_m((df_cfg.intermediate_size, h)),
+            down_proj=_m((h, df_cfg.intermediate_size)),
+        )
+        for _ in range(df_cfg.num_hidden_layers)
+    )
+    w = Qwen4Dflash2Weights(
+        fc_weight=_m((h, len(tap_ids) * h)),
+        hidden_norm=torch.ones((h,), dtype=dtype),
+        norm=torch.ones((h,), dtype=dtype),
+        layers=layers,
+        selector_hidden_proj=_m((df_cfg.selector_rank, h)),
+        selector_predecessor=_m((v, df_cfg.selector_rank)),
+        selector_successor=_m((v, df_cfg.selector_rank)),
+    )
+    lm_head = target_ref.weights.embed_tokens if cfg.tie_word_embeddings else target_ref.weights.lm_head
+    assert lm_head is not None
+    return Qwen4Dflash2Reference(df_cfg, w, target_ref.weights.embed_tokens, lm_head)
+
+
 __all__ = [
     "DuoLayerSteering",
     "DuoSteeringSidecar",
+    "Qwen4Dflash2LayerWeights",
+    "Qwen4Dflash2Reference",
+    "Qwen4Dflash2Weights",
     "Qwen4GdnBlockWeights",
     "Qwen4MoEFFNWeights",
     "Qwen4MoeModelReference",
     "Qwen4MoeModelWeights",
+    "Qwen4MtpReference",
+    "Qwen4MtpWeights",
     "Qwen4QsaBlockWeights",
     "apply_duo_steering",
     "hc_4stream_post",
     "hc_4stream_pre",
     "load_duo_sidecar_safetensors",
+    "make_seeded_qwen4_dflash2_reference",
     "make_seeded_qwen4_moe_reference",
+    "make_seeded_qwen4_mtp_reference",
     "make_synthetic_duo_sidecar",
     "qwen4_gdn_forward",
     "qwen4_moe_ffn_forward",
