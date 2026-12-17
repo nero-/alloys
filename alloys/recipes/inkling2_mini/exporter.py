@@ -26,7 +26,7 @@ import math
 import struct
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -173,8 +173,8 @@ struct Ink2FusedKvClipParams {
     uint32_t num_state_rows;
     uint32_t k_log_elem_off;
     uint32_t v_log_elem_off;
-    uint32_t _pad0;
-    uint32_t _pad1;
+    uint32_t page_tokens;
+    uint32_t max_pages_per_seq;
     uint32_t _pad2;
     uint32_t _pad3;
 };
@@ -231,8 +231,8 @@ struct Ink2ClipAttnParams {
     float    log_alpha;
     uint32_t log_floor;
     uint32_t kv_cap;
-    uint32_t _pad0;
-    uint32_t _pad1;
+    uint32_t page_tokens;
+    uint32_t max_pages_per_seq;
 };
 static_assert(sizeof(Ink2ClipAttnParams) == 64, "Ink2ClipAttnParams must be 64 bytes");
 
@@ -1780,9 +1780,10 @@ template <bool SpecMode>
     device const int* state_slots        [[buffer(11)]], // [1]
     device uchar* cont_pool              [[buffer(12)]],
     device bfloat* sconv_log             [[buffer(13)]], // used when SpecMode
-    device bfloat* K_cache               [[buffer(14)]], // [kv_cap, Hkv * D]
-    device bfloat* V_cache               [[buffer(15)]], // [kv_cap, Hkv * D]
+    device bfloat* K_cache               [[buffer(14)]], // local: [kv_cap, Hkv*D]; global: paged [num_pages, pt, Hkv*D]
+    device bfloat* V_cache               [[buffer(15)]], // local: [kv_cap, Hkv*D]; global: paged [num_pages, pt, Hkv*D]
     constant Ink2FusedKvClipParams& p    [[buffer(16)]],
+    device const int* page_block_table   [[buffer(17)]],
     uint tgid                            [[threadgroup_position_in_grid]],
     uint tid                             [[thread_index_in_threadgroup]],
     uint simd_id                         [[simdgroup_index_in_threadgroup]],
@@ -1938,10 +1939,27 @@ template <bool SpecMode>
                     tg_sg[2u + simd_id] = sg_v;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (uint(pos) < p.kv_cap) {
-                    const float k_mul = min(1.0f, p.qk_clip / (sqrt(tg_sg[0] + tg_sg[1]) + p.eps));
-                    const float v_inv = rsqrt((tg_sg[2] + tg_sg[3]) / float(p.D) + p.eps);
-                    const ulong kv_out_base = ulong(uint(pos)) * ulong(kv_dim) + ulong(h * p.D);
+                const float k_mul = min(1.0f, p.qk_clip / (sqrt(tg_sg[0] + tg_sg[1]) + p.eps));
+                const float v_inv = rsqrt((tg_sg[2] + tg_sg[3]) / float(p.D) + p.eps);
+                bool write_ok = false;
+                ulong kv_out_base = 0ull;
+                if (p.is_local != 0u) {
+                    if (p.kv_cap > 0u) {
+                        const uint slot = uint(pos) % p.kv_cap;
+                        kv_out_base = ulong(slot) * ulong(kv_dim) + ulong(h * p.D);
+                        write_ok = true;
+                    }
+                } else if (p.page_tokens > 0u) {
+                    const uint pg_idx = uint(pos) / p.page_tokens;
+                    const uint pg_off = uint(pos) % p.page_tokens;
+                    const int phys_pg = (pg_idx < p.max_pages_per_seq) ? page_block_table[pg_idx] : -1;
+                    if (phys_pg >= 0) {
+                        kv_out_base = (ulong(uint(phys_pg)) * ulong(p.page_tokens) + ulong(pg_off)) * ulong(kv_dim)
+                                    + ulong(h * p.D);
+                        write_ok = true;
+                    }
+                }
+                if (write_ok) {
                     for (uint i = 0u; i < 2u; ++i) {
                         const uint d = tid + i * 64u;
                         if (d < p.D) {
@@ -1972,15 +1990,15 @@ template [[host_name("ink2_sconv_qk_clip_vnorm_kvwrite")]] kernel void ink2_scon
     device const float*, device const float*, device const bfloat*, device const bfloat*,
     device const bfloat*, device const bfloat*, device const int*, device const int*,
     device uchar*, device bfloat*, device bfloat*, device bfloat*,
-    constant Ink2FusedKvClipParams&, uint, uint, uint, uint);
+    constant Ink2FusedKvClipParams&, device const int*, uint, uint, uint, uint);
 template [[host_name("ink2_sconv_spec_qk_clip_vnorm_kvwrite")]] kernel void ink2_sconv_qk_clip_vnorm_kvwrite_impl<true>(
     device bfloat*, device const bfloat*, device const bfloat*, device bfloat*,
     device const float*, device const float*, device const bfloat*, device const bfloat*,
     device const bfloat*, device const bfloat*, device const int*, device const int*,
     device uchar*, device bfloat*, device bfloat*, device bfloat*,
-    constant Ink2FusedKvClipParams&, uint, uint, uint, uint);
+    constant Ink2FusedKvClipParams&, device const int*, uint, uint, uint, uint);
 
-// Q/K/Rel L2 clip + gainless Value RMSNorm + KV cache write (single-sequence contiguous cache [kv_cap, Hkv, D]).
+// Q/K/Rel L2 clip + gainless Value RMSNorm + KV cache write (local ring or paged global KV).
 // Dispatch: grid = (Hq, M, 1), tg = (64, 1, 1)
 [[kernel]] void ink2_qk_clip_vnorm_kvwrite(
     device bfloat* Q                 [[buffer(0)]], // [M, Hq * D] (in-place clipped)
@@ -1990,9 +2008,10 @@ template [[host_name("ink2_sconv_spec_qk_clip_vnorm_kvwrite")]] kernel void ink2
     device const float* q_scale      [[buffer(4)]], // [Hq]
     device const float* rel_scale    [[buffer(5)]], // [Hq]
     device const int* positions      [[buffer(6)]], // [M]
-    device bfloat* K_cache           [[buffer(7)]], // [kv_cap, Hkv * D]
-    device bfloat* V_cache           [[buffer(8)]], // [kv_cap, Hkv * D]
+    device bfloat* K_cache           [[buffer(7)]], // local: [kv_cap, Hkv*D]; global: paged [num_pages, pt, Hkv*D]
+    device bfloat* V_cache           [[buffer(8)]], // local: [kv_cap, Hkv*D]; global: paged [num_pages, pt, Hkv*D]
     constant Ink2ClipAttnParams& p   [[buffer(9)]],
+    device const int* page_block_table [[buffer(10)]],
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint tid                         [[thread_index_in_threadgroup]])
 {
@@ -2045,47 +2064,119 @@ template [[host_name("ink2_sconv_spec_qk_clip_vnorm_kvwrite")]] kernel void ink2
         Rel[r_base + d] = bfloat(float(Rel[r_base + d]) * rel_scale[rs_base + d] * r_clip_mul);
     }
 
-    // 3. K L2 clip & V gainless RMSNorm -> write to KV cache at slot `pos`
-    if (h < p.Hkv && pos >= 0 && uint(pos) < p.kv_cap) {
-        const ulong kv_in_base = ulong(m) * ulong(p.Hkv * p.D) + ulong(h * p.D);
-        const ulong kv_out_base = ulong(uint(pos)) * ulong(p.Hkv * p.D) + ulong(h * p.D);
-        float ksq = 0.0f, vsq = 0.0f;
-        for (uint d = tid; d < p.D; d += 64u) {
-            float kv = float(K_in[kv_in_base + d]);
-            float vv = float(V_in[kv_in_base + d]);
-            ksq = fma(kv, kv, ksq);
-            vsq = fma(vv, vv, vsq);
+    // 3. K L2 clip & V gainless RMSNorm -> write to local ring or paged global KV cache
+    if (h < p.Hkv && pos >= 0) {
+        const ulong kv_dim_u = ulong(p.Hkv) * ulong(p.D);
+        bool write_ok = false;
+        ulong kv_out_base = 0ull;
+        if (p.is_local != 0u) {
+            if (p.kv_cap > 0u) {
+                const uint slot = uint(pos) % p.kv_cap;
+                kv_out_base = ulong(slot) * kv_dim_u + ulong(h * p.D);
+                write_ok = true;
+            }
+        } else if (p.page_tokens > 0u) {
+            const uint pg_idx = uint(pos) / p.page_tokens;
+            const uint pg_off = uint(pos) % p.page_tokens;
+            const int phys_pg = (pg_idx < p.max_pages_per_seq) ? page_block_table[pg_idx] : -1;
+            if (phys_pg >= 0) {
+                kv_out_base = (ulong(uint(phys_pg)) * ulong(p.page_tokens) + ulong(pg_off)) * kv_dim_u
+                            + ulong(h * p.D);
+                write_ok = true;
+            }
         }
-        tg_sq[tid] = ksq;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint st = 32u; st > 0u; st >>= 1u) {
-            if (tid < st) tg_sq[tid] += tg_sq[tid + st];
+        if (write_ok) {
+            const ulong kv_in_base = ulong(m) * kv_dim_u + ulong(h * p.D);
+            float ksq = 0.0f, vsq = 0.0f;
+            for (uint d = tid; d < p.D; d += 64u) {
+                float kv = float(K_in[kv_in_base + d]);
+                float vv = float(V_in[kv_in_base + d]);
+                ksq = fma(kv, kv, ksq);
+                vsq = fma(vv, vv, vsq);
+            }
+            tg_sq[tid] = ksq;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        const float k_mul = min(1.0f, p.qk_clip / (sqrt(tg_sq[0]) + p.eps));
+            for (uint st = 32u; st > 0u; st >>= 1u) {
+                if (tid < st) tg_sq[tid] += tg_sq[tid + st];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const float k_mul = min(1.0f, p.qk_clip / (sqrt(tg_sq[0]) + p.eps));
 
-        tg_sq[tid] = vsq;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint st = 32u; st > 0u; st >>= 1u) {
-            if (tid < st) tg_sq[tid] += tg_sq[tid + st];
+            tg_sq[tid] = vsq;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        const float v_inv = rsqrt(tg_sq[0] / float(p.D) + p.eps);
+            for (uint st = 32u; st > 0u; st >>= 1u) {
+                if (tid < st) tg_sq[tid] += tg_sq[tid + st];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const float v_inv = rsqrt(tg_sq[0] / float(p.D) + p.eps);
 
-        for (uint d = tid; d < p.D; d += 64u) {
-            K_cache[kv_out_base + d] = bfloat(float(K_in[kv_in_base + d]) * k_mul);
-            V_cache[kv_out_base + d] = bfloat(float(V_in[kv_in_base + d]) * v_inv);
+            for (uint d = tid; d < p.D; d += 64u) {
+                K_cache[kv_out_base + d] = bfloat(float(K_in[kv_in_base + d]) * k_mul);
+                V_cache[kv_out_base + d] = bfloat(float(V_in[kv_in_base + d]) * v_inv);
+            }
         }
     }
 }
 
-// Causal sliding-window / global GQA with relative distance bias + attention sink + head output gate.
+GRAIN_INLINE void ink2_rel_sink_accum_tok(
+    device const bfloat* k_ptr,
+    device const bfloat* v_ptr,
+    device const bfloat* rel_proj,
+    threadgroup const float* tg_rel,
+    threadgroup float* tg_sg,
+    const thread float (&q_reg)[4],
+    thread float (&acc_d)[4],
+    thread float& m_max,
+    thread float& l_sum,
+    uint dist,
+    uint D,
+    uint d_rel,
+    uint rel_extent,
+    float sm_scale,
+    uint tid,
+    uint simd_id,
+    uint lane)
+{
+    float p_dot = 0.0f;
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint d = tid + i * 64u;
+        if (d < D) {
+            p_dot = fma(q_reg[i], float(k_ptr[d]), p_dot);
+        }
+    }
+    const float rb_lane = (tid < d_rel)
+        ? (tg_rel[tid] * float(rel_proj[ulong(tid) * ulong(rel_extent) + ulong(dist)]))
+        : 0.0f;
+    const float sg_dot = simd_sum(p_dot);
+    const float sg_rb = simd_sum(rb_lane);
+    if (lane == 0u) {
+        tg_sg[simd_id] = sg_dot;
+        tg_sg[2u + simd_id] = sg_rb;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float score = (tg_sg[0] + tg_sg[1]) * sm_scale + (tg_sg[2] + tg_sg[3]);
+
+    const float new_max = max(m_max, score);
+    const float rescale = exp(m_max - new_max);
+    const float w_k = exp(score - new_max);
+    l_sum = l_sum * rescale + w_k;
+    m_max = new_max;
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint d = tid + i * 64u;
+        if (d < D) {
+            acc_d[i] = acc_d[i] * rescale + w_k * float(v_ptr[d]);
+        }
+    }
+}
+
+// Causal sliding-window (local circular ring) / global (paged KV_PAGES, 64-bit ulong indexing)
+// GQA with relative distance bias + attention sink + head output gate.
 // Register-cached Q + threadgroup-cached Rel + 1-barrier 2-simdgroup simd_sum (7x fewer barriers!).
 // Dispatch: grid = (Hq, M, 1), tg = (64, 1, 1)
 [[kernel]] void ink2_rel_sink_attn_bf16(
     device const bfloat* Q           [[buffer(0)]], // [M, Hq * D]
-    device const bfloat* K_cache     [[buffer(1)]], // [kv_cap, Hkv * D]
-    device const bfloat* V_cache     [[buffer(2)]], // [kv_cap, Hkv * D]
+    device const bfloat* K_cache     [[buffer(1)]], // local: [kv_cap, Hkv*D]; global: paged [num_pages, pt, Hkv*D]
+    device const bfloat* V_cache     [[buffer(2)]], // local: [kv_cap, Hkv*D]; global: paged [num_pages, pt, Hkv*D]
     device const bfloat* Rel         [[buffer(3)]], // [M, Hq * d_rel]
     device const bfloat* rel_proj    [[buffer(4)]], // [d_rel, rel_extent]
     device const float* sink         [[buffer(5)]], // [M, Hq]
@@ -2093,6 +2184,7 @@ template [[host_name("ink2_sconv_spec_qk_clip_vnorm_kvwrite")]] kernel void ink2
     device const int* positions      [[buffer(7)]], // [M]
     device bfloat* out               [[buffer(8)]], // [M, Hq * D]
     constant Ink2ClipAttnParams& p   [[buffer(9)]],
+    device const int* page_block_table [[buffer(10)]],
     uint2 tgid                       [[threadgroup_position_in_grid]],
     uint tid                         [[thread_index_in_threadgroup]],
     uint simd_id                     [[simdgroup_index_in_threadgroup]],
@@ -2112,10 +2204,6 @@ template [[host_name("ink2_sconv_spec_qk_clip_vnorm_kvwrite")]] kernel void ink2
 
     const uint gqa = p.Hq / p.Hkv;
     const uint kvh = h / gqa;
-    const uint first_k = (p.is_local != 0u && uint(q_pos) + 1u > p.window)
-        ? (uint(q_pos) + 1u - p.window)
-        : 0u;
-    const uint end_k = min(uint(q_pos) + 1u, p.kv_cap);
     const float sm_scale = rsqrt(float(p.D));
     const ulong r_base = ulong(m) * ulong(p.Hq * p.d_rel) + ulong(h * p.d_rel);
 
@@ -2136,37 +2224,43 @@ template [[host_name("ink2_sconv_spec_qk_clip_vnorm_kvwrite")]] kernel void ink2
     float l_sum = 1.0f;
     float acc_d[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // supports D up to 256 (4 elems/thread @ tg=64)
 
-    for (uint kpos = first_k; kpos < end_k; ++kpos) {
-        const ulong kv_base = ulong(kpos) * ulong(p.Hkv * p.D) + ulong(kvh * p.D);
-        float p_dot = 0.0f;
-        for (uint i = 0u; i < 4u; ++i) {
-            const uint d = tid + i * 64u;
-            if (d < p.D) {
-                p_dot = fma(q_reg[i], float(K_cache[kv_base + d]), p_dot);
+    const ulong kv_tok_elems = ulong(p.Hkv) * ulong(p.D);
+    if (p.is_local != 0u) {
+        if (p.kv_cap > 0u) {
+            const uint end_k = uint(q_pos) + 1u;
+            uint first_k = (end_k > p.window) ? (end_k - p.window) : 0u;
+            if (end_k > p.kv_cap) {
+                first_k = max(first_k, end_k - p.kv_cap);
+            }
+            for (uint kpos = first_k; kpos < end_k; ++kpos) {
+                const uint slot = kpos % p.kv_cap;
+                const ulong kv_base = ulong(slot) * kv_tok_elems + ulong(kvh * p.D);
+                const uint dist = min(uint(q_pos) - kpos, p.rel_extent - 1u);
+                ink2_rel_sink_accum_tok(
+                    K_cache + kv_base, V_cache + kv_base, rel_proj, tg_rel, tg_sg,
+                    q_reg, acc_d, m_max, l_sum, dist, p.D, p.d_rel, p.rel_extent,
+                    sm_scale, tid, simd_id, lane);
             }
         }
-        const uint dist = min(uint(q_pos) - kpos, p.rel_extent - 1u);
-        const float rb_lane = (tid < p.d_rel)
-            ? (tg_rel[tid] * float(rel_proj[ulong(tid) * ulong(p.rel_extent) + ulong(dist)]))
-            : 0.0f;
-        const float sg_dot = simd_sum(p_dot);
-        const float sg_rb = simd_sum(rb_lane);
-        if (lane == 0u) {
-            tg_sg[simd_id] = sg_dot;
-            tg_sg[2u + simd_id] = sg_rb;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float score = (tg_sg[0] + tg_sg[1]) * sm_scale + (tg_sg[2] + tg_sg[3]);
-
-        const float new_max = max(m_max, score);
-        const float rescale = exp(m_max - new_max);
-        const float w_k = exp(score - new_max);
-        l_sum = l_sum * rescale + w_k;
-        m_max = new_max;
-        for (uint i = 0u; i < 4u; ++i) {
-            const uint d = tid + i * 64u;
-            if (d < p.D) {
-                acc_d[i] = acc_d[i] * rescale + w_k * float(V_cache[kv_base + d]);
+    } else if (p.page_tokens > 0u) {
+        const ulong max_tok64 = ulong(p.max_pages_per_seq) * ulong(p.page_tokens);
+        const uint end_k = uint(min(ulong(uint(q_pos)) + 1ull, max_tok64));
+        const uint num_pgs = (end_k + p.page_tokens - 1u) / p.page_tokens;
+        const ulong page_elems = ulong(p.page_tokens) * kv_tok_elems;
+        for (uint pg = 0u; pg < num_pgs; ++pg) {
+            const int phys_pg = page_block_table[pg];
+            if (phys_pg < 0) continue;
+            const uint tok_base = pg * p.page_tokens;
+            const uint off_end = min(p.page_tokens, end_k - tok_base);
+            const ulong page_head_base = ulong(uint(phys_pg)) * page_elems + ulong(kvh) * ulong(p.D);
+            for (uint off = 0u; off < off_end; ++off) {
+                const uint kpos = tok_base + off;
+                const ulong kv_base = page_head_base + ulong(off) * kv_tok_elems;
+                const uint dist = min(uint(q_pos) - kpos, p.rel_extent - 1u);
+                ink2_rel_sink_accum_tok(
+                    K_cache + kv_base, V_cache + kv_base, rel_proj, tg_rel, tg_sg,
+                    q_reg, acc_d, m_max, l_sum, dist, p.D, p.d_rel, p.rel_extent,
+                    sm_scale, tid, simd_id, lane);
             }
         }
     }
@@ -5743,7 +5837,13 @@ def _pack_ink2_fused_kv_clip_params(
     num_state_rows: int,
     k_log_elem_off: int,
     v_log_elem_off: int,
+    max_pages_per_seq: int | None = None,
 ) -> bytes:
+    resolved_max_pages = (
+        max(64, math.ceil(cfg.context_limit / cfg.page_tokens))
+        if max_pages_per_seq is None
+        else int(max_pages_per_seq)
+    )
     return struct.pack(
         "<8I4f12I",
         int(m),
@@ -5766,8 +5866,8 @@ def _pack_ink2_fused_kv_clip_params(
         int(num_state_rows),
         int(k_log_elem_off),
         int(v_log_elem_off),
-        0,
-        0,
+        int(cfg.page_tokens),
+        resolved_max_pages,
         0,
         0,
     )
@@ -5794,8 +5894,18 @@ def _pack_ink2_sconv_params(
 
 
 def _pack_ink2_clip_attn_params(
-    m: int, cfg: Inkling2MiniConfig, *, is_local: bool, kv_cap: int
+    m: int,
+    cfg: Inkling2MiniConfig,
+    *,
+    is_local: bool,
+    kv_cap: int,
+    max_pages_per_seq: int | None = None,
 ) -> bytes:
+    resolved_max_pages = (
+        max(64, math.ceil(cfg.context_limit / cfg.page_tokens))
+        if max_pages_per_seq is None
+        else int(max_pages_per_seq)
+    )
     return struct.pack(
         "<8I4f4I",
         int(m),
@@ -5812,8 +5922,8 @@ def _pack_ink2_clip_attn_params(
         float(cfg.log_scaling_alpha),
         int(cfg.log_scaling_n_floor),
         int(kv_cap),
-        0,
-        0,
+        int(cfg.page_tokens),
+        resolved_max_pages,
     )
 
 
@@ -6440,6 +6550,7 @@ def _build_inkling2_forward_ops(
     kv_cap: int,
     expert_mode: str,  # "bf16" or "nvfp4"
     expert_meta: dict[str, tuple[int, int]],  # layer -> (k_pad_w13, k_pad_w2)
+    max_pages_per_seq: int | None = None,
     include_lm_head: bool = True,
     terminal_gather_last_row: bool = False,
     first_op_barrier: int = 0,
@@ -7074,12 +7185,19 @@ def _build_inkling2_forward_ops(
             _gemv(f"{lp}.v_sconv_dyn", scratch_aid, v_in_off, scratch_aid, scratch_layout["v_dyn_w"], hkv * cfg.sconv_kernel_size, h, barrier=0)
 
         # Fused K/V sconv + Q/K/Rel L2 clip + gainless V norm + KV write (3 ops -> 1 op!)
+        # Local visits write to constant circular sliding-window ring `kv.V{visit}.{k,v}`;
+        # Global visits write to dynamic paged `KV_PAGES` `kv.global.V{visit}.{k,v}` via `abi.page_block_table`!
+        resolved_max_pgs = (
+            max(64, math.ceil(cfg.context_limit / cfg.page_tokens))
+            if max_pages_per_seq is None
+            else int(max_pages_per_seq)
+        )
         k_hist_off = sconv_kv_base + visit * per_visit_kv_hist
         v_hist_off = sconv_kv_base + (cfg.num_logical_layers + visit) * per_visit_kv_hist
         k_log_off = visit * log_rows * kv_dim
         v_log_off = (cfg.num_logical_layers + visit) * log_rows * kv_dim
         fkv_aid, fkv_off = _p(
-            f"fkv_{m}_{is_local}_{kv_cap}_{k_hist_off}_{v_hist_off}_{k_log_off}_{spec_sconv_mode}",
+            f"fkv_{m}_{is_local}_{kv_cap}_{resolved_max_pgs}_{k_hist_off}_{v_hist_off}_{k_log_off}_{spec_sconv_mode}",
             _pack_ink2_fused_kv_clip_params(
                 m,
                 cfg,
@@ -7092,11 +7210,22 @@ def _build_inkling2_forward_ops(
                 num_state_rows=num_state_rows,
                 k_log_elem_off=k_log_off,
                 v_log_elem_off=v_log_off,
+                max_pages_per_seq=resolved_max_pgs,
             ),
         )
-        ca_aid, ca_off = _p(f"ca_{m}_{is_local}_{kv_cap}", _pack_ink2_clip_attn_params(m, cfg, is_local=is_local, kv_cap=kv_cap))
-        kv_k_aid = alloc_ids[f"kv.V{visit}.k"]
-        kv_v_aid = alloc_ids[f"kv.V{visit}.v"]
+        ca_aid, ca_off = _p(
+            f"ca_{m}_{is_local}_{kv_cap}_{resolved_max_pgs}",
+            _pack_ink2_clip_attn_params(
+                m,
+                cfg,
+                is_local=is_local,
+                kv_cap=kv_cap,
+                max_pages_per_seq=resolved_max_pgs,
+            ),
+        )
+        kv_prefix = f"kv.V{visit}" if is_local else f"kv.global.V{visit}"
+        kv_k_aid = alloc_ids[f"{kv_prefix}.k"]
+        kv_v_aid = alloc_ids[f"{kv_prefix}.v"]
         ops.append(
             _dispatch_op(
                 pso_map["ink2_sconv_spec_qk_clip_vnorm_kvwrite" if spec_sconv_mode else "ink2_sconv_qk_clip_vnorm_kvwrite"],
@@ -7120,6 +7249,7 @@ def _build_inkling2_forward_ops(
                     (14, kv_k_aid, 0),
                     (15, kv_v_aid, 0),
                     (16, fkv_aid, fkv_off),
+                    (17, alloc_ids["abi.page_block_table"], 0),
                 ],
                 barrier_before=2,
             )
@@ -7140,6 +7270,7 @@ def _build_inkling2_forward_ops(
                     (7, alloc_ids["abi.input_positions"], 0),
                     (8, scratch_aid, scratch_layout["attn_gated"]),
                     (9, ca_aid, ca_off),
+                    (10, alloc_ids["abi.page_block_table"], 0),
                 ],
                 barrier_before=2,
             )
@@ -9194,6 +9325,7 @@ def _build_inkling2_speculative_program_ops(
             cont_row_bytes=cont_row_bytes,
             num_state_rows=num_state_rows,
             kv_cap=kv_cap,
+            max_pages_per_seq=max_pages_per_seq,
             expert_mode=expert_mode,
             expert_meta=expert_meta,
             include_lm_head=True,
@@ -9378,6 +9510,7 @@ def export_inkling2_mini_ingot(
     kv_cap: int | None = None,
     num_state_rows: int = 16,
     max_scratch_tokens: int | None = None,
+    context_limit: int | None = None,
 ) -> ExportedInkling2MiniBundle:
     """Export a GPU-executable, Ed25519-signed 16 KiB ``ingot`` for Rung 3 ``Inkling-2-Mini``."""
     spec_mode = speculative_method.strip().lower()
@@ -9392,8 +9525,21 @@ def export_inkling2_mini_ingot(
     draft_ckpt: Path | None = Path(draft_checkpoint_dir) if draft_checkpoint_dir is not None else None
 
     if real_ckpt is not None:
-        v_ckpt = validate_inkling2_mini_checkpoint(real_ckpt, require_shards_present=True)
-        cfg = v_ckpt.config if config is None else config
+        resolved_ckpt_ctx = (
+            int(context_limit)
+            if context_limit is not None
+            else (config.context_limit if config is not None else None)
+        )
+        v_ckpt = validate_inkling2_mini_checkpoint(
+            real_ckpt,
+            require_shards_present=True,
+            context_limit=resolved_ckpt_ctx,
+        )
+        cfg = v_ckpt.config if config is None else (
+            replace(config, context_limit=int(context_limit))
+            if (context_limit is not None and int(context_limit) != config.context_limit)
+            else config
+        )
         if spec_mode == "dflash2":
             if draft_ckpt is None:
                 raise ValueError(
@@ -9403,10 +9549,26 @@ def export_inkling2_mini_ingot(
         tokenizer_bytes, chat_template_bytes = load_hf_frontend_assets(real_ckpt, cfg.vocab_size)
     else:
         cfg = make_seeded_inkling2_smoke_config() if config is None else config
+        if context_limit is not None and int(context_limit) != cfg.context_limit:
+            cfg = replace(
+                cfg,
+                context_limit=int(context_limit),
+                model_max_length=max(cfg.model_max_length, int(context_limit)),
+            )
         tokenizer_bytes = _build_default_tokenizer_json(cfg.vocab_size)
         chat_template_bytes = DEFAULT_CHAT_TEMPLATE_JINJA
 
-    resolved_kv_cap = (2048 if real_ckpt is not None else 128) if kv_cap is None else int(kv_cap)
+    # Local sliding-window layers stay constant-memory regardless of context_limit (circular ring).
+    # Global layers (visits 5, 11, 17, 23, 29, 35, 41, 47) use dynamic paged KV_PAGES (maximum=0).
+    if kv_cap is not None:
+        local_kv_cap = int(kv_cap)
+        resolved_kv_cap = int(kv_cap)
+    elif real_ckpt is not None:
+        local_kv_cap = max(cfg.sliding_window_size + RUNG3_VERIFY_WIDTH, cfg.ring_verify_layout.local_ring_tokens)
+        resolved_kv_cap = 2048
+    else:
+        local_kv_cap = max(cfg.sliding_window_size + RUNG3_VERIFY_WIDTH, 128)
+        resolved_kv_cap = local_kv_cap
     resolved_max_scratch = (128 if real_ckpt is not None else 16) if max_scratch_tokens is None else int(max_scratch_tokens)
 
     ref_model = reference_model
@@ -9630,7 +9792,9 @@ def export_inkling2_mini_ingot(
         snapshot_rows=max(num_state_rows - max_active - 1, 4),
     )
     kv_unit_bytes = inkling2_kv_unit_bytes("bf16", cfg)
-    max_pages_per_seq = max(64, (resolved_kv_cap + cfg.page_tokens - 1) // cfg.page_tokens)
+    stride_quantum = max(16, 64 // min(lane_cap, 64))
+    req_pages = math.ceil(cfg.context_limit / cfg.page_tokens)
+    max_pages_per_seq = align_up(max(64, req_pages), stride_quantum)
 
     _add_retained("executor.frame_index", 256)
     _add_retained("executor.submission_sequence", 256)
@@ -9713,11 +9877,12 @@ def export_inkling2_mini_ingot(
         }
     )
 
-    # Per-visit KV caches for exact GPU replay + dynamic KV_PAGES contract
-    kv_visit_bytes = align_up(resolved_kv_cap * cfg.kv_proj_out_features * 2, INGOT_PAGE_ALIGN_BYTES)
-    for v_idx in range(cfg.num_logical_layers):
-        _add_retained(f"kv.V{v_idx}.k", kv_visit_bytes, alignment=INGOT_PAGE_ALIGN_BYTES)
-        _add_retained(f"kv.V{v_idx}.v", kv_visit_bytes, alignment=INGOT_PAGE_ALIGN_BYTES)
+    # Local sliding-window circular ring KV caches (constant memory regardless of context_limit!).
+    # Global visits use dynamic paged KV_PAGES (`kv.global.V{gv}.{k,v}`) directly — zero duplicate storage!
+    kv_local_visit_bytes = align_up(local_kv_cap * cfg.kv_proj_out_features * 2, INGOT_PAGE_ALIGN_BYTES)
+    for v_idx in cfg.local_visit_indices:
+        _add_retained(f"kv.V{v_idx}.k", kv_local_visit_bytes, alignment=INGOT_PAGE_ALIGN_BYTES)
+        _add_retained(f"kv.V{v_idx}.v", kv_local_visit_bytes, alignment=INGOT_PAGE_ALIGN_BYTES)
 
     # Persistent per-layer draft KV caches for full-context MTP/DSpark & DFlash2 attention
     draft_kv_caps: list[int] = []
@@ -9747,7 +9912,6 @@ def export_inkling2_mini_ingot(
                 draft_kv_byte_sizes[dname] = dbytes
 
     kv_planes_contract: list[dict[str, Any]] = []
-    max_kv_pages_contract = max(16, cfg.context_limit // cfg.page_tokens)
     for gv in cfg.global_visit_indices:
         for suf in ("k", "v"):
             pname = f"kv.global.V{gv}.{suf}"
@@ -9764,7 +9928,7 @@ def export_inkling2_mini_ingot(
                     "sizing": {
                         "group": "kv_pages",
                         "unit_bytes": kv_unit_bytes,
-                        "maximum": max_kv_pages_contract,
+                        "maximum": 0,
                     },
                 }
             )
@@ -9945,7 +10109,8 @@ def export_inkling2_mini_ingot(
         _build_inkling2_forward_ops(
             cfg=cfg, m=prefill_cap, alloc_ids=alloc_ids, param_arena=param_arena, pso_map=pso_map,
             scratch_layout=scratch_layout, cont_row_bytes=cont_spec.row_bytes, num_state_rows=num_state_rows,
-            kv_cap=resolved_kv_cap, expert_mode=expert_mode, expert_meta=expert_meta, include_lm_head=False, first_op_barrier=2,
+            kv_cap=local_kv_cap, max_pages_per_seq=max_pages_per_seq, expert_mode=expert_mode,
+            expert_meta=expert_meta, include_lm_head=False, first_op_barrier=2,
             tap_layer_ids=tap_ids, tap_capture_mode="all_rows_and_last" if tap_ids else "none",
         )
     )
@@ -9988,7 +10153,8 @@ def export_inkling2_mini_ingot(
         _build_inkling2_forward_ops(
             cfg=cfg, m=prefill_cap, alloc_ids=alloc_ids, param_arena=param_arena, pso_map=pso_map,
             scratch_layout=scratch_layout, cont_row_bytes=cont_spec.row_bytes, num_state_rows=num_state_rows,
-            kv_cap=resolved_kv_cap, expert_mode=expert_mode, expert_meta=expert_meta, include_lm_head=True,
+            kv_cap=local_kv_cap, max_pages_per_seq=max_pages_per_seq, expert_mode=expert_mode,
+            expert_meta=expert_meta, include_lm_head=True,
             terminal_gather_last_row=True, first_op_barrier=2,
             tap_layer_ids=tap_ids, tap_capture_mode="all_rows_and_last" if tap_ids else "none",
         )
@@ -10038,7 +10204,8 @@ def export_inkling2_mini_ingot(
         _build_inkling2_forward_ops(
             cfg=cfg, m=1, alloc_ids=alloc_ids, param_arena=param_arena, pso_map=pso_map,
             scratch_layout=scratch_layout, cont_row_bytes=cont_spec.row_bytes, num_state_rows=num_state_rows,
-            kv_cap=resolved_kv_cap, expert_mode=expert_mode, expert_meta=expert_meta, include_lm_head=True, first_op_barrier=2,
+            kv_cap=local_kv_cap, max_pages_per_seq=max_pages_per_seq, expert_mode=expert_mode,
+            expert_meta=expert_meta, include_lm_head=True, first_op_barrier=2,
             tap_layer_ids=tap_ids, tap_capture_mode="all_rows_and_row0" if tap_ids else "none",
         )
     )
@@ -10062,12 +10229,14 @@ def export_inkling2_mini_ingot(
     direct_prefill_ops = _build_inkling2_forward_ops(
         cfg=cfg, m=prefill_cap, alloc_ids=alloc_ids, param_arena=param_arena, pso_map=pso_map,
         scratch_layout=scratch_layout, cont_row_bytes=cont_spec.row_bytes, num_state_rows=num_state_rows,
-        kv_cap=resolved_kv_cap, expert_mode=expert_mode, expert_meta=expert_meta, include_lm_head=True, first_op_barrier=0,
+        kv_cap=local_kv_cap, max_pages_per_seq=max_pages_per_seq, expert_mode=expert_mode,
+        expert_meta=expert_meta, include_lm_head=True, first_op_barrier=0,
     )
     direct_decode_ops = _build_inkling2_forward_ops(
         cfg=cfg, m=1, alloc_ids=alloc_ids, param_arena=param_arena, pso_map=pso_map,
         scratch_layout=scratch_layout, cont_row_bytes=cont_spec.row_bytes, num_state_rows=num_state_rows,
-        kv_cap=resolved_kv_cap, expert_mode=expert_mode, expert_meta=expert_meta, include_lm_head=True, first_op_barrier=0,
+        kv_cap=local_kv_cap, max_pages_per_seq=max_pages_per_seq, expert_mode=expert_mode,
+        expert_meta=expert_meta, include_lm_head=True, first_op_barrier=0,
     )
 
     programs_serialized: list[dict[str, Any]] = [
@@ -10199,7 +10368,7 @@ def export_inkling2_mini_ingot(
             scratch_layout=scratch_layout,
             cont_row_bytes=cont_spec.row_bytes,
             num_state_rows=num_state_rows,
-            kv_cap=resolved_kv_cap,
+            kv_cap=local_kv_cap,
             lane_cap=lane_cap,
             t_cap=t_cap,
             max_pages_per_seq=max_pages_per_seq,
@@ -10409,6 +10578,9 @@ def export_inkling2_mini_ingot(
             "ring_entries": cfg.ring_entries,
             "prefill_cap": prefill_cap,
             "scratch_bytes": scratch_bytes,
+            "max_pages_per_seq": max_pages_per_seq,
+            "local_kv_cap": local_kv_cap,
+            "local_kv_bytes": kv_local_visit_bytes,
             "draft_kv_byte_sizes": draft_kv_byte_sizes,
             "grammar_mask_bytes": align_up(lane_cap * ((cfg.vocab_size + 31) // 32) * 4, 256),
         },
@@ -10442,14 +10614,20 @@ class Inkling2MiniMetalRunner:
         self._cont_bytes = bundle.num_state_rows * bundle.state_row_bytes
         self.replay.allocate_buffer(self.alloc_ids["state.continuation_pool"], self._cont_bytes, False)
 
-        # Allocate dynamic KV planes (one K and one V plane per logical visit)
-        self._kv_plane_bytes = max(
-            bundle.kv_cap * self.cfg.num_key_value_heads * self.cfg.head_dim * 2,
-            ((bundle.kv_cap + self.cfg.page_tokens - 1) // self.cfg.page_tokens) * bundle.kv_unit_bytes,
+        # Allocate dynamic global KV_PAGES planes (one K and one V plane per global logical visit).
+        # Local sliding-window circular rings `kv.V{v}.{k,v}` are static retained_storage already allocated.
+        self.max_pages_per_seq = int(bundle.extra_metadata.get("max_pages_per_seq", 64))
+        self._local_kv_bytes = int(
+            bundle.extra_metadata.get(
+                "local_kv_bytes",
+                align_up(bundle.kv_cap * self.cfg.kv_proj_out_features * 2, INGOT_PAGE_ALIGN_BYTES),
+            )
         )
-        for v_idx in range(self.cfg.num_logical_layers):
-            self.replay.allocate_buffer(self.alloc_ids[f"kv.V{v_idx}.k"], self._kv_plane_bytes, False)
-            self.replay.allocate_buffer(self.alloc_ids[f"kv.V{v_idx}.v"], self._kv_plane_bytes, False)
+        self._num_global_kv_pages = max(1, (bundle.kv_cap + self.cfg.page_tokens - 1) // self.cfg.page_tokens)
+        self._global_kv_plane_bytes = self._num_global_kv_pages * bundle.kv_unit_bytes
+        for gv in self.cfg.global_visit_indices:
+            self.replay.allocate_buffer(self.alloc_ids[f"kv.global.V{gv}.k"], self._global_kv_plane_bytes, False)
+            self.replay.allocate_buffer(self.alloc_ids[f"kv.global.V{gv}.v"], self._global_kv_plane_bytes, False)
 
         self._ring_buf_sizes = {
             "ring.head": align_up(bundle.num_state_rows * 4, 256),
@@ -10475,12 +10653,25 @@ class Inkling2MiniMetalRunner:
             self._prog_ops[prog["name"]] = [_bundle_op_to_replay_op(op) for op in prog["ops"]]
         self.clear_kv_and_state()
 
+    def set_page_block_table(self, block_table: list[int] | np.ndarray) -> None:
+        bt = np.full((self.max_pages_per_seq,), -1, dtype=np.int32)
+        src = np.asarray(block_table, dtype=np.int32).ravel()
+        n = min(len(src), self.max_pages_per_seq)
+        if n > 0:
+            bt[:n] = src[:n]
+        self.replay.write_buffer(self.alloc_ids["abi.page_block_table"], bt.tobytes(), 0)
+
     def clear_kv_and_state(self) -> None:
         self.replay.write_buffer(self.alloc_ids["state.continuation_pool"], bytes(self._cont_bytes), 0)
-        kv_zeros = bytes(self._kv_plane_bytes)
-        for v_idx in range(self.cfg.num_logical_layers):
-            self.replay.write_buffer(self.alloc_ids[f"kv.V{v_idx}.k"], kv_zeros, 0)
-            self.replay.write_buffer(self.alloc_ids[f"kv.V{v_idx}.v"], kv_zeros, 0)
+        local_zeros = bytes(self._local_kv_bytes)
+        for v_idx in self.cfg.local_visit_indices:
+            self.replay.write_buffer(self.alloc_ids[f"kv.V{v_idx}.k"], local_zeros, 0)
+            self.replay.write_buffer(self.alloc_ids[f"kv.V{v_idx}.v"], local_zeros, 0)
+        global_zeros = bytes(self._global_kv_plane_bytes)
+        for gv in self.cfg.global_visit_indices:
+            self.replay.write_buffer(self.alloc_ids[f"kv.global.V{gv}.k"], global_zeros, 0)
+            self.replay.write_buffer(self.alloc_ids[f"kv.global.V{gv}.v"], global_zeros, 0)
+        self.set_page_block_table(list(range(self._num_global_kv_pages)))
         for name, nbytes in self._draft_kv_sizes.items():
             if name in self.alloc_ids:
                 self.replay.write_buffer(self.alloc_ids[name], bytes(nbytes), 0)
@@ -10510,9 +10701,12 @@ class Inkling2MiniMetalRunner:
         positions: list[int],
         *,
         state_slot: int = 1,
+        block_table: list[int] | None = None,
         poison_scratch: bool = True,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Execute direct looped-core prefill on Metal 4 GPU and return FP32 logits ``[T, V]``."""
+        if block_table is not None:
+            self.set_page_block_table(block_table)
         m_cap = int(self.bundle.extra_metadata.get("prefill_cap", 16))
         t_pad = np.zeros((m_cap,), dtype=np.int32)
         p_pad = np.full((m_cap,), -1, dtype=np.int32)
@@ -10533,9 +10727,12 @@ class Inkling2MiniMetalRunner:
         position: int,
         *,
         state_slot: int = 1,
+        block_table: list[int] | None = None,
         poison_scratch: bool = True,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Execute single-token looped-core decode on Metal 4 GPU and return FP32 logits ``[1, V]``."""
+        if block_table is not None:
+            self.set_page_block_table(block_table)
         self.replay.write_buffer(self.alloc_ids["abi.input_token_ids"], np.array([token_id], dtype=np.int32).tobytes(), 0)
         self.replay.write_buffer(self.alloc_ids["abi.input_positions"], np.array([position], dtype=np.int32).tobytes(), 0)
         self.replay.write_buffer(self.alloc_ids["abi.state_slot_ids"], np.array([state_slot], dtype=np.int32).tobytes(), 0)

@@ -29,7 +29,7 @@ import json
 import math
 import struct
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -13952,6 +13952,7 @@ def export_qwen4_moe_ingot(
     num_state_rows: int = 16,
     max_scratch_tokens: int = 64,
     for_live_serving: bool = False,
+    context_limit: int | None = None,
 ) -> ExportedQwen4MoeBundle:
     """Export a real, GPU-executable, Ed25519-signed 16 KiB ``ingot`` for Rung 2 ``qwen4_moe``.
 
@@ -13975,12 +13976,27 @@ def export_qwen4_moe_ingot(
     real_ckpt: Path | None = Path(checkpoint_dir) if checkpoint_dir is not None else None
     draft_ckpt: Path | None = Path(draft_checkpoint_dir) if draft_checkpoint_dir is not None else None
     if real_ckpt is not None:
-        v_ckpt = validate_qwen4_nvfp4_checkpoint(real_ckpt, require_shards_present=True)
+        resolved_ckpt_ctx = (
+            int(context_limit)
+            if context_limit is not None
+            else (config.context_limit if config is not QWEN4_35B_A3B_GEOMETRY else None)
+        )
+        v_ckpt = validate_qwen4_nvfp4_checkpoint(
+            real_ckpt,
+            require_shards_present=True,
+            context_limit=resolved_ckpt_ctx,
+        )
         config = v_ckpt.config
         if spec_mode == "dflash2" and draft_ckpt is not None:
             validate_qwen4_dflash2_checkpoint(draft_ckpt, target_config=config)
         tokenizer_bytes, chat_template_bytes = _load_qwen4_hf_frontend_assets(real_ckpt, config.vocab_size)
     else:
+        if context_limit is not None and int(context_limit) != config.context_limit:
+            config = replace(
+                config,
+                context_limit=int(context_limit),
+                max_position_embeddings=max(config.max_position_embeddings, int(context_limit)),
+            )
         tokenizer_bytes = _build_default_tokenizer_json(config.vocab_size)
         chat_template_bytes = DEFAULT_CHAT_TEMPLATE_JINJA
 
@@ -14334,12 +14350,12 @@ def export_qwen4_moe_ingot(
     kv_unit_bytes = qwen4_kv_unit_bytes(kv_suffix, config)
     max_state_rows_contract = max(num_state_rows, 1 + max_active * 4)
     max_kv_pages_contract = max(num_kv_pages, config.context_limit // config.page_tokens)
+    stride_quantum = max(16, 64 // min(lane_cap, 64))
     if include_live_serving:
         req_pages = math.ceil(config.context_limit / config.page_tokens)
-        stride_quantum = max(16, 64 // min(lane_cap, 64))
         max_pages_per_seq = align_up(max(64, req_pages), stride_quantum)
     else:
-        max_pages_per_seq = max(64, num_kv_pages)
+        max_pages_per_seq = align_up(max(64, num_kv_pages), stride_quantum)
 
     has_spec = spec_mode in ("mtp", "dflash2")
     if spec_mode == "dflash2":
@@ -14509,7 +14525,7 @@ def export_qwen4_moe_ingot(
                     "sizing": {
                         "group": "kv_pages",
                         "unit_bytes": kv_unit_bytes,
-                        "maximum": max_kv_pages_contract,
+                        "maximum": 0 if include_live_serving else max_kv_pages_contract,
                     },
                 }
             )
@@ -14695,7 +14711,14 @@ def export_qwen4_moe_ingot(
             )
         )
 
-    live_num_kv_pages = max_kv_pages_contract if include_live_serving else num_kv_pages
+    # When DynamicSizing.maximum == 0 (live serving), forge may allocate more physical KV pages
+    # than a single sequence's context_limit // page_tokens (e.g. multi-stream or prefix cache).
+    # Allow any physical page whose slot `phys_page * page_tokens + off` fits in positive int32.
+    live_num_kv_pages = (
+        (0x7FFF_FFFF // max(1, config.page_tokens))
+        if include_live_serving
+        else num_kv_pages
+    )
     live_num_state_rows = max_state_rows_contract if include_live_serving else num_state_rows
     steer_key = "abi.token_steering_scale" if include_live_serving else "abi.core_param_steering_scale"
 

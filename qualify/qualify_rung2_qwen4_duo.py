@@ -29,6 +29,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -161,9 +162,19 @@ def _run_live_http_serve_smoke(
                 "error": f"health check timed out after {startup_timeout_s}s: {last_err}",
             }
 
+        served_model = "Qwen/Qwen4-35B-A3B"
+        try:
+            with urllib.request.urlopen(f"{base_url}/v1/models", timeout=5.0) as mresp:
+                mbody = json.loads(mresp.read().decode("utf-8"))
+                mdata = mbody.get("data") or []
+                if mdata and isinstance(mdata[0], dict) and mdata[0].get("id"):
+                    served_model = str(mdata[0]["id"])
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            pass
+
         payload = json.dumps(
             {
-                "model": "qwen4",
+                "model": served_model,
                 "messages": [{"role": "user", "content": "Say hello in one sentence."}],
                 "max_tokens": int(max_tokens),
                 "temperature": 0.0,
@@ -260,6 +271,7 @@ def run_rung2_qualification(
     speculative_method: str = "none",
     draft_checkpoint_dir: Path | None = None,
     ple_storage: str = "ssd",
+    context_limit: int | None = None,
     export_out: Path | None = None,
     serve_smoke: bool = False,
     superalloy_bin: Path | None = None,
@@ -316,7 +328,11 @@ def run_rung2_qualification(
     # Real nvidia/Qwen4-35B-A3B-NVFP4 checkpoint export + optional live HTTP serve-smoke mode
     if not synthetic_smoke:
         assert checkpoint_dir is not None
-        v_ckpt = validate_qwen4_nvfp4_checkpoint(checkpoint_dir, require_shards_present=True)
+        v_ckpt = validate_qwen4_nvfp4_checkpoint(
+            checkpoint_dir,
+            require_shards_present=True,
+            context_limit=context_limit,
+        )
         v_draft = (
             validate_qwen4_dflash2_checkpoint(draft_checkpoint_dir, target_config=v_ckpt.config)
             if (speculative_method == "dflash2" and draft_checkpoint_dir is not None)
@@ -333,6 +349,7 @@ def run_rung2_qualification(
             arm_name=arm_name,
             kv_precision=kv_precision,
             config=v_ckpt.config,
+            context_limit=v_ckpt.config.context_limit,
             checkpoint_dir=checkpoint_dir,
             speculative_method=speculative_method,
             draft_checkpoint_dir=draft_checkpoint_dir,
@@ -369,6 +386,7 @@ def run_rung2_qualification(
             "draft_checkpoint_dir": None if draft_checkpoint_dir is None else str(draft_checkpoint_dir),
             "arm": arm_name,
             "kv_precision": kv_precision,
+            "context_limit": int(v_ckpt.config.context_limit),
             "speculative_method": speculative_method,
             "ple_storage": ple_storage,
             "ple_sidecar_path": bundle.extra_metadata.get("ple_sidecar_path"),
@@ -407,6 +425,12 @@ def run_rung2_qualification(
     try:
         if synthetic_smoke:
             cfg = synthetic_rung2_smoke_config()
+            if context_limit is not None:
+                cfg = replace(
+                    cfg,
+                    context_limit=int(context_limit),
+                    max_position_embeddings=max(cfg.max_position_embeddings, int(context_limit)),
+                )
             ref_model = make_seeded_qwen4_moe_reference(
                 cfg,
                 seed=seed,
@@ -723,6 +747,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--arm", default="bf16", choices=["bf16", "mxfp4", "pqa8", "nvfp4"])
     parser.add_argument("--kv-precision", default="4o6", choices=["auto", "bf16", "fp8", "4o6"])
+    parser.add_argument(
+        "--context-limit",
+        type=int,
+        default=None,
+        help="Max sequence context limit in tokens (default: checkpoint native max_position_embeddings for --checkpoint-dir; 2048 for --synthetic-smoke)",
+    )
     parser.add_argument("--eval-tokens", type=int, default=16)
     parser.add_argument("--steering-strength", type=float, default=4.15)
     parser.add_argument("--receipt-path", type=Path, default=None)
@@ -742,6 +772,7 @@ def main(argv: list[str] | None = None) -> int:
         speculative_method=args.speculative_method,
         draft_checkpoint_dir=args.draft_checkpoint_dir,
         ple_storage=args.ple_storage,
+        context_limit=args.context_limit,
         export_out=args.export_out,
         serve_smoke=args.serve_smoke,
         superalloy_bin=args.superalloy_bin,

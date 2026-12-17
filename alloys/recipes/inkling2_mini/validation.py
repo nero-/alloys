@@ -78,7 +78,7 @@ def _req_float(mapping: Mapping[str, Any], key: str, *, positive: bool = True) -
 def validate_inkling2_mini_config(
     config_dict: Mapping[str, Any],
     *,
-    context_limit: int = 16_384,
+    context_limit: int | None = 16_384,
     page_tokens: int = 128,
     require_canonical_mini: bool = False,
 ) -> Inkling2MiniConfig:
@@ -206,6 +206,20 @@ def validate_inkling2_mini_config(
             target_layer_ids=tuple(int(i) for i in m.get("target_layer_ids", INKLING2_MINI_TARGET_TAP_IDS)),
         )
 
+    resolved_context_limit = (
+        (model_max_length // page_tokens) * page_tokens
+        if context_limit is None
+        else int(context_limit)
+    )
+    if resolved_context_limit <= 0:
+        raise ConfigValidationError(
+            f"context_limit ({resolved_context_limit}) must be positive"
+        )
+    if resolved_context_limit > model_max_length:
+        raise ConfigValidationError(
+            f"context_limit ({resolved_context_limit}) exceeds model_max_length ({model_max_length})"
+        )
+
     cfg = Inkling2MiniConfig(
         model_type=str(model_type),
         architecture=str(architectures[0]) if isinstance(architectures, (list, tuple)) and architectures else "Inkling2LoopForConditionalGeneration",
@@ -240,7 +254,7 @@ def validate_inkling2_mini_config(
         rms_norm_eps=rms_norm_eps,
         model_max_length=model_max_length,
         eos_token_id=eos_token_id,
-        context_limit=context_limit,
+        context_limit=resolved_context_limit,
         page_tokens=page_tokens,
         loop_config=loop_cfg,
         vision_config=vision_cfg,
@@ -388,6 +402,7 @@ def validate_inkling2_mini_checkpoint(
     checkpoint_dir: str | Path,
     *,
     require_shards_present: bool = False,
+    context_limit: int | None = None,
 ) -> ValidatedInkling2Checkpoint:
     """Validate a real ``thinkingmachines/Inkling-2-Mini`` checkpoint directory."""
     root = Path(checkpoint_dir)
@@ -399,7 +414,11 @@ def validate_inkling2_mini_checkpoint(
             raise FileNotFoundError(f"Missing required Inkling-2-Mini file {req_file!r} in {root}")
 
     raw_cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
-    cfg = validate_inkling2_mini_config(raw_cfg, require_canonical_mini=True)
+    cfg = validate_inkling2_mini_config(
+        raw_cfg,
+        context_limit=context_limit,
+        require_canonical_mini=True,
+    )
 
     # Validate hf_quant_config.json precision groups (NVFP4 layers 0..19 + MXFP8 layers 20..23)
     quant_cfg = json.loads((root / "hf_quant_config.json").read_text(encoding="utf-8"))

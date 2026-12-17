@@ -97,7 +97,7 @@ def validate_gdn_state_precision(precision: str) -> str:
 def validate_qwen4_moe_config(
     config_dict: Mapping[str, Any],
     *,
-    context_limit: int = 32_768,
+    context_limit: int | None = 32_768,
     page_tokens: int = 64,
     require_3_to_1_hybrid: bool = True,
     require_d256: bool = True,
@@ -325,9 +325,18 @@ def validate_qwen4_moe_config(
     tie_word_embeddings = bool(tie_raw) if tie_raw is not None else False
     resolved_arch = str(architectures[0]) if isinstance(architectures, (list, tuple)) and architectures else "Qwen4MoeForCausalLM"
 
-    if context_limit > max_position_embeddings:
+    resolved_context_limit = (
+        (max_position_embeddings // page_tokens) * page_tokens
+        if context_limit is None
+        else int(context_limit)
+    )
+    if resolved_context_limit <= 0:
         raise ConfigValidationError(
-            f"context_limit ({context_limit}) exceeds max_position_embeddings ({max_position_embeddings})"
+            f"context_limit ({resolved_context_limit}) must be positive"
+        )
+    if resolved_context_limit > max_position_embeddings:
+        raise ConfigValidationError(
+            f"context_limit ({resolved_context_limit}) exceeds max_position_embeddings ({max_position_embeddings})"
         )
 
     cfg = Qwen4MoeConfig(
@@ -366,7 +375,7 @@ def validate_qwen4_moe_config(
         rms_norm_eps=rms_norm_eps,
         rope_theta=rope_theta,
         max_position_embeddings=max_position_embeddings,
-        context_limit=context_limit,
+        context_limit=resolved_context_limit,
         page_tokens=page_tokens,
         mtp_vision_params=mtp_vision_params,
         layer_types=layer_types,
@@ -652,7 +661,7 @@ def validate_qwen4_nvfp4_checkpoint(
     checkpoint_dir: str | Path,
     *,
     require_shards_present: bool = False,
-    context_limit: int = 32_768,
+    context_limit: int | None = None,
 ) -> ValidatedQwen4Nvfp4Checkpoint:
     """Validate real ``nvidia/Qwen4-35B-A3B-NVFP4`` checkpoint layout & quant metadata."""
     cdir = Path(checkpoint_dir)

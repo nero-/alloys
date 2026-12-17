@@ -552,6 +552,8 @@ def _serve_and_query_live(
             str(port),
             "--min-cached-tokens-per-active",
             "32",
+            "--kv-cache-limit",
+            "concurrency",
             "--trust-file",
             str(trust),
         ],
@@ -705,7 +707,7 @@ def test_inkling2_gpu_draft_parity_and_live_superalloy_speculative_e2e(tmp_path:
             lw.w2_down.mul_(0.05)
 
     chat_req = {
-        "model": "inkling2_mini",
+        "model": "thinkingmachines/Inkling-2-Mini",
         "messages": [{"role": "user", "content": "Test multi-chunk prefill and speculative decode"}],
         "max_tokens": 24,
         "temperature": 0.01,
@@ -900,7 +902,7 @@ def test_inkling2_gpu_draft_parity_and_live_superalloy_speculative_e2e(tmp_path:
         num_state_rows=6,
         max_scratch_tokens=16,
     )
-    eos_req = {"model": "inkling2_mini", "messages": [{"role": "user", "content": "go"}], "max_tokens": 20, "temperature": 0.01}
+    eos_req = {"model": "thinkingmachines/Inkling-2-Mini", "messages": [{"role": "user", "content": "go"}], "max_tokens": 20, "temperature": 0.01}
     r_en, _ = _serve_and_query_live(b_eos_none.ingot_path, [eos_req])
     r_ed, _ = _serve_and_query_live(b_eos_df.ingot_path, [eos_req])
     assert r_en[0]["choices"][0]["message"]["content"] == "ABCD"
@@ -2146,3 +2148,246 @@ def test_inkling2_m35b_dflash2_2stage_selector_bf16_mma_and_nvfp4_moe_gate(tmp_p
     )
     assert s8_us < 320.0, f"M=8 shared-8u grouped NVFP4 MoE too slow: {s8_us:.1f} us >= 320 us"
     assert s32_gbs >= 240.0, f"M=8 diverse-32u grouped NVFP4 MoE BW below 240 GB/s: {s32_gbs:.1f} GB/s"
+
+
+def test_inkling2_1m_context_uncapped_kv_pages_and_gpu_exec(tmp_path: Path) -> None:
+    """Verify Inkling-2-Mini exports cleanly at full 1M (1,048,576) context with uncapped KV_PAGES
+    (maximum=0), constant-memory local sliding-window rings, paged 64-bit global KV, and executes
+    cleanly on Metal 4 GPU all the way to pos = 1,048,575 (page 8,191)."""
+    from dataclasses import replace
+    import importlib.util
+    import superalloy_crucible as crucible
+    from alloys.recipes.inkling2_mini.exporter import (
+        Inkling2MiniMetalRunner,
+        export_inkling2_mini_ingot,
+    )
+    from alloys.recipes.inkling2_mini.reference import make_seeded_inkling2_smoke_config
+    from alloys.recipes.inkling2_mini.validation import validate_inkling2_mini_config
+
+    qual_path = Path(__file__).resolve().parent.parent / "qualify" / "qualify_rung3_inkling2.py"
+    spec_q = importlib.util.spec_from_file_location("_qual_ink2_1m", qual_path)
+    assert spec_q is not None and spec_q.loader is not None
+    qual_mod = importlib.util.module_from_spec(spec_q)
+    spec_q.loader.exec_module(qual_mod)
+    _parse_ink2_args = qual_mod._parse_args
+
+    # 1. Verify config validator defaults context_limit=None -> native model_max_length (1M)
+    smoke_cfg = make_seeded_inkling2_smoke_config()
+    raw_1m = {
+        "model_type": "inkling2_loop",
+        "architectures": ["Inkling2LoopForConditionalGeneration"],
+        "eos_token_id": smoke_cfg.eos_token_id,
+        "text_config": {
+            "num_hidden_layers": smoke_cfg.num_hidden_layers,
+            "hidden_size": smoke_cfg.hidden_size,
+            "num_attention_heads": smoke_cfg.num_attention_heads,
+            "num_key_value_heads": smoke_cfg.num_key_value_heads,
+            "head_dim": smoke_cfg.head_dim,
+            "d_rel": smoke_cfg.d_rel,
+            "rel_extent": smoke_cfg.rel_extent,
+            "sliding_window_size": smoke_cfg.sliding_window_size,
+            "local_layer_ids": list(smoke_cfg.local_layer_ids),
+            "sconv_kernel_size": smoke_cfg.sconv_kernel_size,
+            "n_layers_per_attn_res_block": smoke_cfg.n_layers_per_attn_res_block,
+            "attn_res_normalize_values": True,
+            "n_routed_experts": smoke_cfg.n_routed_experts,
+            "num_experts_per_tok": smoke_cfg.num_experts_per_tok,
+            "n_shared_experts": 0,
+            "intermediate_size": smoke_cfg.intermediate_size,
+            "mlp_gate_softcap": smoke_cfg.mlp_gate_softcap,
+            "mlp_up_softcap": smoke_cfg.mlp_up_softcap,
+            "route_scale": smoke_cfg.route_scale,
+            "use_gate_bias": True,
+            "vocab_size": smoke_cfg.vocab_size,
+            "unpadded_vocab_size": smoke_cfg.unpadded_vocab_size,
+            "final_logit_softcapping": smoke_cfg.final_logit_softcapping,
+            "qk_l2_clip_threshold": smoke_cfg.qk_l2_clip_threshold,
+            "rel_l2_clip_threshold": smoke_cfg.rel_l2_clip_threshold,
+            "use_value_norm_no_gamma": True,
+            "log_scaling_n_floor": smoke_cfg.log_scaling_n_floor,
+            "log_scaling_alpha": smoke_cfg.log_scaling_alpha,
+            "rms_norm_eps": smoke_cfg.rms_norm_eps,
+            "model_max_length": 1_048_576,
+            "loop_config": {
+                "core_start": smoke_cfg.loop_config.core_start,
+                "core_end": smoke_cfg.loop_config.core_end,
+                "num_passes": smoke_cfg.loop_config.num_passes,
+                "gate_rank": smoke_cfg.loop_config.gate_rank,
+                "is_varloop": False,
+            },
+        },
+        "mtp_config": {
+            "hidden_size": smoke_cfg.mtp_config.hidden_size,
+            "num_hidden_layers": smoke_cfg.mtp_config.num_hidden_layers,
+            "num_attention_heads": smoke_cfg.mtp_config.num_attention_heads,
+            "num_key_value_heads": smoke_cfg.mtp_config.num_key_value_heads,
+            "head_dim": smoke_cfg.mtp_config.head_dim,
+            "intermediate_size": smoke_cfg.mtp_config.intermediate_size,
+            "block_size": smoke_cfg.mtp_config.block_size,
+            "markov_rank": smoke_cfg.mtp_config.markov_rank,
+            "markov_head_type": "rnn_hidden",
+            "target_layer_ids": list(smoke_cfg.mtp_config.target_layer_ids),
+        },
+    }
+    cfg_val = validate_inkling2_mini_config(raw_1m, context_limit=None)
+    assert cfg_val.context_limit == 1_048_576
+    assert cfg_val.page_tokens == 128
+
+    # 2. Verify CLI --context-limit parsing
+    ns_default = _parse_ink2_args(["--synthetic-smoke"])
+    assert ns_default.context_limit is None
+    ns_explicit = _parse_ink2_args(["--checkpoint-dir", "/tmp/x", "--context-limit", "1048576"])
+    assert ns_explicit.context_limit == 1_048_576
+
+    # 3. Export synthetic micro-model at full 1M context (page_tokens=128 -> max_pages_per_seq=8192)
+    cfg_1m = replace(
+        smoke_cfg,
+        context_limit=1_048_576,
+        model_max_length=1_048_576,
+        page_tokens=128,
+    )
+    ingot_path = tmp_path / "inkling2_1m.safetensors"
+    bundle = export_inkling2_mini_ingot(
+        output_path=ingot_path,
+        arm_name="bf16",
+        speculative_method="none",
+        config=cfg_1m,
+        max_active=4,
+        kv_cap=128,
+        num_state_rows=8,
+        max_scratch_tokens=16,
+    )
+    assert bundle.config.context_limit == 1_048_576
+    assert bundle.extra_metadata["max_pages_per_seq"] == 8_192
+
+    # Local visits only exist as static circular ring kv.V*; global visits ONLY live in dynamic kv.global.V*
+    for lv in cfg_1m.local_visit_indices:
+        assert f"kv.V{lv}.k" in bundle.alloc_ids
+        assert f"kv.global.V{lv}.k" not in bundle.alloc_ids
+    for gv in cfg_1m.global_visit_indices:
+        assert f"kv.global.V{gv}.k" in bundle.alloc_ids
+        assert f"kv.V{gv}.k" not in bundle.alloc_ids
+
+    # Verify signed ingot contract via crucible.verify_ingot (PreparedContract::validate())
+    ver = dict(crucible.verify_ingot(str(bundle.ingot_path), bundle.public_key_hex))
+    assert ver.get("signature_verified") is True
+    assert ver.get("contract_verified") is True
+    assert ver.get("alignment_verified") is True
+
+    deployments = ver.get("deployments") or []
+    assert deployments
+    dep0 = deployments[0]
+    assert int(dep0["max_sequence_tokens"]) == 1_048_576
+    assert int(dep0["page_tokens"]) == 128
+
+    # Verify DynamicSizing.maximum == 0 on EVERY KV_PAGES allocation directly from signed protobuf RankBody
+    from safetensors import safe_open
+
+    def _pb_fields(buf: bytes) -> list[tuple[int, int, int | bytes]]:
+        out: list[tuple[int, int, int | bytes]] = []
+        i, n = 0, len(buf)
+        while i < n:
+            tag = 0
+            shift = 0
+            while True:
+                b = buf[i]
+                i += 1
+                tag |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            fnum, wtype = tag >> 3, tag & 7
+            if wtype == 0:
+                val = 0
+                shift = 0
+                while True:
+                    b = buf[i]
+                    i += 1
+                    val |= (b & 0x7F) << shift
+                    if not (b & 0x80):
+                        break
+                    shift += 7
+                out.append((fnum, wtype, val))
+            elif wtype == 2:
+                ln = 0
+                shift = 0
+                while True:
+                    b = buf[i]
+                    i += 1
+                    ln |= (b & 0x7F) << shift
+                    if not (b & 0x80):
+                        break
+                    shift += 7
+                out.append((fnum, wtype, buf[i : i + ln]))
+                i += ln
+            elif wtype == 5:
+                out.append((fnum, wtype, buf[i : i + 4]))
+                i += 4
+            elif wtype == 1:
+                out.append((fnum, wtype, buf[i : i + 8]))
+                i += 8
+            else:
+                raise AssertionError(f"Unsupported protobuf wire type {wtype}")
+        return out
+
+    with safe_open(str(bundle.ingot_path), framework="numpy") as sf:
+        pc_raw = sf.get_tensor("ingot.manifest").tobytes()
+    kv_max_by_name: dict[str, int] = {}
+    bt_nbytes_pb: int | None = None
+    for fnum, wtype, fval in _pb_fields(pc_raw):
+        if fnum == 7 and wtype == 2 and isinstance(fval, bytes):  # ProtectedCore.ranks
+            for rf, rw, rv in _pb_fields(fval):
+                if rf == 3 and rw == 2 and isinstance(rv, bytes):  # SignedRank.body (RankBody)
+                    for bf, bw, bv in _pb_fields(rv):
+                        if bf == 3 and bw == 2 and isinstance(bv, bytes):  # RankBody.allocations
+                            aname, anbytes, dyn_grp, dyn_max = "", 0, 0, 0
+                            for af, aw, av in _pb_fields(bv):
+                                if af == 2 and isinstance(av, bytes):
+                                    aname = av.decode("utf-8")
+                                elif af == 4 and isinstance(av, int):
+                                    anbytes = av
+                                elif af == 6 and isinstance(av, bytes):  # DynamicSizing
+                                    for sf_n, _, sf_v in _pb_fields(av):
+                                        if sf_n == 1 and isinstance(sf_v, int):
+                                            dyn_grp = sf_v
+                                        elif sf_n == 3 and isinstance(sf_v, int):
+                                            dyn_max = sf_v
+                            if dyn_grp == 2:  # DynamicCapacityGroup::KvPages
+                                kv_max_by_name[aname] = dyn_max
+                            if aname == "abi.page_block_table":
+                                bt_nbytes_pb = anbytes
+    assert len(kv_max_by_name) == 2 * cfg_1m.num_global_visits
+    assert all(v == 0 for v in kv_max_by_name.values()), f"Expected uncapped maximum=0, got {kv_max_by_name}"
+    assert bt_nbytes_pb == 4 * 8_192 * 4 == 131_072
+    assert bt_nbytes_pb % 16_384 == 0
+
+    # 4. Execute on real Metal 4 GPU at low positions AND 1M ceiling pos=1,048,572..1,048,575 (page 8,191!)
+    runner = Inkling2MiniMetalRunner(bundle)
+    assert runner.max_pages_per_seq == 8_192
+    assert len(runner.replay.read_buffer(runner.alloc_ids["abi.page_block_table"], 0, 131_072)) == 131_072
+    lg_low, _ = runner.run_prefill([3, 7, 11, 5], [0, 1, 2, 3], state_slot=1)
+    assert np.all(np.isfinite(lg_low[:, : cfg_1m.unpadded_vocab_size]))
+    assert np.all(np.isneginf(lg_low[:, cfg_1m.unpadded_vocab_size :]))
+
+    # Map logical page 8,191 (tokens 1,048,448..1,048,575) -> physical page 0, rest -1
+    bt_1m = [-1] * 8_191 + [0]
+    runner.clear_kv_and_state()
+    lg_1m_pre, _ = runner.run_prefill(
+        [3, 7, 11],
+        [1_048_572, 1_048_573, 1_048_574],
+        state_slot=1,
+        block_table=bt_1m,
+    )
+    assert np.all(np.isfinite(lg_1m_pre[:, : cfg_1m.unpadded_vocab_size]))
+    assert np.all(np.isneginf(lg_1m_pre[:, cfg_1m.unpadded_vocab_size :]))
+
+    lg_1m_dec, _ = runner.run_decode(
+        9,
+        1_048_575,
+        state_slot=1,
+        block_table=bt_1m,
+    )
+    assert np.all(np.isfinite(lg_1m_dec[:, : cfg_1m.unpadded_vocab_size]))
+    assert np.all(np.isneginf(lg_1m_dec[:, cfg_1m.unpadded_vocab_size :]))
+    assert runner.verify_null_row_zero()
+

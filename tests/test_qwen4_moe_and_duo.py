@@ -642,6 +642,8 @@ def test_qwen4_live_superalloy_run_speculative_e2e(tmp_path: Path) -> None:
                 str(trust_path),
                 "--min-cached-tokens-per-active",
                 "512",
+                "--kv-cache-limit",
+                "concurrency",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -665,7 +667,7 @@ def test_qwen4_live_superalloy_run_speculative_e2e(tmp_path: Path) -> None:
             for msg in prompts:
                 payload = json.dumps(
                     {
-                        "model": "qwen4",
+                        "model": "Qwen/Qwen4-35B-A3B",
                         "messages": [{"role": "user", "content": msg}],
                         "max_tokens": max_tokens,
                         "temperature": 0.01,
@@ -4633,4 +4635,220 @@ def test_qwen4_nvfp4_ple_uma_streaming_and_program_wiring(tmp_path: Path) -> Non
     assert (ssd_dir / "ple_ssd_scales.bin").stat().st_size == total_ple_rows * (head_dim_ple // 16)
     manifest = json.loads((ssd_dir / "ple_ssd_manifest.json").read_text(encoding="utf-8"))
     assert manifest["format"] == "nvfp4" and manifest["total_rows"] == total_ple_rows
+
+
+def test_qwen4_1m_context_uncapped_kv_pages_and_gpu_exec(tmp_path: Path) -> None:
+    """Verify Qwen4 exports cleanly at full 1M (1,048,576) context with uncapped KV_PAGES (maximum=0)
+    and executes cleanly on Metal 4 GPU all the way to pos = 1,048,575 (page 16,383)."""
+    import importlib.util
+    import json
+    import superalloy_crucible as crucible
+    from alloys.recipes.qwen4_moe.exporter import (
+        Qwen4MoeMetalRunner,
+        export_qwen4_moe_ingot,
+    )
+    from alloys.recipes.qwen4_moe.spec import Qwen4MoeConfig
+    from alloys.recipes.qwen4_moe.validation import validate_qwen4_moe_config
+
+    qual_path = Path(__file__).resolve().parent.parent / "qualify" / "qualify_rung2_qwen4_duo.py"
+    spec_q = importlib.util.spec_from_file_location("_qual_q4_1m", qual_path)
+    assert spec_q is not None and spec_q.loader is not None
+    qual_mod = importlib.util.module_from_spec(spec_q)
+    spec_q.loader.exec_module(qual_mod)
+    _parse_q4_args = qual_mod._parse_args
+
+    # 1. Verify config validator defaults context_limit=None -> native max_position_embeddings (1M)
+    cfg_1m_validated = validate_qwen4_moe_config(
+        {
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForCausalLM"],
+            "num_hidden_layers": 4,
+            "hidden_size": 256,
+            "intermediate_size": 128,
+            "shared_expert_intermediate_size": 256,
+            "num_local_experts": 8,
+            "num_experts_per_tok": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 256,
+            "max_position_embeddings": 1_048_576,
+            "ple_vocab_size": 0,
+        },
+        context_limit=None,
+    )
+    assert cfg_1m_validated.context_limit == 1_048_576
+    assert cfg_1m_validated.page_tokens == 64
+
+    # 2. Verify CLI --context-limit parsing
+    ns_default = _parse_q4_args(["--synthetic-smoke"])
+    assert ns_default.context_limit is None
+    ns_explicit = _parse_q4_args(["--checkpoint-dir", "/tmp/x", "--context-limit", "1048576"])
+    assert ns_explicit.context_limit == 1_048_576
+
+    # 3. Export synthetic micro-model at full 1M context with for_live_serving=True
+    cfg_1m = Qwen4MoeConfig(
+        num_hidden_layers=4,
+        hidden_size=128,
+        intermediate_size=64,
+        shared_expert_intermediate_size=128,
+        num_local_experts=8,
+        num_experts_per_tok=2,
+        num_hc_streams=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=256,
+        qsa_top_k_pages=8,
+        has_qsa_output_gate=True,
+        num_gdn_heads=4,
+        gdn_key_dim=64,
+        gdn_value_dim=64,
+        gdn_conv_kernel=4,
+        gdn_ratio=3,
+        gdn_state_precision="fp32",
+        ple_vocab_size=0,
+        ple_dim=128,
+        ple_layer_index=2,
+        vocab_size=256,
+        max_position_embeddings=1_048_576,
+        context_limit=1_048_576,
+        page_tokens=64,
+        mtp_vision_params=0,
+    )
+    ingot_path = tmp_path / "qwen4_1m_live.safetensors"
+    bundle = export_qwen4_moe_ingot(
+        output_path=ingot_path,
+        arm_name="bf16",
+        kv_precision="4o6",
+        config=cfg_1m,
+        max_active=4,
+        num_kv_pages=4,
+        num_state_rows=8,
+        max_scratch_tokens=16,
+        for_live_serving=True,
+    )
+    assert bundle.config.context_limit == 1_048_576
+    assert bundle.extra_metadata["max_pages_per_seq"] == 16_384
+
+    # Verify signed ingot contract via crucible.verify_ingot (PreparedContract::validate())
+    ver = dict(crucible.verify_ingot(str(bundle.ingot_path), bundle.public_key_hex))
+    assert ver.get("signature_verified") is True
+    assert ver.get("contract_verified") is True
+    assert ver.get("alignment_verified") is True
+
+    deployments = ver.get("deployments") or []
+    assert deployments, f"Expected deployments in verify_ingot report, got keys={list(ver.keys())}"
+    dep0 = deployments[0]
+    assert int(dep0["max_sequence_tokens"]) == 1_048_576
+    assert int(dep0["page_tokens"]) == 64
+
+    # Verify DynamicSizing.maximum == 0 on EVERY KV_PAGES allocation directly from signed protobuf RankBody
+    from safetensors import safe_open
+
+    def _pb_fields(buf: bytes) -> list[tuple[int, int, int | bytes]]:
+        out: list[tuple[int, int, int | bytes]] = []
+        i, n = 0, len(buf)
+        while i < n:
+            tag = 0
+            shift = 0
+            while True:
+                b = buf[i]
+                i += 1
+                tag |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            fnum, wtype = tag >> 3, tag & 7
+            if wtype == 0:
+                val = 0
+                shift = 0
+                while True:
+                    b = buf[i]
+                    i += 1
+                    val |= (b & 0x7F) << shift
+                    if not (b & 0x80):
+                        break
+                    shift += 7
+                out.append((fnum, wtype, val))
+            elif wtype == 2:
+                ln = 0
+                shift = 0
+                while True:
+                    b = buf[i]
+                    i += 1
+                    ln |= (b & 0x7F) << shift
+                    if not (b & 0x80):
+                        break
+                    shift += 7
+                out.append((fnum, wtype, buf[i : i + ln]))
+                i += ln
+            elif wtype == 5:
+                out.append((fnum, wtype, buf[i : i + 4]))
+                i += 4
+            elif wtype == 1:
+                out.append((fnum, wtype, buf[i : i + 8]))
+                i += 8
+            else:
+                raise AssertionError(f"Unsupported protobuf wire type {wtype}")
+        return out
+
+    with safe_open(str(bundle.ingot_path), framework="numpy") as sf:
+        pc_raw = sf.get_tensor("ingot.manifest").tobytes()
+    kv_max_by_name: dict[str, int] = {}
+    bt_nbytes_pb: int | None = None
+    for fnum, wtype, fval in _pb_fields(pc_raw):
+        if fnum == 7 and wtype == 2 and isinstance(fval, bytes):  # ProtectedCore.ranks
+            for rf, rw, rv in _pb_fields(fval):
+                if rf == 3 and rw == 2 and isinstance(rv, bytes):  # SignedRank.body (RankBody)
+                    for bf, bw, bv in _pb_fields(rv):
+                        if bf == 3 and bw == 2 and isinstance(bv, bytes):  # RankBody.allocations
+                            aname, anbytes, dyn_grp, dyn_max = "", 0, 0, 0
+                            for af, aw, av in _pb_fields(bv):
+                                if af == 2 and isinstance(av, bytes):
+                                    aname = av.decode("utf-8")
+                                elif af == 4 and isinstance(av, int):
+                                    anbytes = av
+                                elif af == 6 and isinstance(av, bytes):  # DynamicSizing
+                                    for sf_n, _, sf_v in _pb_fields(av):
+                                        if sf_n == 1 and isinstance(sf_v, int):
+                                            dyn_grp = sf_v
+                                        elif sf_n == 3 and isinstance(sf_v, int):
+                                            dyn_max = sf_v
+                            if dyn_grp == 2:  # DynamicCapacityGroup::KvPages
+                                kv_max_by_name[aname] = dyn_max
+                            if aname == "abi.page_block_table":
+                                bt_nbytes_pb = anbytes
+    assert len(kv_max_by_name) == 2 * cfg_1m.num_qsa_layers
+    assert all(v == 0 for v in kv_max_by_name.values()), f"Expected uncapped maximum=0, got {kv_max_by_name}"
+    assert bt_nbytes_pb == 4 * 16_384 * 4 == 262_144
+    assert bt_nbytes_pb % 16_384 == 0
+
+    # 4. Execute on real Metal 4 GPU at both pos=0..3 AND 1M ceiling pos=1,048,572..1,048,575 (page 16,383!)
+    runner = Qwen4MoeMetalRunner(bundle)
+    assert runner.max_pages_per_seq == 16_384
+    assert len(runner.replay.read_buffer(runner.alloc_ids["abi.page_block_table"], 0, 262_144)) == 262_144
+    lg_low, _ = runner.run_prefill([1, 2, 3, 4], [0, 1, 2, 3], [0, 1, 2, 3], [0], kv_len=4)
+    assert lg_low is not None and np.all(np.isfinite(lg_low))
+
+    # Map logical page 16,383 (tokens 1,048,512..1,048,575) -> physical page 0, rest -1
+    bt_1m = [-1] * 16_383 + [0]
+    runner.clear_kv_and_state()
+    lg_1m_pre, _ = runner.run_prefill(
+        [5, 6, 7],
+        [1_048_572, 1_048_573, 1_048_574],
+        [60, 61, 62],
+        bt_1m,
+        kv_len=1_048_575,
+    )
+    assert lg_1m_pre is not None and np.all(np.isfinite(lg_1m_pre))
+    lg_1m_dec, _ = runner.run_decode(
+        [8],
+        [1_048_575],
+        [63],
+        [bt_1m],
+        [1_048_576],
+    )
+    assert np.all(np.isfinite(lg_1m_dec))
+    assert runner.verify_null_row_zero()
+
 

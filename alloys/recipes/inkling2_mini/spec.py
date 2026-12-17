@@ -1305,7 +1305,7 @@ def build_prepared_artifacts(
             Sizing(
                 group=DynamicCapacityGroup.KV_PAGES,
                 unit_bytes=plane.total_bytes_per_page,
-                maximum=kv_pages,
+                maximum=0,
             ),
             planned_units=kv_pages,
         )

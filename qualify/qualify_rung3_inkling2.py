@@ -30,6 +30,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -165,12 +166,22 @@ def _run_live_http_serve_smoke(
                 "passed": False,
             }
 
+        served_model = "thinkingmachines/Inkling-2-Mini"
+        try:
+            with urllib.request.urlopen(f"{base_url}/v1/models", timeout=5.0) as mresp:
+                mbody = json.loads(mresp.read().decode("utf-8"))
+                mdata = mbody.get("data") or []
+                if mdata and isinstance(mdata[0], dict) and mdata[0].get("id"):
+                    served_model = str(mdata[0]["id"])
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            pass
+
         prompt_results: list[dict[str, Any]] = []
         alphas: list[float] = []
         for domain, prompt in SERVE_SMOKE_PROMPTS:
             req_body = json.dumps(
                 {
-                    "model": "inkling2_mini",
+                    "model": served_model,
                     "messages": [{"role": "user", "content": prompt}],
                     "max_tokens": max_tokens,
                     "temperature": 0.01,
@@ -224,7 +235,7 @@ def _run_live_http_serve_smoke(
         # Also probe Anthropic /v1/messages endpoint
         anth_body = json.dumps(
             {
-                "model": "inkling2_mini",
+                "model": served_model,
                 "max_tokens": 16,
                 "messages": [{"role": "user", "content": "Say hello in one sentence."}],
             }
@@ -273,6 +284,7 @@ def run_rung3_qualification(
     synthetic_smoke: bool = True,
     checkpoint_dir: Path | None = None,
     draft_checkpoint_dir: Path | None = None,
+    context_limit: int | None = None,
     export_out: Path | None = None,
     serve_smoke: bool = False,
     receipt_path: Path | None = None,
@@ -305,7 +317,11 @@ def run_rung3_qualification(
     # 2. Real-checkpoint export & optional live HTTP serve-smoke mode
     if not synthetic_smoke:
         assert checkpoint_dir is not None
-        v_ckpt = validate_inkling2_mini_checkpoint(checkpoint_dir, require_shards_present=True)
+        v_ckpt = validate_inkling2_mini_checkpoint(
+            checkpoint_dir,
+            require_shards_present=True,
+            context_limit=context_limit,
+        )
         v_draft = (
             validate_inkling2_dflash2_checkpoint(draft_checkpoint_dir, target_config=v_ckpt.config)
             if (speculative_method == "dflash2" and draft_checkpoint_dir is not None)
@@ -322,6 +338,7 @@ def run_rung3_qualification(
             arm_name=arm_name,
             speculative_method=speculative_method,
             config=v_ckpt.config,
+            context_limit=v_ckpt.config.context_limit,
             checkpoint_dir=checkpoint_dir,
             draft_checkpoint_dir=draft_checkpoint_dir,
             output_format="directory" if out_target.suffix != ".safetensors" else "packed",
@@ -349,6 +366,7 @@ def run_rung3_qualification(
             "draft_checkpoint_dir": None if draft_checkpoint_dir is None else str(draft_checkpoint_dir),
             "arm": arm_name,
             "speculative_method": speculative_method,
+            "context_limit": int(v_ckpt.config.context_limit),
             "ingot_path": str(bundle.ingot_path),
             "export_seconds": round(export_s, 3),
             "draft_validated": v_draft is not None,
@@ -363,6 +381,12 @@ def run_rung3_qualification(
 
     # 3. Fast synthetic-smoke M3 qualification gate
     cfg = make_seeded_inkling2_smoke_config()
+    if context_limit is not None:
+        cfg = replace(
+            cfg,
+            context_limit=int(context_limit),
+            model_max_length=max(cfg.model_max_length, int(context_limit)),
+        )
     ref = make_seeded_inkling2_reference(cfg, seed=seed, dtype=torch.float64)
     mtp_ref = make_seeded_inkling2_mtp_reference(ref, seed=seed + 1)
     df_ref = make_seeded_inkling2_dflash2_reference(ref, seed=seed + 2)
@@ -644,6 +668,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to incoai/Inkling-2-Mini-DFlash2 draft checkpoint",
     )
     parser.add_argument("--arm", default="nvfp4", choices=["nvfp4", "mxfp4", "pqa8", "bf16"])
+    parser.add_argument(
+        "--context-limit",
+        type=int,
+        default=None,
+        help="Max sequence context limit in tokens (default: checkpoint native model_max_length=1048576 for --checkpoint-dir; smoke default for --synthetic-smoke)",
+    )
     parser.add_argument("--export-out", type=Path, default=None, help="Output directory/file for exported ingot")
     parser.add_argument(
         "--serve-smoke",
@@ -664,6 +694,7 @@ def main(argv: list[str] | None = None) -> int:
         synthetic_smoke=args.synthetic_smoke or (args.checkpoint_dir is None),
         checkpoint_dir=args.checkpoint_dir,
         draft_checkpoint_dir=args.draft_checkpoint_dir,
+        context_limit=args.context_limit,
         export_out=args.export_out,
         serve_smoke=args.serve_smoke,
         receipt_path=args.receipt_path,
